@@ -14,10 +14,17 @@ from pathlib import Path
 from itertools import islice
 import re
 import stat as _stat
+import threading
 import time
 
 from . import inspection as _insp_mod
-from .event_views import MapSpec, ViewSpec, read_projection_page
+from .event_views import (
+    MapSpec,
+    ViewSpec,
+    _FAST_DECODER,
+    _b64decode_urlsafe,
+    read_projection_page,
+)
 from .run_events import read_event_page
 from .summary import is_fid_metric
 from .web_files import read_json, read_bytes, _open
@@ -39,9 +46,29 @@ PREVIEW_INDEX_BYTES = 16 * 1048576
 # the cache root; the least recently used beyond either bound are deleted.
 MAX_VIEW_CACHES = 16
 MAX_VIEW_CACHE_RUNS = 64
+TAIL_CACHE_MIN_SEQUENCE = 64
 VIEW_CACHE_ENV = 'HYPERGAN_VIEWER_CACHE'
+_VIEW_CACHE_PRUNE_LOCK = threading.Lock()
 _HEX = re.compile('[0-9a-f]{64}\\Z')
 _EVAL_DIR_RE = re.compile(r'^(?:step-\d+-[A-Za-z0-9_.-]+|[0-9a-f]{32})\Z')
+
+
+def _fast_cursor_offset(cursor):
+    if cursor is None:
+        return 0
+    if type(cursor) is not str or len(cursor) > 4096:
+        raise ValueError('Invalid stream cursor')
+    try:
+        data = _FAST_DECODER.decode(_b64decode_urlsafe(cursor).decode('utf-8'))
+        offset = data['offset']
+        if type(offset) is not int or offset < 0:
+            raise ValueError('Invalid stream offset')
+        return offset
+    except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        raise ValueError('Invalid stream cursor') from exc
+
+
+_MISSING = object()
 
 
 def _json(value):
@@ -432,6 +459,7 @@ class ObservationService:
         self.attempts = {}
         self.artifacts = {}
         self._artifact_signature = None
+        self._final_sample_cache = None
         self.artifact_error = None
         self._model_cache = None
         self._summary_cache = None
@@ -442,6 +470,7 @@ class ObservationService:
         self._discovery = None
         self._closed = False
         self._history_slots = asyncio.Semaphore(1)
+        self._catchup_lock = asyncio.Lock()
         self._source_revision = 0
         self.discovery_error = None
 
@@ -457,9 +486,11 @@ class ObservationService:
         await asyncio.to_thread(self._read_cached_summary)
         self.run_id = self.manifest['run_id']
         self.metadata_revision = self._metadata_key(self.manifest)
+        # Refresh artifacts before spawning CPU-heavy cold _tail catchup tasks
+        # so initial /runs/{id} activation does not contend on the GIL.
+        await self.refresh_artifacts()
         self._register('training')
         await self.discover()
-        await self.refresh_artifacts()
         self.notify('metadata', {'run': self.public_manifest(), 'revision': self.metadata_revision})
 
     @staticmethod
@@ -808,19 +839,34 @@ class ObservationService:
                     except ValueError:
                         path = Path(signature[0]).name
                     key = 'final-sample-' + _digest(path)[:32]
+                    sample_stat = None
                     try:
-                        data = read_bytes(self.root, path, max_bytes=16 * 1048576)
-                        payload = json.loads(data)
-                        saved = payload.get('identity') if isinstance(payload.get('identity'), dict) else {}
-                        name = _sample_name(payload.get('name'), saved.get('name'))
-                        records[key] = dict(path=path, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
-                            role='sample', modality='tensor', media_type='application/json', name=name,
-                            # `final` marks the run's finished sample so a viewer can
-                            # name it rather than showing another anonymous tensor.
-                            provenance=dict(saved, step=payload.get('step'), name=name, final=True),
-                            shape=payload.get('shape'))
-                    except (ValueError, OSError) as exc:
-                        records[key] = dict(status='unavailable', role='sample', reason=str(exc), name='final')
+                        st = (self.root / path).lstat()
+                        sample_stat = (path, st.st_ino, st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        sample_stat = None
+                    cached_sample = self._final_sample_cache
+                    if (sample_stat is not None and cached_sample is not None
+                            and cached_sample[0] == sample_stat):
+                        records[key] = dict(cached_sample[1])
+                    else:
+                        try:
+                            data = read_bytes(self.root, path, max_bytes=16 * 1048576)
+                            payload = json.loads(data)
+                            saved = payload.get('identity') if isinstance(payload.get('identity'), dict) else {}
+                            name = _sample_name(payload.get('name'), saved.get('name'))
+                            rec = dict(path=path, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                                role='sample', modality='tensor', media_type='application/json', name=name,
+                                # `final` marks the run's finished sample so a viewer can
+                                # name it rather than showing another anonymous tensor.
+                                provenance=dict(saved, step=payload.get('step'), name=name, final=True),
+                                shape=payload.get('shape'))
+                            records[key] = rec
+                            if sample_stat is not None:
+                                self._final_sample_cache = (sample_stat, dict(rec))
+                        except (ValueError, OSError) as exc:
+                            records[key] = dict(status='unavailable', role='sample', reason=str(exc), name='final')
+                            self._final_sample_cache = None
                 return records
             result = await asyncio.to_thread(inventory)
             if result is not None:
@@ -907,6 +953,7 @@ class ObservationService:
                 continue
             del self._failed[stream_id]
             self.streams.pop(stream_id, None)
+            self._remove_tail_checkpoint(stream_id)
             if stream_id == 'training':
                 self.attempts.clear()
             else:
@@ -931,39 +978,53 @@ class ObservationService:
             self.notify('discovery_error', {'reason': self.discovery_error or '', 'status': 'error' if self.discovery_error else 'available'})
 
     async def _discover(self):
-        for relative, kind in (('views', 'projection'), ('metrics/evaluations', 'evaluation')):
-            directory = self.root / relative
-            if not directory.exists():
-                continue
-            found = await asyncio.to_thread(lambda: list(islice(directory.iterdir(), MAX_STREAMS + 1)))
-            if len(found) > MAX_STREAMS:
-                raise ValueError('Run exceeds bounded observation directory count')
-            for path in sorted(found):
-                if kind == 'projection':
-                    if not _HEX.fullmatch(path.name):
-                        continue
-                    stream_id = 'projection:' + path.name
-                    if stream_id in self.streams:
-                        continue
-                    if path.is_symlink() or not path.is_dir() or not (path / 'projection.json').is_file():
-                        continue
-                    self._register(stream_id)
-                elif kind == 'evaluation':
-                    if not _EVAL_DIR_RE.fullmatch(path.name):
-                        continue
-                    stream_id = 'evaluation:' + path.name
-                    if stream_id in self.streams:
-                        continue
-                    if path.is_symlink() or not path.is_dir() or not (path / 'stream.json').is_file():
-                        continue
-                    record = await asyncio.to_thread(read_json, self.root, relative + '/' + path.name + '/stream.json')
-                    expected = relative + '/' + path.name + '/events.jsonl'
-                    if (record.get('schema_version') != 1 or record.get('run_id') != self.run_id
-                            or record.get('stream_id') != stream_id or record.get('stream_generation') != path.name
-                            or record.get('path') != expected):
-                        raise ValueError('Invalid evaluation stream registration')
-                    self.source_paths[stream_id] = expected
-                    self._register(stream_id)
+        known = set(self.streams)
+        run_id = self.run_id
+        root = self.root
+
+        def scan():
+            new_projections = []
+            new_evaluations = []
+            for relative, kind in (('views', 'projection'), ('metrics/evaluations', 'evaluation')):
+                directory = root / relative
+                if not directory.exists():
+                    continue
+                found = list(islice(directory.iterdir(), MAX_STREAMS + 1))
+                if len(found) > MAX_STREAMS:
+                    raise ValueError('Run exceeds bounded observation directory count')
+                for path in sorted(found):
+                    if kind == 'projection':
+                        if not _HEX.fullmatch(path.name):
+                            continue
+                        stream_id = 'projection:' + path.name
+                        if stream_id in known:
+                            continue
+                        if path.is_symlink() or not path.is_dir() or not (path / 'projection.json').is_file():
+                            continue
+                        new_projections.append(stream_id)
+                    elif kind == 'evaluation':
+                        if not _EVAL_DIR_RE.fullmatch(path.name):
+                            continue
+                        stream_id = 'evaluation:' + path.name
+                        if stream_id in known:
+                            continue
+                        if path.is_symlink() or not path.is_dir() or not (path / 'stream.json').is_file():
+                            continue
+                        record = read_json(root, relative + '/' + path.name + '/stream.json')
+                        expected = relative + '/' + path.name + '/events.jsonl'
+                        if (record.get('schema_version') != 1 or record.get('run_id') != run_id
+                                or record.get('stream_id') != stream_id or record.get('stream_generation') != path.name
+                                or record.get('path') != expected):
+                            raise ValueError('Invalid evaluation stream registration')
+                        new_evaluations.append((stream_id, expected))
+            return new_projections, new_evaluations
+
+        new_projections, new_evaluations = await asyncio.to_thread(scan)
+        for stream_id in new_projections:
+            self._register(stream_id)
+        for stream_id, expected in new_evaluations:
+            self.source_paths[stream_id] = expected
+            self._register(stream_id)
 
     async def _watch(self):
         while True:
@@ -992,28 +1053,121 @@ class ObservationService:
                 self.notify('reset_required', {'reason': str(exc)})
             await asyncio.sleep(self.poll_seconds)
 
-    def page(self, stream_id, cursor, *, limit=256):
+    def _page(self, stream_id, cursor, *, limit=256, include_cursors=True, max_bytes=4 * 1048576,
+              _source_offsets_out=None):
         def safe_open(path):
             return _open(self.root, Path(path).relative_to(self.root).as_posix())
         if stream_id in self.source_paths:
             source = self.root / self.source_paths[stream_id]
             if not source.exists():
                 raise FileNotFoundError('Training event stream has not been published yet')
-            page = read_event_page(source.parent, cursor, limit=limit, max_bytes=1048576, include_cursors=True, _open_file=safe_open,
+            page = read_event_page(source.parent, cursor, limit=limit, max_bytes=max_bytes,
+                include_cursors=include_cursors, _open_file=safe_open,
                 _stream_identity={'run_id': self.run_id, 'stream_id': stream_id,
                                   'stream_generation': self.run_id if stream_id == 'training' else stream_id[11:]})
+            run_id = self.run_id
             for event in page['events']:
-                if event.get('run_id') != self.run_id or event.get('stream_id', 'training') != stream_id:
+                if event.get('run_id') != run_id or event.get('stream_id', 'training') != stream_id:
                     raise ValueError('Source document run/stream identity differs from its registration')
-            return page['events'], page['event_cursors'], page
+            return page['events'], page.get('event_cursors', []), page
         if not stream_id.startswith('projection:') or not _HEX.fullmatch(stream_id[11:]):
             raise ValueError('Unknown stream selector')
         if not (self.root / 'views' / stream_id[11:] / 'contributions.jsonl').exists():
             raise FileNotFoundError('Projection log has not been published yet')
-        page = read_projection_page(self.root, stream_id[11:], cursor, limit=limit, max_bytes=1048576, _open_file=safe_open)
-        if any(frame['source']['run_id'] != self.run_id for frame in page['frames']):
+        page = read_projection_page(self.root, stream_id[11:], cursor, limit=limit,
+            max_bytes=max_bytes, include_cursors=include_cursors, _open_file=safe_open,
+            _source_offsets_out=_source_offsets_out)
+        run_id = self.run_id
+        if any(frame['source']['run_id'] != run_id for frame in page['frames']):
             raise ValueError('Projection document run identity differs from the selected run')
         return page['frames'], page['frame_cursors'], page
+
+    def page(self, stream_id, cursor, *, limit=256):
+        return self._page(stream_id, cursor, limit=limit, include_cursors=True, max_bytes=4 * 1048576)
+
+    def _tail_cache_path(self, stream_id):
+        if self.run_id is None or (stream_id != 'training' and not stream_id.startswith('projection:')):
+            return None
+        return self.view_cache_dir('_tail') / (_digest(stream_id)[:32] + '.json')
+
+    def _remove_tail_checkpoint(self, stream_id):
+        path = self._tail_cache_path(stream_id)
+        if path is None:
+            return
+        try:
+            if not path.is_symlink():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _load_tail_checkpoint(self, stream_id):
+        """Restore a persisted tail cursor only after verifying its authoritative boundary."""
+        path = self._tail_cache_path(stream_id)
+        if path is None:
+            return None
+        try:
+            if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                return None
+            raw = path.read_bytes()
+            if len(raw) > 262144:
+                return None
+            saved = json.loads(raw)
+        except (OSError, ValueError):
+            return None
+        if (not isinstance(saved, dict) or saved.get('schema_version') != 1
+                or saved.get('run_id') != self.run_id or saved.get('stream_id') != stream_id):
+            return None
+        cursor = saved.get('cursor')
+        seq = saved.get('sequence')
+        if type(cursor) is not str or not 1 <= len(cursor) <= 4096 or type(seq) is not int or seq < 1:
+            return None
+        if stream_id == 'training':
+            gen = saved.get('generation')
+            attempts = saved.get('attempts')
+            if (gen is not None and (type(gen) is not str or not 1 <= len(gen) <= 128)) or not isinstance(attempts, dict) or len(attempts) > MAX_ATTEMPTS:
+                return None
+            for att_id, info in attempts.items():
+                if (type(att_id) is not str or not 1 <= len(att_id) <= 128
+                        or not isinstance(info, dict) or set(info) != {'parent', 'restored_step'}
+                        or (info['parent'] is not None and type(info['parent']) is not str)
+                        or type(info['restored_step']) is not int or info['restored_step'] < 0):
+                    return None
+        else:
+            proj_offset = saved.get('projected_offset')
+            if type(proj_offset) is not int or proj_offset < 1:
+                return None
+        try:
+            # Validates file identity, offset <= size, stream generation, and 256-byte SHA256 anchor.
+            self._page(stream_id, cursor, limit=1, include_cursors=False, max_bytes=65536)
+        except (OSError, ValueError, FileNotFoundError):
+            self._remove_tail_checkpoint(stream_id)
+            return None
+        return saved
+
+    def _save_tail_checkpoint(self, stream_id, payload):
+        if self._closed:
+            return
+        path = self._tail_cache_path(stream_id)
+        if path is None:
+            return
+        try:
+            with _VIEW_CACHE_PRUNE_LOCK:
+                if self._closed:
+                    return
+                directory = path.parent
+                owner = directory.parent
+                for _ in range(2):
+                    if directory.is_symlink() or owner.is_symlink():
+                        return
+                    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if path.is_symlink():
+                    return
+                tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+                tmp.write_bytes(_json(payload).encode('utf-8'))
+                os.replace(tmp, path)
+                _prune_view_cache_runs_locked(owner)
+        except OSError:
+            pass
 
     def _index_source(self, event):
         if event.get('event') in ('start', 'resume'):
@@ -1028,40 +1182,154 @@ class ObservationService:
                                      'restored_step': event.get('restored_step', 0)}
             self.notify('bootstrap_ready', {'status': 'lineage_ready'})
 
+    def _tail_catchup_page(self, stream_id, cursor, generation, projected_offset, sequence):
+        """Read and validate one large page off the event loop when no frame subscriber listens."""
+        is_source = stream_id in self.source_paths
+        is_training = stream_id == 'training'
+        is_projection = stream_id.startswith('projection:')
+        source_offsets = [] if is_projection else None
+        frames, _, page = self._page(stream_id, cursor, limit=8192, include_cursors=False,
+                                     max_bytes=8 * 1048576, _source_offsets_out=source_offsets)
+        run_id = self.run_id
+        lifecycle = []
+        if is_projection:
+            if source_offsets and len(source_offsets) == len(frames):
+                for frame, offset in zip(frames, source_offsets, strict=True):
+                    src = frame['source']
+                    if src['stream_id'] != 'training' or src['stream_generation'] != run_id:
+                        raise ValueError('Metric projection is not from the training stream')
+                    if offset <= (projected_offset or 0):
+                        raise ValueError('Projection source cursor did not advance')
+                    projected_offset = offset
+                    sequence = frame['projection_sequence']
+            else:
+                for frame in frames:
+                    src = frame['source']
+                    if src['stream_id'] != 'training' or src['stream_generation'] != run_id:
+                        raise ValueError('Metric projection is not from the training stream')
+                    offset = _fast_cursor_offset(frame['source_cursor'])
+                    if offset <= (projected_offset or 0):
+                        raise ValueError('Projection source cursor did not advance')
+                    projected_offset = offset
+                    sequence = frame['projection_sequence']
+        else:
+            for frame in frames:
+                if is_source:
+                    gen = frame.get('stream_generation', frame['run_id'])
+                    if generation is not None and generation != gen:
+                        raise ValueError('Source stream generation changed')
+                    generation = gen
+                if is_training and frame.get('event') in ('start', 'resume'):
+                    lifecycle.append(frame)
+                sequence = frame.get('projection_sequence', sequence + 1)
+        return len(frames), lifecycle, generation, projected_offset, sequence, page['cursor'], page['has_more']
+
     async def _tail(self, stream):
+        saved_seq = 0
+        if stream.cursor is None and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:')):
+            restored = await asyncio.to_thread(self._load_tail_checkpoint, stream.stream_id)
+            if restored is not None:
+                stream.cursor = restored['cursor']
+                stream.sequence = restored['sequence']
+                saved_seq = stream.sequence
+                if stream.stream_id == 'training':
+                    stream.generation = restored.get('generation')
+                    if restored.get('attempts'):
+                        self.attempts.update(restored['attempts'])
+                        self.notify('bootstrap_ready', {'status': 'lineage_ready'})
+                else:
+                    stream.projected_offset = restored['projected_offset']
         while True:
             try:
-                frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
-                for frame, cursor in zip(frames, cursors):
-                    if stream.stream_id in self.source_paths:
-                        generation = frame.get('stream_generation', frame['run_id'])
-                        if stream.generation is not None and stream.generation != generation:
-                            raise ValueError('Source stream generation changed')
-                        stream.generation = generation
-                    if stream.stream_id == 'training':
-                        self._index_source(frame)
-                    elif stream.stream_id.startswith('projection:'):
-                        if frame['source']['stream_id'] != 'training' or frame['source']['stream_generation'] != self.run_id:
-                            raise ValueError('Metric projection is not from the training stream')
-                        offset = cursor_offset(frame['source_cursor'])
-                        if offset <= (stream.projected_offset or 0):
-                            raise ValueError('Projection source cursor did not advance')
-                        stream.projected_offset = offset
-                    stream.cursor = cursor
-                    stream.sequence = frame.get('projection_sequence', stream.sequence + 1)
-                    envelope = {'stream_id': stream.stream_id, 'cursor': cursor, 'frame': frame}
-                    for subscriber in list(self.subscribers):
-                        if subscriber.accepts(stream.stream_id):
-                            subscriber.offer('frame', envelope)
-                stream.cursor = page['cursor']
+                wants_frames = any(
+                    getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id)
+                    for subscriber in self.subscribers
+                )
+                if not wants_frames:
+                    # Serialize bulk cold catchup pages across streams on this run
+                    # to avoid Python GIL thrashing between training & projection scans.
+                    if not stream.caught_up:
+                        async with self._catchup_lock:
+                            count, lifecycle, generation, projected_offset, sequence, next_cursor, has_more = (
+                                await asyncio.to_thread(
+                                    self._tail_catchup_page,
+                                    stream.stream_id,
+                                    stream.cursor,
+                                    stream.generation,
+                                    stream.projected_offset,
+                                    stream.sequence,
+                                )
+                            )
+                    else:
+                        count, lifecycle, generation, projected_offset, sequence, next_cursor, has_more = (
+                            await asyncio.to_thread(
+                                self._tail_catchup_page,
+                                stream.stream_id,
+                                stream.cursor,
+                                stream.generation,
+                                stream.projected_offset,
+                                stream.sequence,
+                            )
+                        )
+                    stream.generation = generation
+                    stream.projected_offset = projected_offset
+                    for ev in lifecycle:
+                        self._index_source(ev)
+                    stream.sequence = sequence
+                    stream.cursor = next_cursor
+                    had_frames = count > 0
+                else:
+                    frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
+                    for frame, cursor in zip(frames, cursors):
+                        if stream.stream_id in self.source_paths:
+                            generation = frame.get('stream_generation', frame['run_id'])
+                            if stream.generation is not None and stream.generation != generation:
+                                raise ValueError('Source stream generation changed')
+                            stream.generation = generation
+                        if stream.stream_id == 'training':
+                            self._index_source(frame)
+                        elif stream.stream_id.startswith('projection:'):
+                            if frame['source']['stream_id'] != 'training' or frame['source']['stream_generation'] != self.run_id:
+                                raise ValueError('Metric projection is not from the training stream')
+                            offset = _fast_cursor_offset(frame['source_cursor'])
+                            if offset <= (stream.projected_offset or 0):
+                                raise ValueError('Projection source cursor did not advance')
+                            stream.projected_offset = offset
+                        stream.cursor = cursor
+                        stream.sequence = frame.get('projection_sequence', stream.sequence + 1)
+                        envelope = {'stream_id': stream.stream_id, 'cursor': cursor, 'frame': frame}
+                        for subscriber in list(self.subscribers):
+                            if getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id):
+                                subscriber.offer('frame', envelope)
+                    stream.cursor = page['cursor']
+                    has_more = page['has_more']
+                    had_frames = bool(frames)
                 was_caught_up = stream.caught_up
-                stream.caught_up = not page['has_more']
+                stream.caught_up = not has_more
                 if stream.caught_up and not was_caught_up:
                     self.notify('bootstrap_ready', {'stream_id': stream.stream_id, 'status': 'index_ready'})
                 stream.error = None
-                if frames and stream.stream_id == 'projection:' + MapSpec().revision:
+                if (not self._closed and stream.caught_up and stream.cursor is not None
+                        and stream.sequence >= TAIL_CACHE_MIN_SEQUENCE
+                        and stream.sequence > saved_seq
+                        and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:'))):
+                    cp_payload = {
+                        'schema_version': 1,
+                        'run_id': self.run_id,
+                        'stream_id': stream.stream_id,
+                        'cursor': stream.cursor,
+                        'sequence': stream.sequence,
+                    }
+                    if stream.stream_id == 'training':
+                        cp_payload['generation'] = stream.generation
+                        cp_payload['attempts'] = dict(self.attempts)
+                    else:
+                        cp_payload['projected_offset'] = stream.projected_offset
+                    saved_seq = stream.sequence
+                    await asyncio.to_thread(self._save_tail_checkpoint, stream.stream_id, cp_payload)
+                if had_frames and stream.stream_id == 'projection:' + MapSpec().revision:
                     self.notify('heartbeat', {'run': self.public_manifest()})
-                if not page['has_more']:
+                if not has_more:
                     if stream.stream_id.startswith('evaluation:') and stream.caught_up and stream.sequence >= 1:
                         return
                     await asyncio.sleep(self.poll_seconds)
@@ -1080,6 +1348,7 @@ class ObservationService:
                 # this tail ends, and discovery starts a new one only when the
                 # file itself is replaced.
                 self._failed[stream.stream_id] = self._file_identity(stream.stream_id) or (None, None, 0)
+                self._remove_tail_checkpoint(stream.stream_id)
                 if stream.stream_id == 'projection:' + MapSpec().revision:
                     self.notify('heartbeat', {'run': self.public_manifest()})
                 self.notify('reset_required', {'stream_id': stream.stream_id, 'reason': str(exc)})
@@ -1094,20 +1363,24 @@ class ObservationService:
                 (stream_id.startswith('evaluation:') and _EVAL_DIR_RE.fullmatch(stream_id[11:]))):
             raise ValueError('Invalid stream selector')
 
-    def subscribe(self, stream_id):
+    def subscribe(self, stream_id, *, frames=True):
         self.check_subscription(stream_id)
         subscriber = Subscriber(stream_id, max_bytes=MAX_QUEUE_BYTES)
+        subscriber._deliver_frames = bool(frames)
         self.subscribers.add(subscriber)
         # No await between registration and snapshot: queued live suffix starts
         # after these watermarks. Historical replay through them cannot lose events.
         watermarks = {key: value.cursor for key, value in self.streams.items() if subscriber.accepts(key)}
         return subscriber, watermarks
 
-    async def events(self, stream_id, cursor=None):
-        subscriber, watermarks = self.subscribe(stream_id)
+    async def events(self, stream_id, cursor=None, *, frames=True):
+        if not frames and cursor is not None:
+            cursor_offset(cursor)
+        subscriber, watermarks = self.subscribe(stream_id, frames=frames)
         try:
             async for encoded in stream_events(self.page, subscriber, watermarks,
-                    stream_id=stream_id, cursor=cursor, metadata=self.public_manifest, metadata_key="run"):
+                    stream_id=stream_id, cursor=cursor if frames else None,
+                    metadata=self.public_manifest, metadata_key="run"):
                 yield encoded
         finally:
             self.subscribers.discard(subscriber)
@@ -1210,17 +1483,26 @@ class ObservationService:
         reducer = await asyncio.to_thread(Reducer)
         allowed = {x['attempt_id']: x['through_step'] for x in lineage}
         selected = set(query['series'])
+        bucket_steps = query['bucket_steps']
+        step_from = query['step_from']
+        step_to = query['step_to']
 
         def metric_points(document):
-            for emission in document.payload['document']['emissions']:
+            emissions = document.payload['document']['emissions']
+            if not emissions:
+                return
+            for emission in emissions:
                 metric, attempt, step = emission['key']
-                if (metric not in selected or attempt not in allowed or
-                        (allowed[attempt] is not None and step > allowed[attempt]) or
-                        step < query['step_from'] or
-                        (query['step_to'] is not None and step > query['step_to'])):
+                if metric not in selected:
+                    continue
+                upper = allowed.get(attempt, _MISSING)
+                if upper is _MISSING:
+                    continue
+                if ((upper is not None and step > upper) or step < step_from
+                        or (step_to is not None and step > step_to)):
                     continue
                 yield ([metric, emission['definition_hash'], attempt,
-                        step // query['bucket_steps'] * query['bucket_steps']],
+                        (step // bucket_steps) * bucket_steps],
                        {'value': emission['value'], 'position': [step, emission['id']]})
 
         # This directory is disposable derived state. Keep all source-format and
@@ -1240,13 +1522,13 @@ class ObservationService:
                     reducer=RustReducer('envelope/v1', runtime=reducer, positioned=True),
                     references={'query': query, 'lineage': lineage,
                                 'map_generation': marker['generation']})
-        def read_page(saved, *, limit=2048):
+        def read_page(saved, *, limit=8192):
             return self.page('projection:' + query['map_revision'], saved, limit=limit)
         try:
             rows = await materialize_jsonl_view(path, generation=marker['generation'], view=view,
                 read_page=read_page, target_cursor=cursor, target_position=sequence,
                 document_position=lambda document: document['projection_sequence'],
-                cursor_position=cursor_offset, max_groups=MAX_GROUPS, timeout=self.history_timeout)
+                cursor_position=_fast_cursor_offset, max_groups=MAX_GROUPS, timeout=self.history_timeout)
         except Exception as exc:
             from foldlitedb.types import DatabaseError
             if isinstance(exc, (DatabaseError, RuntimeError)) or 'Native log' in str(exc):
@@ -1266,45 +1548,55 @@ class ObservationService:
         return result
 
 
-def _prune_view_caches(directory, keep):
-    """Bound the derived cache: `keep` (in `directory`) was just used.
+def _newest_first(paths):
+    stamped = []
+    for path in paths:
+        try:
+            stamped.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            pass
+    return [path for _, path in sorted(stamped, reverse=True)]
 
-    Within the run, the most recently used MAX_VIEW_CACHES caches remain; in the
-    cache root, the MAX_VIEW_CACHE_RUNS most recently used runs remain.
-    """
+
+def _prune_view_cache_runs_locked(owner):
+    """Bound the number of cached run directories in the viewer cache root."""
     import shutil
-
-    def newest_first(paths):
-        stamped = []
-        for path in paths:
-            try:
-                stamped.append((path.stat().st_mtime_ns, path))
-            except OSError:
-                pass
-        return [path for _, path in sorted(stamped, reverse=True)]
-    owner = directory.parent
     try:
-        os.utime(keep)
         os.utime(owner)
     except OSError:
         return
-    for stale in newest_first(directory.glob('*.fold'))[MAX_VIEW_CACHES:]:
-        if stale == keep:
-            continue
-        for suffix in ('', '.cache', '.lock'):
-            try:
-                Path(str(stale) + suffix).unlink(missing_ok=True)
-            except OSError:
-                pass
     try:
         # Dot directories hold other viewer state (projection failure records).
         runs = [path for path in owner.parent.iterdir()
                 if path.is_dir() and not path.is_symlink() and not path.name.startswith('.')]
     except OSError:
         return
-    for stale in newest_first(runs)[MAX_VIEW_CACHE_RUNS:]:
+    for stale in _newest_first(runs)[MAX_VIEW_CACHE_RUNS:]:
         if stale != owner:
             shutil.rmtree(stale, ignore_errors=True)
+
+
+def _prune_view_caches(directory, keep):
+    """Bound the derived cache: `keep` (in `directory`) was just used.
+
+    Within the run, the most recently used MAX_VIEW_CACHES caches remain; in the
+    cache root, the MAX_VIEW_CACHE_RUNS most recently used runs remain.
+    """
+    owner = directory.parent
+    with _VIEW_CACHE_PRUNE_LOCK:
+        try:
+            os.utime(keep)
+        except OSError:
+            return
+        for stale in _newest_first(directory.glob('*.fold'))[MAX_VIEW_CACHES:]:
+            if stale == keep:
+                continue
+            for suffix in ('', '.cache', '.lock'):
+                try:
+                    Path(str(stale) + suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        _prune_view_cache_runs_locked(owner)
 
 
 RunObservationService = ObservationService

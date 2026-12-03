@@ -11,7 +11,7 @@ HyperGAN is a production-grade framework for training, inspecting, and deploying
 - [Examples Gallery](https://hypergan.github.io/HyperGAN/examples/): Packaged wheel recipes (`gaussian-grid`, `image-folder-128`, `colorization-128`, `cifar10-tiny-transformer`, `cifar10-transgan`), starter templates, TOML configs, Python API scripts, HNDL networks, and execution profiles.
 - [Python API Reference](https://hypergan.github.io/HyperGAN/reference/api/): Auto-generated reference for all 129 PEP 561 typed symbols in `hypergan.__all__`.
 - [CLI Reference](https://hypergan.github.io/HyperGAN/reference/cli/): Auto-generated command, subcommand, and flag reference from `hypergan.cli._parser()`.
-- [TOML Schema Reference](https://hypergan.github.io/HyperGAN/reference/schema/): Auto-generated `hypergan-model/1` schema (18 sections, 112 fields).
+- [TOML Schema Reference](https://hypergan.github.io/HyperGAN/reference/schema/): Auto-generated `hypergan-model/1` schema (18 sections, 113 fields).
 - [HNDL Operators Reference](https://hypergan.github.io/HyperGAN/reference/ops/): Auto-generated catalog of all 85 HNDL operators across 12 categories.
 
 ## System Architecture

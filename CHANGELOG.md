@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Combined inline HNDL source, tensor shape & parameter count viewer (`frontend/src/hndl_viewer.js`, `frontend/src/model.js`, `src/hypergan/web_assets/style.css`, `src/hypergan/web_assets/app.js`, `frontend/hndl_viewer.test.mjs`, `tests/browser/test_viewer_ui.py`).**
+  - Replaced collapsed per-network `Layers` and `HNDL source` `<details>` toggles with an always-visible, bounded-height (`344px` scrollable with `Expand`/`Compact` toggle) combined inline viewer pairing each HNDL source line with its live output tensor shape, shape-transition highlighting, parameter count, and proportional weight bar (trainable lime / frozen amber) using CSP-safe pure DOM tokenization.
+  - Added support for multi-line HNDL calls (distributing distinct multi-port shapes such as `pretrained(...)` across continuation lines), loop-unrolled lines (`×N` badge + summed params), nested expressions, single-template networks, interactive op-chip highlighting/jump, `HNDL | Key ops | Table` mode switching (with expandable multi-line zero-param glue folds), click-to-inspect line details (`in → out` shapes, exact params, explicit args), and streamlined network card headers.
+
 - **ParticleGAN `unified_v17` runtime, pullback, BF16 & DDP compatibility (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `tests/`).**
   - Wired `formulation == "unified_v17"` into `ReferenceTrainer._bind_critic_record`, `_bind_generator_probe`, `objective_program.py` (`should_use_unified_v17_pullback` / `unified_v17_pullback_step`), `ReplicatedTrainer`, `aggregation.py` (`_v17_g_peak_ref*`), `execution_profiles.py`, and `schema_info.py` (`"particlegan:unified_v17"`), with CPU, 2-rank replicated, pullback, and bit-exact checkpoint/resume tests.
 

@@ -28,7 +28,7 @@ from .distributed_training import ReplicatedTrainer
 from .training import _recovery_contract, source_info
 from .replicated_execution import MAX_SAMPLE_COUNT
 
-MAX_INFORMATION_BYTES = 40 * 1024
+MAX_INFORMATION_BYTES = 192 * 1024
 MAX_BUNDLE_BYTES = 1024 * 1024 * 1024
 MAX_SAMPLE_BYTES = 64 * 1024 * 1024
 

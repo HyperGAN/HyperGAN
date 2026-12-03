@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Raise replicated worker identity/frame bounds for large HNDL graphs & ParticleGAN 0.16 (`replicated_worker.py`, `cpu_worker_service.py`, `bounded_observer.py`).**
+  - Raised `replicated_worker.MAX_INFORMATION_BYTES` (`40 KiB -> 192 KiB`) and `cpu_worker_service.MAX_FRAME_BYTES` (`64 KiB -> 256 KiB`) while keeping `bounded_observer.MAX_EVENT_BYTES` explicitly capped at `64 KiB`, so multi-stage HNDL architectures (e.g., deep ConvNeXt-V2 + SAGAN) with ParticleGAN's 230-module `implementation_files()` digest table do not exceed the distributed startup identity frame limit.
+
 ## 2.3.0 — 2026-12-03
 
 HyperGAN 2.3.0 upgrades the default training formulation to **ParticleGAN `0.16.0`** (`>=0.16.0,<0.17`, `DEFAULT_RECIPE = "unified_v17"`) and **Foldlite DB `0.5.2`** (`>=0.5.2,<0.6`), adds BF16 + `channels_last` CUDA training precision, adaptive frame-rate metric streaming, dramatically faster Web Observatory page loading & server view reduction, a combined inline HNDL source/shape/parameter viewer, corroborated training health alerts, configurable `pause`/`parallel` interval evaluation modes with live progress UI, publication-grade DINOv2 FD & PRDC evaluation suites, Colab benchmark orchestration, and comprehensive multi-GPU/security/correctness audit hardening. Install with `python -m pip install "hypergan[all]==2.3.0"` after installing the matching Torch wheels for your hardware. [Installation](https://github.com/HyperGAN/HyperGAN/blob/v2.3.0/README.md#install)

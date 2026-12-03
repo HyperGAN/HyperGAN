@@ -291,12 +291,10 @@ class AdaptiveStreamPacer:
         return remaining if remaining > 0.0 else 0.0
 
     def max_frames_for_tick(self, lag_frames: int) -> int:
-        """How many raw frames to scan into one tick given current lag."""
-        if lag_frames >= 512:
-            return MAX_BATCH_FRAMES
-        if lag_frames >= 128:
-            return 256
-        return 128
+        """How many raw frames to scan into one tick (byte-bounded by build_frame_batch)."""
+        if lag_frames >= 256:
+            return 2048
+        return MAX_BATCH_FRAMES
 
     def record_tick(
         self,

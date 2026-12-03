@@ -1,25 +1,27 @@
-"""Install ParticleGAN from an explicit source/wheel, PyPI, or pinned upstream commit.
+"""Install ParticleGAN from an explicit source/wheel or PyPI (particlegan>=0.16.0,<0.17).
 
-Uses PARTICLEGAN_SOURCE when configured, otherwise installs particlegan>=0.12.0,<0.13
-from the package index, falling back to the pinned HyperGAN/ParticleGAN v0.12.0 commit
-if the PyPI index does not yet serve 0.12.0.
+Uses PARTICLEGAN_SOURCE when configured (reinstalling with --force-reinstall so
+an explicit override always wins over pyproject.toml). When PARTICLEGAN_SOURCE is
+unset and particlegan is not yet installed, installs particlegan>=0.16.0,<0.17.
 """
+import importlib.util
 import os
 import subprocess
 import sys
 
-PINNED_FALLBACK = 'git+https://github.com/HyperGAN/ParticleGAN.git@3256a05867688ab7ec0e5b4f50354c14d6972e6f'
+DEFAULT_REQUIREMENT = 'particlegan>=0.16.0,<0.17'
 
 
 def main():
-    source = os.environ.get('PARTICLEGAN_SOURCE', '').strip()
-    if source:
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', source], check=True)
+    explicit = os.environ.get('PARTICLEGAN_SOURCE', '').strip()
+    if explicit:
+        subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall', explicit],
+            check=True,
+        )
         return
-    result = subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', 'particlegan>=0.12.0,<0.13'])
-    if result.returncode == 0:
-        return
-    subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', PINNED_FALLBACK], check=True)
+    if importlib.util.find_spec('particlegan') is None:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', DEFAULT_REQUIREMENT], check=True)
 
 
 if __name__ == '__main__':

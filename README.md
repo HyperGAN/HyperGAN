@@ -7,17 +7,17 @@
 
 **Train generative models. Follow their progress. Export the result.**
 
-[![PyPI v2.2.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
+[![PyPI v2.3.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
 [![Python 3.11–3.14](https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776ab)](https://pypi.org/project/hypergan/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a)](https://github.com/HyperGAN/HyperGAN/blob/master/LICENSE)
 [![CI](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml/badge.svg)](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/Docs-hypergan.github.io%2FHyperGAN-0f172a)](https://hypergan.github.io/HyperGAN/)
 
-[Documentation](https://hypergan.github.io/HyperGAN/) · [Quickstart](https://hypergan.github.io/HyperGAN/quickstart/) · [Examples](https://hypergan.github.io/HyperGAN/examples/) · [Python API](https://hypergan.github.io/HyperGAN/reference/api/) · [CLI Reference](https://hypergan.github.io/HyperGAN/reference/cli/) · [TOML Schema](https://hypergan.github.io/HyperGAN/reference/schema/) · [HNDL Ops](https://hypergan.github.io/HyperGAN/reference/ops/)
+[Documentation](https://hypergan.github.io/HyperGAN/) · [Quickstart](https://hypergan.github.io/HyperGAN/quickstart/) · [Benchmarks](https://hypergan.github.io/HyperGAN/docs/benchmarks/) · [Examples](https://hypergan.github.io/HyperGAN/examples/) · [Python API](https://hypergan.github.io/HyperGAN/reference/api/) · [CLI Reference](https://hypergan.github.io/HyperGAN/reference/cli/) · [TOML Schema](https://hypergan.github.io/HyperGAN/reference/schema/) · [HNDL Ops](https://hypergan.github.io/HyperGAN/reference/ops/)
 
 ---
 
-HyperGAN 2.2.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v12`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 129 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and export standalone EMA generators for serving.
+HyperGAN 2.3.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v17`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 129 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and export standalone EMA generators for serving.
 
 ![HyperGAN logo colorization: grayscale HG to a 4×4 colorized grid](https://raw.githubusercontent.com/HyperGAN/HyperGAN/master/docs/assets/hypergan-colorizer-banner.png)
 
@@ -29,6 +29,7 @@ HyperGAN 2.2.0 trains generative models from declarative `hypergan-model/1` TOML
 | :--- | :--- | :--- |
 | **5 Packaged Wheel Recipes** | `gaussian-grid`, `image-folder-128`, `colorization-128`, `cifar10-tiny-transformer`, and `cifar10-transgan` ship inside the wheel (`hypergan recipes`), plus a 256×256 DINOv3 colorizer source example | [Examples Gallery](https://hypergan.github.io/HyperGAN/examples/) |
 | **256×256 DINOv3 Colorization** | Held-out **FID-10k `6.37`** at step 2,500 on 2× RTX A6000 (ParticleGAN 0.9.7 BISPF); grayscale luminance error `2.61e-7` | [Colorization setup](https://github.com/HyperGAN/HyperGAN/blob/master/docs/colorization.md) |
+| **v12 Whitepaper Benchmarks** | Pure-HNDL `unified_v12` vs `Adam + R1` matrix across 11 EMA bundles (`InceptionSuite` + `DINOv2Suite`, 50k samples): `0` NaNs / `0` collapses with zero overrides, beats `Adam + R1` on unnormalized 13.5M scratch ResNet-GAN (**FID `150.63`** vs `314.03`), plus full diagnostic audit | [Benchmark & diagnostic report](https://github.com/HyperGAN/HyperGAN/blob/master/docs/benchmarks.md) |
 | **CIFAR-10 32×32 Benchmarks** | `cifar10-tiny-transformer`: **FID-50k `14.56`** @ 15k steps (BISPF) · **`15.16`** @ 12.5k steps (EMPF, `3.32 steps/s`) on 2× RTX A6000, global batch 256 | [CIFAR recipes & results](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cifar-recipe.md) |
 | **Multi-GPU NCCL Scaling** | **2.20×** single-GPU throughput (`1,517.19 img/s`, 110.2% efficiency) on 2× RTX A6000 at global batch 256 (`0.79×` at batch 64) | [Scaling measurements](https://github.com/HyperGAN/HyperGAN/blob/master/docs/scaling-benchmark.md) |
 | **4 Standalone Export Formats** | Privacy-clean EMA generator exports to Python `bundle` (`.pt`), PyTorch `pt2`, `onnx`, and `safetensors` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
@@ -47,7 +48,7 @@ Use Python 3.12+ for the tested training runtime. Lightweight package checks cov
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan[all]==2.2.0"
+python -m pip install "hypergan[all]==2.3.0"
 hypergan --help
 python -m hypergan --version
 ```
@@ -56,7 +57,7 @@ python -m hypergan --version
 
 ```sh
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
-python -m pip install "hypergan[all]==2.2.0"
+python -m pip install "hypergan[all]==2.3.0"
 ```
 
 ### From a Source Checkout
@@ -338,14 +339,14 @@ Explore the full documentation on [hypergan.github.io/HyperGAN](https://hypergan
 
 ## Development and Migration
 
-HyperGAN uses **Foldlite DB** (`foldlitedb>=0.5.0,<0.6`) for append-only event journals, `.fold` views, and shared Rust/WASM reducers:
+HyperGAN uses **Foldlite DB** (`foldlitedb>=0.5.2,<0.6`) for append-only event journals, `.fold` views, and shared Rust/WASM reducers:
 
 ```sh
-python -m pip install "foldlitedb>=0.5.0,<0.6"
+python -m pip install "foldlitedb>=0.5.2,<0.6"
 python -m pip install -e '.[dev,web]'
 ```
 
-For testing unpublished Foldlite revisions in CI or local development, set `FOLDLITEDB_SOURCE` to an accessible wheel URL, a pip source reference pinned to an exact revision, or a local Foldlite checkout path; when unset, `foldlitedb>=0.5.0,<0.6` is installed from the configured package index. See the [Foldlite integration and cache contract](https://github.com/HyperGAN/HyperGAN/blob/master/docs/foldlitedb.md).
+For testing unpublished Foldlite revisions in CI or local development, set `FOLDLITEDB_SOURCE` to an accessible wheel URL, a pip source reference pinned to an exact revision, or a local Foldlite checkout path; when unset, `foldlitedb>=0.5.2,<0.6` is installed from the configured package index. See the [Foldlite integration and cache contract](https://github.com/HyperGAN/HyperGAN/blob/master/docs/foldlitedb.md).
 
 Install `.[dev,train,image,web]` in the tested runtime environment, then run `python -m pytest` for CPU and lightweight correctness tests. That default selection deselects the `heavy` marker, which gates tests that start real subprocesses, multi-rank jobs, and worker services; run those deliberately with `python -m pytest -m heavy`. The default run covers `tests/foundation`, `tests/reference`, `tests/unit`, `tests/playbooks`, `tests/e2e`, and `tests/e2e_integration`; the viewer, browser, reducer, and CUDA tiers need extra dependencies or hardware and are run by path. [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/master/tests/README.md) lists every tier and how to run it; see also [CUDA execution and validation](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cuda.md) and [CI and PyPI releases](https://github.com/HyperGAN/HyperGAN/blob/master/docs/releasing.md). All guides are indexed in [docs/README.md](https://github.com/HyperGAN/HyperGAN/blob/master/docs/README.md), and [CONTRIBUTING.md](https://github.com/HyperGAN/HyperGAN/blob/master/CONTRIBUTING.md) covers the pull-request workflow.
 

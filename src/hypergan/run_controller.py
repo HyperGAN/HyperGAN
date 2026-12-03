@@ -18,7 +18,13 @@ import uuid
 import warnings
 
 from .config import config_values, fingerprint, load_config, resolve_config, observation_fingerprint, resume_compatible
-from .metrics import digest, metric_catalog, publish_catalog, select_metrics, select_preview_metrics, Throughput
+from .metrics import DEFAULT_METRICS, digest, metric_catalog, publish_catalog, select_metrics, select_preview_metrics, Throughput
+from .stream_cadence import (
+    AdaptiveMetricCadence,
+    DEFAULT_METRIC_TARGET_FPS,
+    DEFAULT_SUMMARY_MIN_INTERVAL,
+    resolve_metric_cadence_mode,
+)
 from .previews import DEFAULT_KEEP, DEFAULT_NAME, KEEP_ALL, sample_name
 from .metric_plugins import prepare_custom, ScalarMetrics
 from ._file_lock import retry_lock
@@ -340,7 +346,17 @@ def _record_launch(run_dir, attempt, config, config_path):
                             e_conf = ws_d['envs'][r_env]
                             wt = e_conf.get('worktree') or e_conf.get('src')
                             if wt:
-                                meta['worktree'] = wt
+                                ws_root = ws_p.parent
+                                if isinstance(wt, str):
+                                    wt_p = Path(wt)
+                                    meta['worktree'] = str(wt_p if wt_p.is_absolute() else (ws_root / wt_p).resolve())
+                                elif isinstance(wt, (list, tuple)):
+                                    meta['worktree'] = [
+                                        str(Path(item) if Path(item).is_absolute() else (ws_root / item).resolve())
+                                        for item in wt
+                                    ]
+                                else:
+                                    meta['worktree'] = wt
                     except Exception:
                         pass
             write_launch_provenance(run_dir, attempt=attempt, metadata=meta)
@@ -398,7 +414,7 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                     cfg_p = Path(src_p).resolve()
                     ws_p = find_workspace(cfg_p)
                     sources = collect_source_files(cfg_p, ws_p.parent if ws_p else None)
-                    snapshot_config_sources(run_dir, sources)
+                    snapshot_config_sources(run_dir, sources, entry_file=cfg_p)
             except Exception:
                 pass
             from .registry import extract_or_derive_slug, reserve_run_slug
@@ -408,7 +424,8 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                     'run_dir': str(run_dir), 'config': config_values(config), 'config_sha256': fingerprint(config),
                     'runtime': environment['runtime'], 'source': environment['source'], 'qualification': qualification,
                     'warnings': list(config['warnings']), 'steps': 0, 'total_steps': config['training']['steps'],
-                    'global_batch_size': config['training']['batch_size'], 'resume_supported': False,
+                    'global_batch_size': config['training']['batch_size'],
+                    'training_precision': config['training']['precision'], 'resume_supported': False,
                     'last_durable_step': None, 'checkpoint_path': None, 'next_sample_sequence': 1,
                     'preview_every': preview_every, 'preview_keep': preview_keep,
                     'preview_keep_source': preview_keep_source,
@@ -537,6 +554,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
             manifest['config_sha256'] = fingerprint(config)
             manifest['total_steps'] = config['training']['steps']
             manifest['global_batch_size'] = config['training']['batch_size']
+            manifest['training_precision'] = config['training']['precision']
             _preserve_initial_source(run_dir, manifest)
             manifest.update(preview_every=preview_every, preview_keep=preview_keep,
                             preview_keep_source=preview_keep_source, preview_name=preview_name,
@@ -599,6 +617,21 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     custom_metrics = ScalarMetrics(config)
     catalog = metric_catalog(config)
     catalog_revision = publish_catalog(run_dir, config)
+    has_train_metrics = any(
+        not d['source'].startswith(('custom:', 'preview:'))
+        for d in catalog['metrics'].values()
+    )
+    metrics_cfg = config['metrics']
+    cadence_mode = resolve_metric_cadence_mode(metrics_cfg, default_every_steps=DEFAULT_METRICS['every_steps'])
+    metric_cadence = AdaptiveMetricCadence(
+        mode=cadence_mode,
+        every_steps=metrics_cfg['every_steps'],
+        target_fps=(
+            metrics_cfg['target_fps']
+            if metrics_cfg.get('target_fps') is not None
+            else DEFAULT_METRIC_TARGET_FPS
+        ),
+    )
     throughput = Throughput()
     global_batch_size = config['training']['batch_size']
     # Cumulative training time continues across attempts; only the wall clock
@@ -616,7 +649,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     pid=os.getpid(), status='initializing', checkpoint_every=checkpoint_every, stop_reason=None,
                     possible_lost_steps=0, training_seconds=training_baseline,
                     global_batch_size=global_batch_size,
-                    samples_seen=manifest['steps'] * global_batch_size)
+                    samples_seen=manifest['steps'] * global_batch_size,
+                    metric_cadence=metric_cadence.snapshot())
     for key in ('error', 'shutdown_error', 'metric_shutdown_error', 'progress_observation',
                 'sample_path', 'bundle_path', 'steps_per_second'):
         manifest.pop(key, None)
@@ -636,7 +670,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     control_stop_requested = False
 
     def emit(event, *, _observe=True, _step=None, **values):
-        nonlocal sequence, dropped, last_event_step
+        nonlocal sequence, dropped, last_event_step, control_stop_requested
         row = dict(values, schema_version=2, event=event, run_id=manifest['run_id'],
                    stream_id='training', stream_generation=manifest['run_id'], catalog=catalog_revision,
                    attempt_id=attempt_id, sequence=sequence + 1,
@@ -688,8 +722,15 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                         except Warning:
                             pass
             try:
+                from .api import StopTraining
+            except ImportError:
+                StopTraining = None
+            try:
                 from .bounded_cli_output import CLIProgress
-                execution.observe(on_event if type(on_event) is CLIProgress else notify, dict(row))
+                obs_res = execution.observe(on_event if type(on_event) is CLIProgress else notify, dict(row))
+                if obs_res is False:
+                    control_stop_requested = True
+                    manifest['stop_reason'] = manifest.get('stop_reason') or 'early_stop'
             except FatalExecutionError:
                 raise
             except ObserverError as exc:
@@ -705,12 +746,16 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 emit('observer_error', _observe=False, _step=source_step,
                      source='progress', error=record['error'])
             except Exception as exc:
-                if type(on_event) is not CLIProgress:
+                if StopTraining is not None and isinstance(exc, StopTraining):
+                    control_stop_requested = True
+                    manifest['stop_reason'] = str(exc) or 'early_stop'
+                elif type(on_event) is not CLIProgress:
                     raise
-                try:
-                    warnings.warn(f'Run event observer failed: {exc}', RuntimeWarning)
-                except Warning:
-                    pass
+                else:
+                    try:
+                        warnings.warn(f'Run event observer failed: {exc}', RuntimeWarning)
+                    except Warning:
+                        pass
             finally:
                 if event in ('complete', 'stopped', 'failed', 'interrupted'):
                     status = getattr(execution, 'observation_status', lambda: None)()
@@ -1063,14 +1108,15 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     completed_ids = set(saved.get('request_ids', [])) if saved.get('attempt_id') == attempt_id else set()
                 except Exception as exc:
                     observer_error('checkpoint_request_reconciliation', exc)
-                    return
-                remaining = []
-                for request in matching:
-                    if request['request_id'] in completed_ids:
-                        acknowledge(request, 'succeeded', path=saved_path, saved_step=saved['step'])
-                    else:
-                        remaining.append(request)
-                matching = remaining
+                    matching = []
+                else:
+                    remaining = []
+                    for request in matching:
+                        if request['request_id'] in completed_ids:
+                            acknowledge(request, 'succeeded', path=saved_path, saved_step=saved['step'])
+                        else:
+                            remaining.append(request)
+                    matching = remaining
             if matching:
                 path, error = checkpoint_now([request['request_id'] for request in matching], observer=True)
                 for request in matching:
@@ -1130,6 +1176,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         custom_metrics.start()
         write_summary_json(run_dir, manifest)
         attempt_steps = 0
+        last_summary_write = 0.0
+        pending_summary_metrics = None
         while manifest['steps'] < config['training']['steps']:
             if stop is not None and stop.reason:
                 manifest['stop_reason'] = stop.reason
@@ -1164,7 +1212,23 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 progress['steps_per_second'] = rate
                 manifest['steps_per_second'] = rate
             manifest.update(samples_seen=progress['samples_seen'], training_seconds=progress['training_seconds'])
-            metrics, statuses, publication = select_metrics(config, catalog, row, completed.step, step_seconds, progress)
+            is_attempt_final = (
+                completed.step >= config['training']['steps']
+                or (stop_after_steps is not None and attempt_steps >= stop_after_steps)
+            )
+            decision = metric_cadence.observe_and_decide(
+                completed.step,
+                step_seconds,
+                total_steps=config['training']['steps'],
+                attempt_step=attempt_steps,
+                force=is_attempt_final,
+                has_train_metrics=has_train_metrics,
+            )
+            manifest['metric_cadence'] = metric_cadence.snapshot()
+            metrics, statuses, publication = select_metrics(
+                config, catalog, row, completed.step, step_seconds, progress,
+                publish_now=decision.publish_metrics,
+            )
             custom_values, custom_statuses = custom_metrics.evaluate(dict(row, step=completed.step, step_seconds=step_seconds),
                 {'run_id': manifest['run_id'], 'attempt_id': attempt_id, 'step': completed.step})
             metrics.update(custom_values)
@@ -1172,20 +1236,67 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             if custom_values:
                 publication = 'sampled'
             loss_kwargs = {"d_loss": row.get("d_loss"), "g_loss": row.get("g_loss")} if publication != "disabled" else {}
-            emit('train', metrics=metrics, measurement_status=statuses, metric_publication=publication,
-                 total_steps=config['training']['steps'],
-                 **loss_kwargs,
-                 **progress,
-                 **{key: row[key] for key in ('global_batch_size', 'local_batch_size', 'world_size',
-                                             'accumulation_steps', 'microbatch_size') if key in row})
+            should_emit_train = decision.emit_train_event or bool(custom_values) or bool(custom_statuses)
+            if should_emit_train:
+                emit('train', metrics=metrics, measurement_status=statuses, metric_publication=publication,
+                     total_steps=config['training']['steps'],
+                     **loss_kwargs,
+                     **progress,
+                     **{key: row[key] for key in ('global_batch_size', 'local_batch_size', 'world_size',
+                                                 'accumulation_steps', 'microbatch_size') if key in row})
+            elif on_event is not None:
+                from .bounded_cli_output import CLIProgress
+                if type(on_event) is CLIProgress:
+                    on_event.output.policy.refresh(on_event.output.stderr)
+                    if completed.step % on_event.output.policy.every == 0:
+                        cli_row = dict(
+                            schema_version=2, event='train', run_id=manifest['run_id'],
+                            stream_id='training', stream_generation=manifest['run_id'],
+                            catalog=catalog_revision, attempt_id=attempt_id,
+                            sequence=sequence, step=completed.step,
+                            seconds=time.monotonic() - started,
+                            metrics=metrics, measurement_status=statuses,
+                            metric_publication=publication,
+                            total_steps=config['training']['steps'],
+                            **loss_kwargs, **progress,
+                        )
+                        try:
+                            execution.observe(on_event, cli_row)
+                        except FatalExecutionError:
+                            raise
+                        except Exception as exc:
+                            try:
+                                warnings.warn(f'Run event observer failed: {exc}', RuntimeWarning)
+                            except Warning:
+                                pass
             if publication == 'sampled':
-                write_summary_json(run_dir, manifest, metrics=metrics)
+                now_summary = time.monotonic()
+                if (
+                    last_summary_write == 0.0
+                    or is_attempt_final
+                    or (now_summary - last_summary_write) >= DEFAULT_SUMMARY_MIN_INTERVAL
+                ):
+                    write_summary_json(run_dir, manifest, metrics=metrics)
+                    last_summary_write = now_summary
+                    pending_summary_metrics = None
+                else:
+                    pending_summary_metrics = dict(metrics)
             periodic_checkpoint = manifest['steps'] % checkpoint_every == 0
             if periodic_checkpoint:
                 checkpoint_now()
             poll_requests(force=periodic_checkpoint)
             if not is_stopping():
                 evaluations.schedule()
+                if evaluations.training_paused:
+                    publish()
+                    def _pause_tick(*, progress_changed=False):
+                        poll_requests()
+                        publish(wait=False)
+                    evaluations.wait_while_paused(
+                        stop_requested=lambda: is_stopping() or (max_seconds is not None and time.monotonic() - started >= max_seconds),
+                        on_tick=_pause_tick,
+                    )
+                    publish(wait=False)
             if not is_stopping() and manifest['preview_every'] and manifest['steps'] % manifest['preview_every'] == 0:
                 preview_now()
             publish(wait=False)
@@ -1220,7 +1331,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         manifest['status'] = 'complete' if manifest['steps'] == config['training']['steps'] else 'stopped'
         publish()
         emit(manifest['status'], stop_reason=manifest['stop_reason'], checkpoint_path=manifest['checkpoint_path'])
-        write_summary_json(run_dir, manifest, status=manifest['status'])
+        write_summary_json(run_dir, manifest, metrics=pending_summary_metrics, status=manifest['status'])
         request_reader.close(wait=True)
         journal.close()
         return manifest

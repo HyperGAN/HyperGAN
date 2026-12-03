@@ -281,7 +281,11 @@ def test_public_replicated_output_cannot_hold_workers_or_run_lock(tmp_path, clos
         with run_lock(run):
             pass
         durable_events = [json.loads(line) for line in (run / 'events.jsonl').read_text().splitlines()]
-        assert len([event for event in durable_events if event['event'] == 'train']) == steps
+        train_events = [event for event in durable_events if event['event'] == 'train']
+        train_steps = [event['step'] for event in train_events]
+        assert len(train_steps) >= min(steps, 10)
+        assert train_steps[0] == 1 and train_steps[-1] == steps
+        assert all(a < b for a, b in zip(train_steps, train_steps[1:], strict=False))
         assert 'Traceback' not in other_output
     finally:
         if process.poll() is None:

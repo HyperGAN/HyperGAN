@@ -2,6 +2,7 @@
 import { Reducer } from "/reducers/host.js";
 const ready = Reducer.load(new URL("/reducers/", self.location));
 const MAX_GROUPS = 2048;
+const MAX_BATCH_VALUES = 1024;
 let view = null;
 const integer = (n, name) => {
   if (!Number.isSafeInteger(n) || n < 0) throw new Error(`Invalid ${name}`);
@@ -192,6 +193,116 @@ self.onmessage = async ({ data }) => {
         result = {
           groups,
           cursor,
+          projection_sequence: view.projection_sequence,
+          latestStep,
+        };
+      }
+    } else if (data.op === "frame_batch") {
+      if (!view) throw new Error("Bootstrap required");
+      const batch = data.batch;
+      if (
+        !batch ||
+        typeof batch !== "object" ||
+        batch.stream_id !== `projection:${view.map_revision}` ||
+        batch.map_revision !== view.map_revision ||
+        batch.run_id !== view.run_id
+      )
+        throw new Error("Stream identity changed; bootstrap required");
+      const startSeq = integer(batch.start_sequence, "batch start sequence");
+      const endSeq = integer(batch.end_sequence, "batch end sequence");
+      if (startSeq < 1 || endSeq < startSeq)
+        throw new Error("Invalid projection batch sequence range");
+      if (
+        typeof batch.cursor !== "string" ||
+        batch.cursor.length > 4096 ||
+        !Array.isArray(batch.frames)
+      )
+        throw new Error("Invalid projection frame batch");
+      if (endSeq <= view.projection_sequence) {
+        result = {
+          groups: [],
+          cursor: view.cursor,
+          projection_sequence: view.projection_sequence,
+          replay: true,
+        };
+      } else {
+        if (startSeq > view.projection_sequence + 1)
+          throw new Error("Coverage gap; bootstrap required");
+        // Stage all emissions grouped by bucket key so WASM reducer.add runs once per touched group.
+        const pending = new Map();
+        let latestStep = null;
+        if (batch.latest_step !== null && batch.latest_step !== undefined) {
+          latestStep = integer(batch.latest_step, "batch latest step");
+        }
+        let prevSeq = startSeq - 1;
+        for (const frame of batch.frames) {
+          if (
+            !frame ||
+            typeof frame !== "object" ||
+            !frame.source ||
+            frame.source.run_id !== view.run_id ||
+            !Array.isArray(frame.emissions) ||
+            frame.emissions.length > 128
+          )
+            throw new Error("Invalid projection frame in batch");
+          const seq = integer(frame.projection_sequence, "projection sequence");
+          if (seq < startSeq || seq > endSeq || seq <= prevSeq)
+            throw new Error("Out-of-order projection frame in batch");
+          prevSeq = seq;
+          if (seq <= view.projection_sequence) continue;
+          for (const e of frame.emissions) {
+            if (
+              !Array.isArray(e.key) ||
+              e.key.length !== 3 ||
+              !hash(e.id) ||
+              !hash(e.definition_hash) ||
+              typeof e.value !== "number" ||
+              !Number.isFinite(e.value)
+            )
+              throw new Error("Invalid contribution");
+            const [metric, attempt, step] = e.key;
+            integer(step, "step");
+            text(metric, "metric");
+            text(attempt, "attempt");
+            if (attempt !== frame.source.attempt_id)
+              throw new Error("Contribution attempt differs from source");
+            if (!view.selected.has(metric) || !shown(attempt, step)) continue;
+            latestStep = Math.max(latestStep ?? 0, step);
+            const groupKey = [
+              metric,
+              e.definition_hash,
+              attempt,
+              Math.floor(step / view.bucket_steps) * view.bucket_steps,
+            ];
+            const id = key(groupKey);
+            let bucket = pending.get(id);
+            if (!bucket) {
+              bucket = { key: groupKey, points: [] };
+              pending.set(id, bucket);
+            }
+            bucket.points.push({ value: e.value, position: [step, e.id] });
+          }
+        }
+        let added = 0;
+        for (const id of pending.keys()) if (!view.groups.has(id)) added++;
+        if (view.groups.size + added > MAX_GROUPS)
+          throw new Error("View capacity exceeded; choose wider buckets");
+        const staged = new Map();
+        for (const [id, bucket] of pending) {
+          const old = view.groups.get(id);
+          let state = old ? old.state : reducer.identity("envelope/v1");
+          for (let offset = 0; offset < bucket.points.length; offset += MAX_BATCH_VALUES) {
+            state = reducer.add(state, bucket.points.slice(offset, offset + MAX_BATCH_VALUES));
+          }
+          staged.set(id, { key: bucket.key, state });
+        }
+        const groups = output(reducer, staged);
+        for (const [id, group] of staged) view.groups.set(id, group);
+        view.cursor = batch.cursor;
+        view.projection_sequence = endSeq;
+        result = {
+          groups,
+          cursor: batch.cursor,
           projection_sequence: view.projection_sequence,
           latestStep,
         };

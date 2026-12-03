@@ -77,7 +77,7 @@ def validate_custom(specs):
     for name, spec in specs.items():
         if not isinstance(name, str) or METRIC_ID.fullmatch(name) is None:
             raise ValueError('Custom metric IDs must be 1–128 letters, digits, dots, underscores, slashes or hyphens')
-        allowed = {'factory', 'args', 'inputs', 'mode', 'every_steps', 'timeout', 'on_error', 'trigger', 'evaluation', 'on_busy'}
+        allowed = {'factory', 'args', 'inputs', 'mode', 'every_steps', 'timeout', 'on_error', 'trigger', 'evaluation', 'on_busy', 'execution_mode'}
         if not isinstance(spec, dict) or set(spec) - allowed:
             raise ValueError(f'Unknown or invalid custom metric fields: {name}')
         ref = spec.get('factory')
@@ -105,7 +105,7 @@ def validate_custom(specs):
                 raise ValueError(f'{name}.every_steps must be a positive integer')
             if set(inputs.values()) - SCALAR_INPUTS:
                 raise ValueError(f'{name}.inputs must select supported update scalars')
-            if {'trigger', 'evaluation', 'on_busy'} & set(spec):
+            if {'trigger', 'evaluation', 'on_busy', 'execution_mode'} & set(spec):
                 raise ValueError(f'{name}: scalar metrics do not accept snapshot options')
         else:
             # An omitted trigger resolves to interval evaluation and is recorded
@@ -120,8 +120,10 @@ def validate_custom(specs):
                 spec.setdefault('on_busy', 'skip')
                 if spec['on_busy'] != 'skip':
                     raise ValueError(f'{name}.on_busy must be skip for interval evaluation')
-            elif {'every_steps', 'on_busy'} & set(spec):
-                raise ValueError(f'{name}: manual snapshot metrics do not accept every_steps or on_busy')
+            elif {'every_steps', 'on_busy', 'execution_mode'} & set(spec):
+                raise ValueError(f'{name}: manual snapshot metrics do not accept every_steps, on_busy or execution_mode')
+            if 'execution_mode' in spec and spec['execution_mode'] not in ('auto', 'pause', 'parallel'):
+                raise ValueError(f'{name}.execution_mode must be auto, pause or parallel')
             if any(source not in ('evaluation.generated', 'evaluation.reference')
                    and not (source.startswith('components.') and all(source.split('.'))) for source in inputs.values()):
                 raise ValueError(f'{name}.inputs must select generated, reference or a network output')
@@ -176,15 +178,28 @@ def check_evaluation_data(data, evaluation, inputs):
     reference images.
     """
     from .data import EvaluationDataExhausted, ImageFolder
+    from .item_data import ItemData
     sample_count = evaluation['sample_count']
     if callable(getattr(type(data), '__len__', None)) and sample_count > len(data):
         raise EvaluationDataExhausted(
             f'Evaluation sample_count {sample_count} exceeds the {len(data)} samples of its evaluation '
             'data; lower the evaluation sample count or use evaluation data with at least '
             f'{sample_count} items, since repeated items would bias the statistics')
-    if 'evaluation.reference' in inputs.values() and isinstance(data, ImageFolder) and data.shuffle:
-        raise ValueError('Reference evaluation data must not shuffle: set shuffle = false in the '
-                         'evaluation data args so each reference image is used at most once')
+    if 'evaluation.reference' in inputs.values():
+        if isinstance(data, ImageFolder) and data.shuffle:
+            raise ValueError('Reference evaluation data must not shuffle: set shuffle = false in the '
+                             'evaluation data args so each reference image is used at most once')
+        if isinstance(data, ItemData) and data.shuffle:
+            raise ValueError('Reference evaluation data must not shuffle: set shuffle = false in the '
+                             'evaluation data args so each reference item is used at most once')
+        img_mod = sys.modules.get('hypergan.image_data')
+        if img_mod is not None and isinstance(data, img_mod.CIFAR10Data):
+            if data.sampling != 'sequential':
+                raise ValueError('Reference evaluation CIFAR10Data must use sampling = "sequential" '
+                                 'so each reference image is used at most once')
+            if data.horizontal_flip:
+                raise ValueError('Reference evaluation CIFAR10Data must set horizontal_flip = false '
+                                 'so reference statistics are not augmented')
 
 
 def _factory(reference, args):

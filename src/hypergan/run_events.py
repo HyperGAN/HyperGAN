@@ -6,13 +6,47 @@ truncating or changing the consumed boundary requires restarting without a curso
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 
 _MAX_BYTES = 16 * 1024 * 1024
 _ANCHOR_BYTES = 256
+_MAX_SEQ_INT = 2 ** 63 - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
+_HEX_MATCH = _HEX.fullmatch
+_COMPACT_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _reject_json_constant(value):
+    raise ValueError(f'Nonfinite JSON constant: {value}')
+
+
+_FAST_DECODER = json.JSONDecoder(parse_constant=_reject_json_constant)
+
+
+def _assert_finite(value):
+    t = type(value)
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError(f'Nonfinite JSON float: {value}')
+    elif t is dict:
+        for child in value.values():
+            ct = type(child)
+            if ct is float:
+                if not math.isfinite(child):
+                    raise ValueError(f'Nonfinite JSON float: {child}')
+            elif ct is dict or ct is list:
+                _assert_finite(child)
+    elif t is list:
+        for child in value:
+            ct = type(child)
+            if ct is float:
+                if not math.isfinite(child):
+                    raise ValueError(f'Nonfinite JSON float: {child}')
+            elif ct is dict or ct is list:
+                _assert_finite(child)
 
 
 def _integer(value, name, minimum, maximum):
@@ -81,49 +115,87 @@ def _portable_cursor(cursor, identity, location):
 
 
 def _encode_cursor(state):
-    return base64.urlsafe_b64encode(json.dumps(state, sort_keys=True, separators=(',', ':')).encode()).decode()
+    return base64.urlsafe_b64encode(_COMPACT_ENCODER.encode(state).encode('utf-8')).decode('ascii')
 
 
 def _event_identity(row):
     for key in ('run_id', 'attempt_id'):
-        if not isinstance(row.get(key), str) or not 1 <= len(row[key]) <= 128:
+        val = row.get(key)
+        if type(val) is not str or not 1 <= len(val) <= 128:
             raise ValueError(f'event {key} must be a nonempty string of at most 128 characters')
-    _integer(row.get('sequence'), 'event sequence', 1, 2 ** 63 - 1)
+    seq = row.get('sequence')
+    if type(seq) is not int or not 1 <= seq <= _MAX_SEQ_INT:
+        raise ValueError(f'event sequence must be an integer between 1 and {_MAX_SEQ_INT}')
 
 
-def _event(line, previous):
-    from foldlitedb.projection import load_json
+def _event(line, previous, *, _valid_catalogs=None):
     try:
-        row = load_json(line)
-        if not isinstance(row, dict) or type(row.get('schema_version')) is not int or row['schema_version'] not in (1, 2):
+        text = line.decode('utf-8') if isinstance(line, (bytes, bytearray, memoryview)) else line
+        row = _FAST_DECODER.decode(text)
+        if type(row) is not dict:
             raise ValueError('unsupported event schema')
-        if row['schema_version'] == 2:
-            for key in ('stream_id', 'stream_generation'):
-                if not isinstance(row.get(key), str) or not 1 <= len(row[key]) <= 128:
-                    raise ValueError(f'event {key} must be a nonempty string of at most 128 characters')
-            if not isinstance(row.get('catalog'), str) or not _HEX.fullmatch(row['catalog']):
-                raise ValueError('event catalog must be a lowercase SHA256 digest')
+        schema_version = row.get('schema_version')
+        if type(schema_version) is not int or (schema_version != 1 and schema_version != 2):
+            raise ValueError('unsupported event schema')
+        metrics = row.get('metrics') if 'metrics' in row else None
+        for k, v in row.items():
+            if k == 'metrics' and metrics is not None:
+                continue
+            vt = type(v)
+            if vt is float:
+                if not math.isfinite(v):
+                    raise ValueError(f'Nonfinite JSON float: {v}')
+            elif vt is dict or vt is list:
+                _assert_finite(v)
+        if schema_version == 2:
+            sid = row.get('stream_id')
+            if type(sid) is not str or not 1 <= len(sid) <= 128:
+                raise ValueError('event stream_id must be a nonempty string of at most 128 characters')
+            sgen = row.get('stream_generation')
+            if type(sgen) is not str or not 1 <= len(sgen) <= 128:
+                raise ValueError('event stream_generation must be a nonempty string of at most 128 characters')
+            cat = row.get('catalog')
+            if _valid_catalogs is None or cat not in _valid_catalogs:
+                if type(cat) is not str or not _HEX_MATCH(cat):
+                    raise ValueError('event catalog must be a lowercase SHA256 digest')
+                if _valid_catalogs is not None and len(_valid_catalogs) < 256:
+                    _valid_catalogs.add(cat)
             if 'metrics' in row:
-                if not isinstance(row['metrics'], dict) or any(
-                    not isinstance(key, str) or not 1 <= len(key) <= 256 or type(value) not in (int, float)
-                    for key, value in row['metrics'].items()
-                ):
+                if type(metrics) is not dict:
                     raise ValueError('event metrics must map IDs to finite scalar numbers')
-            if 'measurement_status' in row and not isinstance(row['measurement_status'], dict):
+                for mk, mv in metrics.items():
+                    mt = type(mv)
+                    if (type(mk) is not str or not 1 <= len(mk) <= 256
+                            or (mt is not float and mt is not int) or not math.isfinite(mv)):
+                        raise ValueError('event metrics must map IDs to finite scalar numbers')
+            if 'measurement_status' in row and type(row['measurement_status']) is not dict:
                 raise ValueError('measurement_status must be an object')
-        _event_identity(row)
-        _integer(row.get('step'), 'event step', 0, 2 ** 63 - 1)
-        if not isinstance(row.get('event'), str) or not row['event']:
+        elif 'metrics' in row and metrics is not None:
+            _assert_finite(metrics)
+        run_id = row.get('run_id')
+        attempt_id = row.get('attempt_id')
+        seq = row.get('sequence')
+        if type(run_id) is not str or not 1 <= len(run_id) <= 128:
+            raise ValueError('event run_id must be a nonempty string of at most 128 characters')
+        if type(attempt_id) is not str or not 1 <= len(attempt_id) <= 128:
+            raise ValueError('event attempt_id must be a nonempty string of at most 128 characters')
+        if type(seq) is not int or not 1 <= seq <= _MAX_SEQ_INT:
+            raise ValueError(f'event sequence must be an integer between 1 and {_MAX_SEQ_INT}')
+        step = row.get('step')
+        if type(step) is not int or not 0 <= step <= _MAX_SEQ_INT:
+            raise ValueError(f'event step must be an integer between 0 and {_MAX_SEQ_INT}')
+        ev_name = row.get('event')
+        if type(ev_name) is not str or not ev_name:
             raise ValueError('event name must be a nonempty string')
         if previous is None:
-            if row['sequence'] != 1:
+            if seq != 1:
                 raise ValueError('the first event must start an attempt at sequence 1')
-        elif row['run_id'] != previous['run_id']:
+        elif run_id != previous['run_id']:
             raise ValueError('run identity changed within the event log')
-        elif row['attempt_id'] == previous['attempt_id']:
-            if row['sequence'] != previous['sequence'] + 1:
+        elif attempt_id == previous['attempt_id']:
+            if seq != previous['sequence'] + 1:
                 raise ValueError('event sequence is not contiguous within the attempt')
-        elif row['sequence'] != 1:
+        elif seq != 1:
             raise ValueError('a new attempt must start at sequence 1')
         return row
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as exc:
@@ -170,9 +242,11 @@ def read_event_page(run_dir, cursor=None, *, limit=100, max_bytes=1048576, inclu
             raise ValueError('Source document run/stream/generation differs from its registration')
         return row
 
+    valid_catalogs = set()
+
     def consume(raw, saved):
-        row = validate_stream(_event(raw, saved['last']))
-        return row, {'last': {key: row[key] for key in ('run_id', 'attempt_id', 'sequence')}}
+        row = validate_stream(_event(raw, saved['last'], _valid_catalogs=valid_catalogs))
+        return row, {'last': {'run_id': row['run_id'], 'attempt_id': row['attempt_id'], 'sequence': row['sequence']}}
 
     page = read_jsonl_page(root / 'events.jsonl', state, consume=consume, encode=encode,
         limit=limit, max_bytes=max_bytes, include_cursors=include_cursors,

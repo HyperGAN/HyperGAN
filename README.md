@@ -1,6 +1,6 @@
 # HyperGAN documentation
 
-Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/eed2e2272ab621df43c70d91ca5f4727a59fbf3b/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/eed2e2272ab621df43c70d91ca5f4727a59fbf3b/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
+Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
 
 ## User guide
 
@@ -16,6 +16,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Image-folder data](image-data.md): image folders, preprocessing and dataset checks.
 - [Image previews and samples](image-previews.md): preview grids during training and `hypergan sample`.
 - [Image FID evaluation](image-fid.md): the pinned FID protocol and its `fid` extra.
+- [Whitepaper benchmark & diagnostic report](benchmarks.md): reproducible HyperGAN 2.2.0 / ParticleGAN 0.12.0 (`unified_v12`) vs Adam + R1 benchmarks with Inception/DINOv2 PRDC suites and sample grids.
 - [Web Observatory](local-web.md): `hypergan view`, the dashboard, authentication and the REST/SSE API.
 - [Observe a run and request a checkpoint](observation.md): events, progress and on-demand checkpoints.
 - [Recover training runs](recovery.md): checkpoints, resume and compatibility rules.
@@ -23,6 +24,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Public execution profiles](execution.md) and [execution profiles and preflight](execution-profiles.md): running on several devices.
 - [Multi-GPU readiness before a paid run](multigpu-readiness.md): local gates, larger GPU counts, transport settings and cloud recovery limits.
 - [Bounded scaling benchmark](scaling-benchmark.md): fixed-batch or weak-scaling measurements locally and on Modal, with resource estimates and rank evidence.
+- [Google Colab benchmark orchestrator](colab.md): crash-proof multi-VM Colab GPU training, checkpoint resume sync, and EMA bundle evaluation.
 - [Container profile](docker.md): building and running the Docker image.
 - [AMD ROCm readiness](rocm.md): ROCm support status and the preflight script; no ROCm hardware run backs it yet.
 - [Migrating from historical HyperGAN](migration.md): legacy configurations and checkpoints.
@@ -58,4 +60,4 @@ Contracts for contributors working on the engine, distributed execution and stor
 - [CI and PyPI releases](releasing.md)
 - [Versioned API docs and assets on S3](s3-releases.md)
 
-The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/eed2e2272ab621df43c70d91ca5f4727a59fbf3b/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/eed2e2272ab621df43c70d91ca5f4727a59fbf3b/reports), with older ones under `reports/archive/`.
+The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/eca2959f5802607a4480a64ff9bd5c00ef6bba35/reports), with older ones under `reports/archive/`.

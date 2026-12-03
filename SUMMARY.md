@@ -24,6 +24,8 @@
 
 * [Image FID evaluation](image-fid.md)
 
+* [HyperGAN 2.2.0 / ParticleGAN 0.12.0 (`unified_v12`) Reproducible Benchmark & Diagnostic Report](benchmarks.md)
+
 * [Web Observatory, Local Browser & Streaming API (`hypergan view`)](local-web.md)
 
 * [Observe a run and request a checkpoint](observation.md)
@@ -39,6 +41,8 @@
 * [Multi-GPU readiness before a paid run](multigpu-readiness.md)
 
 * [Bounded training scaling benchmark](scaling-benchmark.md)
+
+* [Google Colab benchmark orchestrator](colab.md)
 
 * [Container Profile (`Dockerfile`)](docker.md)
 

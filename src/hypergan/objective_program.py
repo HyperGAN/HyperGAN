@@ -408,7 +408,7 @@ def _uses_simplicial_manifold_loss(recipe, real, *, prior, is_discrete_prior, co
         if explicit_cap is not None and per_sample > int(explicit_cap):
             return False
         formulation = getattr(recipe, "effective_critic_formulation", None)
-        if formulation in ("unified_v11", "unified_v15", "axiom") and per_sample > 1024:
+        if formulation in ("unified_v11", "unified_v15", "unified_v16", "axiom") and per_sample > 1024:
             return False
         if (
             formulation in ("unified", "unified_v4", "r4_autograd_critic", "cond_fiber")
@@ -628,7 +628,7 @@ class _PullbackTrainerAdapter:
 
 
 def _select_pullback_kind(trainer, program, real, latent, ids):
-    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v15', 'unified_v11') or None."""
+    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
     if len(program.adversarial_terms) != 1 or program.objectives:
         return None
     term = program.adversarial_terms[0]
@@ -651,12 +651,21 @@ def _select_pullback_kind(trainer, program, real, latent, ids):
     if float(getattr(recipe, "t1_pullback_weight", 0.0) or 0.0) <= 0.0:
         return None
     reg_kind = getattr(recipe, "prior_regularizer", None)
-    if reg_kind not in ("axiom", "unified_v15", "unified_v11"):
+    if reg_kind not in ("axiom", "unified_v16", "unified_v15", "unified_v11"):
         return None
     adapter = _PullbackTrainerAdapter(trainer, term)
     if reg_kind == "axiom":
         from particlegan._axiom.prior import should_use_axiom_pullback
         return "axiom" if should_use_axiom_pullback(adapter, real) else None
+    if reg_kind == "unified_v16":
+        from particlegan._unified_v16 import should_use_unified_v16_pullback
+        from particlegan._unified_v16.obs_metric import extract_masked_observation
+        return (
+            "unified_v16"
+            if should_use_unified_v16_pullback(adapter, real, latent, ids)
+            and extract_masked_observation(real)[0] is None
+            else None
+        )
     if reg_kind == "unified_v15":
         from particlegan._unified_v15 import should_use_unified_v15_pullback
         return "unified_v15" if should_use_unified_v15_pullback(adapter, real, latent, ids) else None
@@ -693,6 +702,9 @@ def _run_pullback_generator_step(
         if rec_d is not None and hasattr(rec_d, "_simplicial_step"):
             rec_d._simplicial_step = False
         step_fn = axiom_pullback_step
+    elif kind == "unified_v16":
+        from particlegan._unified_v16 import unified_v16_pullback_step
+        step_fn = unified_v16_pullback_step
     elif kind == "unified_v15":
         from particlegan._unified_v15 import unified_v15_pullback_step
         step_fn = unified_v15_pullback_step

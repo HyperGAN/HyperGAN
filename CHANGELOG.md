@@ -4,6 +4,11 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **ParticleGAN `0.15.0` `unified_v16` default runtime, pullback, BF16 & DDP compatibility (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `tests/`).**
+  - Wired `formulation == "unified_v16"` into `ReferenceTrainer._bind_critic_record` and `_bind_generator_probe` (`bind_unified_v16_record`, `_attach_unified_v16_critic_hook`, `collect_conv_layouts`, and `record_unified_v16_generator_probe`), added `unified_v16_pullback_step` / `should_use_unified_v16_pullback` (respecting masked-observation gating) in `objective_program.py`, and exposed `"particlegan:unified_v16"` in `schema_info.py` and `execution_profiles.py`.
+  - Extended `ReplicatedTrainer` and `aggregation.py` to recognize `UnifiedV16StepRecord` / `UnifiedV16GANLoss` (4096 4D spatial cutoff, element-budgeted `_probe_batch_count` / `_select_probe_indices`, `_v16_g_peak_ref*`, `grad_sq_initialized` / `ema_grad_sq`, and `UnifiedV16Optimizer` `fast_rms_val` / `_ema_ref_data_scale` / `_prev_data_scale` / `_peak_data_scale` / `_ds_drop` state synchronization).
+  - Updated CPU, replicated, and CUDA BF16 test suites (`test_axiom_integration.py`, `test_released_recipe_config.py`, `test_replicated_recipe_parity.py`, `test_audit_core_metrics_fixes.py`, `test_training_precision_cuda.py`) for ParticleGAN's `unified_v16` default and added `unified_v16` record-binding, probe, multi-critic thermal, and checkpoint/resume tests.
+
 - **ParticleGAN `0.14.0` clean-slate Axiom v6 runtime, BF16 & DDP compatibility (`objective_program.py`, `training.py`, `distributed_training.py`, `aggregation.py`, `tests/`).**
   - Preserved Axiom v6's `CaptureEntry` (`_axiom_capture` namedtuple) in `objective_program._detach_score` via `.detached()` (preventing `CaptureEntry` from being coerced into a plain `tuple` and silently bypassing Law 3A Born-Infeld OT transport on CUDA `bf16_channels_last` or >16 KiB samples).
   - Updated `ReferenceTrainer._bind_critic_record` and `_bind_generator_probe` to import `_axiom_generator_hook` from `particlegan._axiom.state` and register composite generator probe modules in Axiom v6's WeakKeyDictionary maps (`set_module_record` / `_MOD_BN`).

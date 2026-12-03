@@ -8,7 +8,7 @@ from hypergan.config import load_config
 from hypergan.training import ReferenceTrainer, resume, train
 
 
-def _axiom_2d_model(*, multi_critic: bool = False):
+def _axiom_2d_model(*, multi_critic: bool = False, defaults: str = "particlegan:axiom"):
     networks = {
         "generator": {
             "role": "generator",
@@ -50,7 +50,7 @@ def _axiom_2d_model(*, multi_critic: bool = False):
     return {
         "format": "hypergan-model/1",
         "name": "test/axiom-2d",
-        "defaults": "particlegan",
+        "defaults": defaults,
         "data": {"builtin": "gaussian_grid"},
         "prior": {"kind": "particles", "z_dim": 4, "num_particles": 64, "initialization_seed": 2},
         "networks": networks,
@@ -170,6 +170,68 @@ def test_axiom_checkpoint_resume_exact_continuation(tmp_path: Path):
         torch.set_num_threads(prev_threads)
 
 
+def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
+    """Default preset ('particlegan' -> unified_v16) binds record, probe, thermal coordinator, and resumes."""
+    cfg = load_config(_axiom_2d_model(defaults="particlegan"))
+    trainer = ReferenceTrainer(cfg)
+    assert trainer.recipe.name == "unified_v16"
+    assert trainer.recipe.optimizer_family == "unified_v16_equil"
+    assert trainer.recipe.effective_critic_formulation == "unified_v16"
+    rec = trainer.opt_d.record
+    assert rec is not None
+    assert trainer.gan.record is rec
+    assert trainer.spread.unified_v16_record is rec
+    assert trainer.opt_g._unified_v16_record is rec
+    assert trainer.prior._unified_v16_record is rec
+    row, _ = trainer.update()
+    assert torch.isfinite(torch.tensor(row["d_loss"]))
+    assert torch.isfinite(torch.tensor(row["g_loss"]))
+
+    # Non-simplicial gaussian prior consumes the unified_v16 generator secant probe.
+    raw_ns = _axiom_2d_model(defaults="particlegan")
+    raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
+    raw_ns["losses"] = [
+        {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
+    ]
+    trainer_ns = ReferenceTrainer(load_config(raw_ns))
+    row_ns, _ = trainer_ns.update()
+    assert torch.isfinite(torch.tensor(row_ns["d_loss"]))
+    assert torch.isfinite(torch.tensor(row_ns["g_loss"]))
+    assert trainer_ns.opt_g.probe_consumptions >= 1
+    assert trainer_ns.opt_g.last_probe_consumed is True
+    assert trainer_ns.opt_d.record._g_probe_cache is None
+
+    # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV16StepRecord.
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan")))
+    assert mc_trainer.thermal_coordinator.active is True
+    rec_primary = mc_trainer.critic_optimizers["discriminator"].record
+    rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
+    rec_primary._thermal_scale = 0.25
+    rec_aux._thermal_scale = 0.80
+    assert mc_trainer.thermal_coordinator.synchronize() == 0.80
+    assert rec_primary._thermal_scale == 0.80
+    assert rec_aux._thermal_scale == 0.80
+
+    # Bit-exact checkpoint/resume continuation on unified_v16 BN-DCGAN conv model.
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan"))
+        full_dir = tmp_path / "v16_full"
+        assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
+        split_dir = tmp_path / "v16_split"
+        assert train(bn_cfg, split_dir, steps=4, checkpoint_every=2, stop_after_steps=2)["steps"] == 2
+        assert resume(split_dir)["status"] == "complete"
+        from hypergan.checkpoints import read_checkpoint
+        _, _, full_state = read_checkpoint(full_dir)
+        _, _, split_state = read_checkpoint(split_dir)
+        for k, v in full_state["graph"].items():
+            if isinstance(v, torch.Tensor):
+                torch.testing.assert_close(v, split_state["graph"][k], rtol=1e-6, atol=1e-6)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
 def test_unified_v15_record_binding_and_step():
     raw = _axiom_2d_model()
     raw["defaults"] = "particlegan:unified_v15"
@@ -223,13 +285,13 @@ class _SyntheticConvData:
         }
 
 
-def _axiom_conv_model(*, gen_bn: bool = True, disc_bn: bool = True):
+def _axiom_conv_model(*, gen_bn: bool = True, disc_bn: bool = True, defaults: str = "particlegan:axiom"):
     g_bn = "batch_norm()\n" if gen_bn else ""
     d_bn = "batch_norm()\n" if disc_bn else ""
     return {
         "format": "hypergan-model/1",
         "name": "test/axiom-conv-bn",
-        "defaults": "particlegan",
+        "defaults": defaults,
         "data": {
             "factory": f"{__name__}:_SyntheticConvData",
             "args": {"channels": 3, "height": 16, "width": 16},

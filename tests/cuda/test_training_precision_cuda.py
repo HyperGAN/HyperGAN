@@ -33,7 +33,7 @@ class _SyntheticImages:
         }
 
 
-def _conv_model_config(*, precision=None, use_bn=False, size=16, batch_size=8, steps=4, device="cuda:0"):
+def _conv_model_config(*, precision=None, use_bn=False, size=16, batch_size=8, steps=4, device="cuda:0", defaults="particlegan"):
     base = size // 4
     g_norm = "batch_norm()" if use_bn else "group_norm(8)"
     d_norm = "batch_norm()" if use_bn else ""
@@ -63,7 +63,7 @@ def _conv_model_config(*, precision=None, use_bn=False, size=16, batch_size=8, s
         {
             "format": "hypergan-model/1",
             "name": "test/cuda-conv-precision",
-            "defaults": "particlegan",
+            "defaults": defaults,
             "data": {"factory": f"{__name__}:_SyntheticImages", "args": {"channels": 3, "size": size}},
             "prior": {"kind": "particles", "z_dim": 16, "num_particles": 64, "initialization_seed": 2},
             "networks": {
@@ -302,36 +302,47 @@ def test_bn_dcgan_and_transgan_like_train_cleanly_in_bf16_with_zero_fallback():
         assert "discriminator" in trainer.graph._bf16_components
         assert getattr(trainer._generator_probe, form_attr, False) is expect_gen_bf16
 
-        # Instrument fwAD evaluator to prove BF16 fwAD succeeds on the first try
-        # with zero FP32 exception fallback and zero central-difference fallback.
+        # Instrument penalty evaluator(s) to prove BF16 succeeds on the first try
+        # with zero FP32 exception fallback and zero runtime fwAD-to-secant fallback.
         reg = trainer.penalty.regularizer
-        fwad_method = (
-            "_probe_batch"
-            if hasattr(reg, "_probe_batch")
-            else ("_fwad" if hasattr(reg, "_fwad") else "_eval_image_fwad_sq")
-        )
-        orig_eval = getattr(reg, fwad_method)
+        eval_methods = [
+            name
+            for name in (
+                "_probe_batch",
+                "_fwad",
+                "_eval_fwad_debiased_sq",
+                "_eval_fwad_exact_sq",
+                "_eval_secant_debiased_sq",
+                "_eval_image_fwad_sq",
+            )
+            if hasattr(reg, name)
+        ]
+        assert eval_methods, f"no known penalty evaluator on {type(reg).__name__}"
         fwad_invocations = []
 
-        def _spy_fwad(*args, **kwargs):
-            calls_in_eval = []
-            h = trainer.graph.models["discriminator"].register_forward_hook(
-                lambda _m, _a, _o: calls_in_eval.append(torch.is_autocast_enabled("cuda"))
-            )
-            try:
-                res = orig_eval(*args, **kwargs)
-            finally:
-                h.remove()
-            fwad_invocations.append(calls_in_eval)
-            return res
+        def _make_spy(orig_fn):
+            def _spy(*args, **kwargs):
+                calls_in_eval = []
+                h = trainer.graph.models["discriminator"].register_forward_hook(
+                    lambda _m, _a, _o: calls_in_eval.append(torch.is_autocast_enabled("cuda"))
+                )
+                try:
+                    res = orig_fn(*args, **kwargs)
+                finally:
+                    h.remove()
+                fwad_invocations.append(calls_in_eval)
+                return res
 
-        setattr(reg, fwad_method, _spy_fwad)
+            return _spy
+
+        for method_name in eval_methods:
+            setattr(reg, method_name, _make_spy(getattr(reg, method_name)))
         for _ in range(3):
             row, _ = trainer.update()
             assert all(math.isfinite(row[k]) for k in ("d_loss", "g_loss", "gradient_penalty"))
-        assert fwad_invocations, f"expected {fwad_method} to execute during training"
-        assert all(calls == [True] for calls in fwad_invocations), (
-            f"unexpected fwAD fallback(s): {fwad_invocations}"
+        assert fwad_invocations, f"expected one of {eval_methods} to execute during training"
+        assert all(calls and all(calls) for calls in fwad_invocations), (
+            f"unexpected BF16 fallback(s): {fwad_invocations}"
         )
         if hasattr(reg, "_fwad_unsupported"):
             assert not reg._fwad_unsupported, f"fwAD fell back to secant: {reg._fwad_unsupported}"
@@ -499,7 +510,7 @@ def test_non_particlegan_defaults_hypergan_trains_cleanly_in_bf16_channels_last(
 def test_bf16_detached_real_score_preserves_axiom_transport_capture():
     """Detaching real_score after BF16->FP32 float_output must preserve CaptureEntry for AxiomTransportLoss."""
     # 16x16 (dim=768 <= 1024): AxiomTransportLoss runs on every generator step.
-    cfg = _conv_model_config(precision="bf16_channels_last", use_bn=True, size=16, steps=4)
+    cfg = _conv_model_config(precision="bf16_channels_last", use_bn=True, size=16, steps=4, defaults="particlegan:axiom")
     trainer = ReferenceTrainer(cfg)
     assert trainer.recipe.effective_critic_formulation == "axiom"
 
@@ -530,7 +541,7 @@ def test_bf16_detached_real_score_preserves_axiom_transport_capture():
     assert len(transport_calls) == 4, f"expected 4 AxiomTransportLoss calls, got {len(transport_calls)}"
 
     # Continuous 32x32 (dim=3072): captures and projected AxiomTransportLoss both succeed on every step.
-    cfg_32 = _conv_model_config(precision="bf16_channels_last", use_bn=True, size=32, steps=2)
+    cfg_32 = _conv_model_config(precision="bf16_channels_last", use_bn=True, size=32, steps=2, defaults="particlegan:axiom")
     trainer_32 = ReferenceTrainer(cfg_32)
     captured_32 = []
     orig_resolve_32 = trainer_32.gan._resolve_capture_pair

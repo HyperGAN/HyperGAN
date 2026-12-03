@@ -203,7 +203,7 @@ def _synchronize_optimizer_moments(
     """
     group_world = dist.get_world_size()
     rank = dist.get_rank()
-    float_scalar_keys = ("log2_ref", "peak_rms_val")
+    float_scalar_keys = ("log2_ref", "peak_rms_val", "fast_rms_val")
     bool_scalar_keys = ("log2_init",)
 
     for opt in opts:
@@ -522,6 +522,24 @@ def _synchronize_optimizer_regularizers(
                 opt._g_peak_ref_t = None
         if hasattr(opt, "_prev_flip_sketch"):
             _sync_unit_sketch(opt, "_prev_flip_sketch", comm_device, world_size)
+        if hasattr(opt, "_ema_ref_data_scale") and hasattr(opt, "_ds_drop"):
+            v16_ds = torch.tensor(
+                [
+                    float(getattr(opt, "_ema_ref_data_scale", 0.0)),
+                    float(getattr(opt, "_prev_data_scale", 0.0)),
+                    float(getattr(opt, "_peak_data_scale", 0.0)),
+                    float(getattr(opt, "_ds_drop", 1.0)),
+                ],
+                dtype=torch.float64,
+                device=comm_device,
+            )
+            dist.all_reduce(v16_ds, op=dist.ReduceOp.SUM)
+            v16_ds /= world_size
+            v16_vals = v16_ds.tolist()
+            opt._ema_ref_data_scale = max(0.0, float(v16_vals[0]))
+            opt._prev_data_scale = max(0.0, float(v16_vals[1]))
+            opt._peak_data_scale = max(0.0, float(v16_vals[2]))
+            opt._ds_drop = max(0.0, min(1.0, float(v16_vals[3])))
         if hasattr(opt, "ema_step_cos"):
             ax_sc = torch.tensor(
                 [
@@ -805,6 +823,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
             int(bool(rec.t1c_het_initialized)),
             int(bool(rec.chart_initialized)),
             int(bool(getattr(rec, "margin_initialized", False))),
+            int(bool(getattr(rec, "grad_sq_initialized", False))),
         ],
         dtype=torch.int32,
         device=comm_device,
@@ -818,6 +837,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
     chart_flag = bool(f_vals[4])
     if hasattr(rec, "margin_initialized"):
         rec.margin_initialized = bool(f_vals[5])
+    if hasattr(rec, "grad_sq_initialized"):
+        rec.grad_sq_initialized = bool(f_vals[6])
 
     scalars = torch.tensor(
         [
@@ -836,6 +857,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
             float(getattr(rec, "ema_margin", 0.0)),
             float(getattr(rec, "ema_push_res", 1.0)),
             float(getattr(rec, "_g_func_gain", 1.0)),
+            float(getattr(rec, "ema_grad_sq", 1.0)),
         ],
         dtype=torch.float64,
         device=comm_device,
@@ -862,6 +884,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         rec.ema_push_res = max(0.0, float(s_vals[13]))
     if hasattr(rec, "_g_func_gain"):
         rec._g_func_gain = max(1e-6, min(1.0, float(s_vals[14])))
+    if hasattr(rec, "ema_grad_sq"):
+        rec.ema_grad_sq = max(1e-8, float(s_vals[15]))
 
     phase_meta = torch.tensor(
         [float(rec.t1c_chord_phase), float(rec.revival_phase), float(int(rec.revivals))],
@@ -993,21 +1017,26 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
                 if hasattr(bank, "restore_device"):
                     bank.restore_device(comm_device)
 
-    if getattr(type(rec), "__module__", "").startswith("particlegan._unified_v15") or hasattr(rec, "_v15_g_peak_ref"):
-        rv_t = getattr(rec, "_v15_g_peak_ref_t", None)
-        has_v15_ref = hasattr(rec, "_v15_g_peak_ref") or isinstance(rv_t, torch.Tensor)
-        v15_val = float(rv_t.item()) if isinstance(rv_t, torch.Tensor) else float(getattr(rec, "_v15_g_peak_ref", 0.0))
-        v15_buf = torch.tensor(
-            [float(int(has_v15_ref)), v15_val if has_v15_ref else 0.0],
-            dtype=torch.float64,
-            device=comm_device,
-        )
-        dist.all_reduce(v15_buf, op=dist.ReduceOp.SUM)
-        v15_cnt = int(round(v15_buf[0].item()))
-        if v15_cnt > 0:
-            rec._v15_g_peak_ref = max(0.0, float((v15_buf[1] / v15_cnt).item()))
-            if hasattr(rec, "_v15_g_peak_ref_t"):
-                rec._v15_g_peak_ref_t = None
+    for prefix, mod_prefix in (
+        ("_v15_g_peak_ref", "particlegan._unified_v15"),
+        ("_v16_g_peak_ref", "particlegan._unified_v16"),
+    ):
+        t_attr = f"{prefix}_t"
+        if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):
+            rv_t = getattr(rec, t_attr, None)
+            has_ref = hasattr(rec, prefix) or isinstance(rv_t, torch.Tensor)
+            val = float(rv_t.item()) if isinstance(rv_t, torch.Tensor) else float(getattr(rec, prefix, 0.0))
+            buf = torch.tensor(
+                [float(int(has_ref)), val if has_ref else 0.0],
+                dtype=torch.float64,
+                device=comm_device,
+            )
+            dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+            cnt = int(round(buf[0].item()))
+            if cnt > 0:
+                setattr(rec, prefix, max(0.0, float((buf[1] / cnt).item())))
+                if hasattr(rec, t_attr):
+                    setattr(rec, t_attr, None)
 
     if hasattr(rec, "restore_device_state"):
         rec.restore_device_state(comm_device)

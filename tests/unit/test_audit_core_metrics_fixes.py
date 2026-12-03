@@ -160,7 +160,8 @@ def test_generator_probe_post_component_referencing_generated():
 
 
 @pytest.mark.parametrize("defaults_spec,expected_kind", [
-    ("particlegan", "axiom"),
+    ("particlegan", "unified_v16"),
+    ("particlegan:axiom", "axiom"),
     ("particlegan:unified_v15", "unified_v15"),
     ("particlegan:unified_v11", "unified_v11"),
 ])
@@ -211,7 +212,7 @@ def test_pullback_step_runs_on_unconditional_2d_mog(defaults_spec, expected_kind
 def test_axiom_pullback_runs_on_point_mass_and_skips_when_objectives_present():
     """Axiom pullback triggers on point-mass 2D data and is skipped when auxiliary objectives exist."""
     base_cfg = resolve_config({
-        "defaults": "particlegan",
+        "defaults": "particlegan:axiom",
         "data": {"factory": f"{__name__}:_PointMass2D", "args": {"value": 0.5}},
         "prior": {"kind": "particles", "args": {"num_particles": 16, "z_dim": 4}, "initialization_seed": 2},
         "components": {
@@ -873,5 +874,5 @@ def test_examples_cifar10_transgan_uses_particlegan_defaults():
     model = hg.load(example_path)
     assert model.spec.get("defaults") == "particlegan"
     resolved = load_config(example_path)
-    assert resolved.get("recipe", {}).get("name") == "axiom"
-    assert resolved["recipe"]["critic_formulation"] == "axiom"
+    assert resolved.get("recipe", {}).get("name") == "unified_v16"
+    assert resolved["recipe"]["critic_formulation"] == "unified_v16"

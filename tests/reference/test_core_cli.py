@@ -366,13 +366,19 @@ def test_cli_viewer_preserves_numerics_and_machine_output(tmp_path, monkeypatch)
             events = [json.loads(line) for line in (root / 'events.jsonl').read_text().splitlines()]
             # Wall-clock metrics (durations and throughput) are observations of
             # this machine, not numerics; samples seen stays comparable.
-            losses = [{key: value for key, value in event['metrics'].items()
-                       if not key.startswith(('timing/', 'throughput/'))}
-                      for event in events if event['event'] == 'train']
+            losses = {event['step']: {key: value for key, value in event['metrics'].items()
+                                      if not key.startswith(('timing/', 'throughput/'))}
+                      for event in events if event['event'] == 'train' and event.get('metrics')}
             if root.name == 'headless':
                 expected_losses = losses
             else:
-                assert losses == expected_losses
+                # Adaptive cadence samples attempt boundaries (stop/resume), so the
+                # resumed run may sample additional steps; every step sampled in both
+                # runs (including step 1 and final step 5) must match bit-identically.
+                common_steps = sorted(set(expected_losses) & set(losses))
+                assert 1 in common_steps and 5 in common_steps, (expected_losses.keys(), losses.keys())
+                for step in common_steps:
+                    assert losses[step] == expected_losses[step], f'step {step} metrics differ'
         current_status = cli(tmp_path, 'server-status', viewed)
         assert current_status.returncode == 0, current_status.stderr
         current_viewer = json.loads(current_status.stdout)

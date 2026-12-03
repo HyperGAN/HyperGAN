@@ -65,7 +65,7 @@ samples = 256
 batch_size = 64
 seed = 7
 direction = "maximize"
-data = { dataset = "toy_project:GridPoints", args = { side = 5, size = 512, split = "holdout" } }
+data = { dataset = "toy_project:GridPoints", args = { side = 5, size = 512, split = "holdout" }, shuffle = false }
 
 [evaluations.nearest]                  # no `every`: runs only when asked
 fn = "toy_project:mean_nearest_distance"
@@ -74,4 +74,4 @@ samples = 256
 batch_size = 64
 seed = 7
 direction = "minimize"
-data = { dataset = "toy_project:GridPoints", args = { side = 5, size = 512, split = "holdout" } }
+data = { dataset = "toy_project:GridPoints", args = { side = 5, size = 512, split = "holdout" }, shuffle = false }

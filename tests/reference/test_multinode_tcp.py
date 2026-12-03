@@ -397,12 +397,22 @@ def test_2node_checkpoint_save_and_resume_across_nodes(tmp_path):
 
 
 def test_multinode_preflight_construction_cpu(tmp_path):
-    """Test 6: Preflight runtime validation passes on multi-node CPU profile."""
-    from hypergan.config import resolve_config
-    from hypergan.execution_preflight import preflight
-    from hypergan.execution_profiles import resolve_execution_profile
-
+    """Test 6: Preflight runtime validation passes across 2-node CPU TCP rendezvous."""
     port = get_free_tcp_port()
+    script = tmp_path / "run_preflight_node.py"
+    script.write_text(r'''
+import json
+import sys
+from pathlib import Path
+from hypergan.config import resolve_config
+from hypergan.execution_preflight import preflight
+from hypergan.execution_profiles import resolve_execution_profile
+
+
+def main():
+    node_rank = int(sys.argv[1])
+    port = int(sys.argv[2])
+    out_path = Path(sys.argv[3])
     cfg = resolve_config({
         'components': {
             'generator': {'factory': 'mlp', 'args': {'input_dim': 4, 'output_dim': 2, 'hidden': [8]}, 'inputs': {'x': 'latent'}},
@@ -418,17 +428,45 @@ def test_multinode_preflight_construction_cpu(tmp_path):
             'name': 'cpu-replicated-gloo',
             'world_size': 2,
             'nodes': 2,
-            'node_rank': 0,
+            'node_rank': node_rank,
             'ranks_per_node': 1,
             'rendezvous': f'tcp://127.0.0.1:{port}',
         },
-        'preflight': {'timeout': 15, 'collective_timeout': 5},
+        'preflight': {'timeout': 30, 'collective_timeout': 15},
     }
     resolved = resolve_execution_profile(raw_profile, cfg)
     report = preflight(cfg, resolved)
-    assert report['status'] == 'passed'
-    assert report['identity']['execution']['nodes'] == 2
-    assert report['identity']['execution']['ranks_per_node'] == 1
+    out_path.write_text(json.dumps(report), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()
+''', encoding='utf-8')
+
+    env = make_multinode_env()
+    out0 = tmp_path / "preflight-node-0.json"
+    out1 = tmp_path / "preflight-node-1.json"
+    p0 = subprocess.Popen([sys.executable, str(script), "0", str(port), str(out0)],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p1 = subprocess.Popen([sys.executable, str(script), "1", str(port), str(out1)],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout0, stderr0 = p0.communicate(timeout=45)
+        stdout1, stderr1 = p1.communicate(timeout=45)
+    finally:
+        for proc in (p0, p1):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    assert p0.returncode == 0, f"node 0 failed:\n{stdout0}\n{stderr0}"
+    assert p1.returncode == 0, f"node 1 failed:\n{stdout1}\n{stderr1}"
+    report0 = json.loads(out0.read_text(encoding='utf-8'))
+    report1 = json.loads(out1.read_text(encoding='utf-8'))
+    assert report0['status'] == 'passed' and report1['status'] == 'passed'
+    assert report0['identity']['execution']['nodes'] == report1['identity']['execution']['nodes'] == 2
+    assert report0['identity']['execution']['ranks_per_node'] == report1['identity']['execution']['ranks_per_node'] == 1
+    assert report0['identity']['execution']['node_rank'] == 0 and report1['identity']['execution']['node_rank'] == 1
+    assert report0['identity']['initial_state_sha256'] == report1['identity']['initial_state_sha256']
 
 
 # ==============================================================================

@@ -1172,7 +1172,7 @@ class ObservationService:
         while True:
             try:
                 frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
-                for idx, (frame, cursor) in enumerate(zip(frames, cursors), 1):
+                for idx, (frame, cursor) in enumerate(zip(frames, cursors, strict=True), 1):
                     if stream.stream_id in self.source_paths:
                         generation = frame.get('stream_generation', frame['run_id'])
                         if stream.generation is not None and stream.generation != generation:

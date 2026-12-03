@@ -5,10 +5,10 @@ Pure, torch-free timing and batching helpers shared by the training controller
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
 import time
+from dataclasses import dataclass
 
 DEFAULT_METRIC_TARGET_FPS = 2.0
 MIN_TARGET_FPS = 0.1
@@ -141,7 +141,7 @@ class AdaptiveMetricCadence:
             sps = 1.0 / self.ema_step_seconds
             if math.isfinite(sps):
                 self.steps_per_second = sps
-                desired = max(self.min_stride, min(self.max_stride, int(round(sps / self.target_fps)) or 1))
+                desired = max(self.min_stride, min(self.max_stride, round(sps / self.target_fps) or 1))
                 if desired <= 1:
                     self.effective_every_steps = self.min_stride
                 elif (
@@ -205,7 +205,7 @@ class AdaptiveMetricCadence:
             reason = 'frame_deadline'
             if dt > 0.0 and self._steps_since_publish > 0:
                 window_sps = self._steps_since_publish / dt
-                desired = max(self.min_stride, min(self.max_stride, int(round(window_sps / self.target_fps)) or 1))
+                desired = max(self.min_stride, min(self.max_stride, round(window_sps / self.target_fps) or 1))
                 self.effective_every_steps = desired
         elif self._steps_since_publish >= self.max_stride:
             publish = True
@@ -288,7 +288,7 @@ class AdaptiveStreamPacer:
             return 0.0
         ts = self._clock() if now is None else float(now)
         remaining = (self._last_emit_time + self.frame_interval) - ts
-        return remaining if remaining > 0.0 else 0.0
+        return max(0.0, remaining)
 
     def max_frames_for_tick(self, lag_frames: int) -> int:
         """How many raw frames to scan into one tick (byte-bounded by build_frame_batch)."""

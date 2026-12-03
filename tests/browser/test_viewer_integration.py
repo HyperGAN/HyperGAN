@@ -836,3 +836,274 @@ def test_live_named_scores_backfill_retry_and_reload(real_viewer):
         assert cards.locator('.chart-canvas canvas').count() == 12
         page.reload()
     assert not errors
+
+
+def test_adaptive_framed_streaming_handles_fast_burst_without_queue_overflow_or_reconnect_loop(real_viewer, monkeypatch):
+    experiment, session, token, page, context, errors, requests = real_viewer
+    experiment.create(3)
+    sign_in(page, session, token)
+    page.locator('#g-loss').filter(has_text='3').wait_for()
+    page.locator('#connection').filter(has_text='Live stream').wait_for()
+
+    stream_queries = [parse_qs(urlparse(url).query) for url in requests if '/stream?' in url]
+    adaptive_queries = [q for q in stream_queries if q.get('framing') == ['adaptive']]
+    assert len(adaptive_queries) == 1, stream_queries
+    assert adaptive_queries[0].get('series') == ['loss/g_total']
+    # Any stream opened before bootstrap completes must stay control-only (frames=0).
+    for query in stream_queries:
+        if query.get('framing') != ['adaptive']:
+            assert query.get('frames') == ['0'], query
+
+    monkeypatch.setattr(
+        Reducer,
+        'add',
+        lambda *args, **kwargs: pytest.fail('Live adaptive streaming ran server reduction'),
+    )
+
+    # Burst-append 600 rapid training events (450 empty cadence rows + 150 sampled rows)
+    # in one shot and project them at once.
+    burst_lines = []
+    for offset in range(1, 601):
+        step = 3 + offset
+        experiment.sequence += 1
+        event = {
+            'schema_version': 2,
+            'run_id': experiment.manifest['run_id'],
+            'stream_id': 'training',
+            'stream_generation': 'browser-run',
+            'attempt_id': experiment.manifest['attempt_id'],
+            'sequence': experiment.sequence,
+            'step': step,
+            'event': 'train',
+            'catalog': experiment.catalog_revision,
+        }
+        if offset == 600:
+            event['metrics'] = {'loss/g_total': 42.5}
+        elif offset % 4 == 0:
+            event['metrics'] = {'loss/g_total': round(1.0 + offset / 100.0, 4)}
+        burst_lines.append(json.dumps(event, allow_nan=False).encode() + b'\n')
+    with (experiment.root / 'events.jsonl').open('ab') as handle:
+        handle.writelines(burst_lines)
+    experiment.manifest['steps'] = 603
+    experiment.publish()
+    experiment.project()
+
+    page.locator('#stream-position[data-projection="604"]').wait_for(timeout=15000)
+    page.locator('#g-loss').filter(has_text='42.5').wait_for(timeout=15000)
+    assert page.locator('#step').inner_text().replace(',', '') == '603'
+    assert page.locator('#connection').inner_text() == 'Live stream'
+    notice_text = page.locator('#notice').inner_text() if page.locator('#notice').is_visible() else ''
+    assert 'queue reached its limit' not in notice_text
+    assert 'Delivery gap' not in notice_text
+
+    # No reconnect loop occurred during the 600-event burst.
+    post_burst_adaptive = [
+        parse_qs(urlparse(url).query)
+        for url in requests
+        if '/stream?' in url and parse_qs(urlparse(url).query).get('framing') == ['adaptive']
+    ]
+    assert len(post_burst_adaptive) == 1, post_burst_adaptive
+
+    # Critical non-droppable evaluation event arrives cleanly right after the burst.
+    publish_evaluation(experiment, 'a' * 32, 'scalar', 1.25, step=603)
+    quality = page.locator('#evaluation-items li[data-metric="quality"]')
+    quality.filter(has_text='1.25 distance').wait_for(timeout=10000)
+    assert not errors
+
+
+def test_view_worker_frame_batch_atomic_rollback_and_batched_reduction_parity(real_viewer):
+    experiment, session, token, page, context, errors, _requests = real_viewer
+    experiment.create(3)
+    sign_in(page, session, token)
+    page.locator('#g-loss').filter(has_text='3').wait_for()
+
+    catalog_path = experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json'
+    def_hash = json.loads(catalog_path.read_text())['metrics']['loss/g_total']['definition_hash']
+    bootstrap_url = (
+        f'{session.origin}/api/v1/runs/browser-run/views/{MapSpec().revision}/bootstrap'
+        '?series=loss/g_total&bucket_steps=100'
+    )
+    deadline = time.monotonic() + 10
+    bootstrap = None
+    while time.monotonic() < deadline:
+        bootstrap_resp = context.request.get(bootstrap_url)
+        if bootstrap_resp.status == 200:
+            bootstrap = bootstrap_resp.json()
+            break
+        assert bootstrap_resp.status == 202, (bootstrap_resp.status, bootstrap_resp.text())
+        time.sleep(0.05)
+    assert bootstrap is not None
+    assert bootstrap['projection_sequence'] == 4
+
+    outcome = page.evaluate(
+        """async ({ bootstrap, defHash }) => {
+          const worker = new Worker('/assets/view-worker.js', { type: 'module' });
+          let nextId = 1;
+          const call = (payload) => new Promise((resolve, reject) => {
+            const id = nextId++;
+            const onMessage = ({ data }) => {
+              if (data.id !== id) return;
+              cleanup();
+              if (data.error) reject(new Error(data.error));
+              else resolve(data.ok);
+            };
+            const onError = (err) => {
+              cleanup();
+              reject(new Error(err.message || 'Worker error'));
+            };
+            const cleanup = () => {
+              worker.removeEventListener('message', onMessage);
+              worker.removeEventListener('error', onError);
+            };
+            worker.addEventListener('message', onMessage);
+            worker.addEventListener('error', onError);
+            worker.postMessage({ id, ...payload });
+          });
+          const hex = (n) => n.toString(16).padStart(64, '0');
+          try {
+            const boot = await call({ op: 'bootstrap', bootstrap, selected: ['loss/g_total'] });
+            const streamId = `projection:${bootstrap.map_revision}`;
+            const batchOk = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-10',
+                start_sequence: 5,
+                end_sequence: 10,
+                frame_count: 6,
+                emitted_frames: 3,
+                latest_step: 9,
+                frames: [
+                  {
+                    projection_sequence: 5,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 4 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 4], id: hex(5), definition_hash: defHash, value: 10.0 }],
+                  },
+                  {
+                    projection_sequence: 7,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 6 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 6], id: hex(7), definition_hash: defHash, value: 2.5 }],
+                  },
+                  {
+                    projection_sequence: 10,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 9 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 9], id: hex(10), definition_hash: defHash, value: 18.75 }],
+                  },
+                ],
+              },
+            });
+
+            const replay = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-10',
+                start_sequence: 5,
+                end_sequence: 10,
+                frames: [],
+              },
+            });
+
+            let gapError = null;
+            try {
+              await call({
+                op: 'frame_batch',
+                batch: {
+                  stream_id: streamId,
+                  map_revision: bootstrap.map_revision,
+                  run_id: bootstrap.run_id,
+                  cursor: 'cursor:batch-14',
+                  start_sequence: 12,
+                  end_sequence: 14,
+                  frames: [],
+                },
+              });
+            } catch (err) {
+              gapError = err.message;
+            }
+
+            let badError = null;
+            try {
+              await call({
+                op: 'frame_batch',
+                batch: {
+                  stream_id: streamId,
+                  map_revision: bootstrap.map_revision,
+                  run_id: bootstrap.run_id,
+                  cursor: 'cursor:batch-12-bad',
+                  start_sequence: 11,
+                  end_sequence: 12,
+                  frames: [
+                    {
+                      projection_sequence: 11,
+                      source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 10 },
+                      emissions: [{ key: ['loss/g_total', 'attempt-a', 10], id: hex(11), definition_hash: defHash, value: 99.0 }],
+                    },
+                    {
+                      projection_sequence: 12,
+                      source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 11 },
+                      emissions: [{ key: ['loss/g_total', 'attempt-a', 11], id: hex(12), definition_hash: defHash, value: null }],
+                    },
+                  ],
+                },
+              });
+            } catch (err) {
+              badError = err.message;
+            }
+
+            const afterRollback = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-11-ok',
+                start_sequence: 11,
+                end_sequence: 11,
+                frames: [
+                  {
+                    projection_sequence: 11,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 10 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 10], id: hex(11), definition_hash: defHash, value: 5.0 }],
+                  },
+                ],
+              },
+            });
+
+            return { bootSeq: boot.projection_sequence, batchOk, replay, gapError, badError, afterRollback };
+          } finally {
+            worker.terminate();
+          }
+        }""",
+        {'bootstrap': bootstrap, 'defHash': def_hash},
+    )
+
+    assert outcome['bootSeq'] == 4
+    assert outcome['batchOk']['projection_sequence'] == 10
+    assert outcome['batchOk']['cursor'] == 'cursor:batch-10'
+    assert outcome['batchOk']['latestStep'] == 9
+    group = outcome['batchOk']['groups'][0]['value']
+    assert group['count'] == 6
+    assert group['first']['value'] == 1.0
+    assert group['min']['value'] == 1.0
+    assert group['max']['value'] == 18.75
+    assert group['last']['value'] == 18.75
+
+    assert outcome['replay']['replay'] is True
+    assert outcome['replay']['groups'] == []
+    assert outcome['replay']['projection_sequence'] == 10
+
+    assert outcome['gapError'] == 'Coverage gap; bootstrap required'
+    assert outcome['badError'] == 'Invalid contribution'
+
+    assert outcome['afterRollback']['projection_sequence'] == 11
+    assert outcome['afterRollback']['cursor'] == 'cursor:batch-11-ok'
+    post_group = outcome['afterRollback']['groups'][0]['value']
+    assert post_group['count'] == 7
+    assert post_group['max']['value'] == 18.75
+    assert post_group['last']['value'] == 5.0
+    assert not errors

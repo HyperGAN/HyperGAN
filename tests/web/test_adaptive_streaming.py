@@ -319,10 +319,15 @@ def test_stream_http_validation_capabilities_openapi_and_real_asgi_adaptive_stre
 
         schema = client.get('/api/v1/openapi.json').json()
         assert 'StreamFrameBatch' in schema['components']['schemas']
-        stream_op = schema['paths']['/api/v1/runs/{run_id}/stream']['get']
-        assert 'frame_batch' in stream_op['x-sse-events']
-        param_names = {p['name'] for p in stream_op['parameters']}
-        assert {'frames', 'framing', 'series', 'target_fps'} <= param_names
+        for stream_path in ('/api/v1/stream', '/api/v1/runs/{run_id}/stream'):
+            stream_op = schema['paths'][stream_path]['get']
+            assert 'frame_batch' in stream_op['x-sse-events']
+            params_by_name = {p['name']: p for p in stream_op['parameters']}
+            assert {'frames', 'framing', 'series', 'target_fps'} <= set(params_by_name)
+            assert params_by_name['series']['required'] is False
+        bootstrap_op = schema['paths']['/api/v1/runs/{run_id}/views/{map_revision}/bootstrap']['get']
+        bootstrap_params = {p['name']: p for p in bootstrap_op['parameters']}
+        assert bootstrap_params['series']['required'] is True
 
         # Invalid query parameters are rejected as HTTP 400 before streaming begins.
         for bad_params in (

@@ -185,5 +185,6 @@ def enrich(document):
             operation['x-sse-events'] = {'frame': ref('StreamFrame'), 'frame_batch': ref('StreamFrameBatch'), **{name: ref('StreamControl') for name in
                 ('ready', 'heartbeat', 'stream_added', 'metadata', 'artifacts', 'bootstrap_ready', 'gap', 'reset_required', 'discovery_error')}}
         operation['parameters'].extend({'name': name, 'in': 'query', 'schema': schema,
-                                         'required': name == 'series'} for name, schema in query.items())
+                                         'required': name == 'series' and path.endswith('/bootstrap')}
+                                        for name, schema in query.items())
     return document

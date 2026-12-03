@@ -650,9 +650,9 @@ class _Lowering:
         for name, metric in _table(spec.pop('custom', {}), 'metrics.custom').items():
             raw_custom.append((name, metric, f'metrics.custom.{name}'))
         for name in list(spec.keys()):
-            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides') and isinstance(spec[name], dict):
+            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps') and isinstance(spec[name], dict):
                 raw_custom.append((name, spec.pop(name), f'metrics.{name}'))
-        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides'})
+        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps'})
         custom = {}
         for name, metric, location in raw_custom:
             metric = deepcopy(_table(metric, location, {'fn', 'factory', 'args', 'inputs', 'every_steps', 'every', 'timeout', 'on_error',

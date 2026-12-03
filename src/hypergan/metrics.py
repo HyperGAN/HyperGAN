@@ -167,11 +167,18 @@ def preview_metrics_enabled(config):
 
 
 def validate_metrics(config):
+    from .stream_cadence import VALID_METRIC_CADENCES, validate_target_fps
     spec = config['metrics']
     if spec['preset'] not in ('standard', 'none'):
         raise ValueError('metrics.preset must be standard or none')
     if type(spec['every_steps']) is not int or spec['every_steps'] < 1:
         raise ValueError('metrics.every_steps must be a positive integer')
+    if 'cadence' in spec and spec['cadence'] not in VALID_METRIC_CADENCES:
+        raise ValueError(f'metrics.cadence must be one of {", ".join(VALID_METRIC_CADENCES)}')
+    if 'target_fps' in spec and spec['target_fps'] is not None:
+        validate_target_fps(spec['target_fps'], 'metrics.target_fps')
+        if spec.get('cadence') == 'fixed':
+            raise ValueError('metrics.target_fps cannot be combined with metrics.cadence = "fixed"')
     validate_custom(spec['custom'])
     available = _available(config)
     if set(available) & set(spec['custom']):
@@ -451,7 +458,7 @@ def read_catalog(run_dir, revision=None, *, _open_file=None):
     return catalog
 
 
-def select_metrics(config, catalog, row, step, step_seconds, progress=None):
+def select_metrics(config, catalog, row, step, step_seconds, progress=None, *, publish_now=None):
     """Sample the completed boundary, never average skipped steps or recompute.
 
     ``progress`` carries controller-measured scalars for this same boundary
@@ -464,7 +471,8 @@ def select_metrics(config, catalog, row, step, step_seconds, progress=None):
     )
     if not has_train_metrics:
         return {}, {}, 'disabled'
-    if step % config['metrics']['every_steps']:
+    should_sample = (step % config['metrics']['every_steps'] == 0) if publish_now is None else bool(publish_now)
+    if not should_sample:
         return {}, {}, 'cadence'
     if progress is not None and (not isinstance(progress, dict)
                                  or any(not isinstance(key, str) for key in progress)):

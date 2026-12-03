@@ -632,8 +632,8 @@ def test_configured_snapshot_metrics_visible_before_results_and_live_schedule(re
     # The label already is the metric id, so the id is not repeated under it.
     assert interval.locator('p.quiet').count() == 0
     assert interval.locator('.chart-canvas').count() == 0
-    # Device and busy policy are one expansion away, not in the tile body.
-    assert 'cuda:1' not in interval.inner_text()
+    # Device chip is shown cleanly on the tile; full policy/history stay inside Details.
+    assert 'cuda:1' in interval.locator('.evaluation-meta').inner_text()
     interval.locator('details.evaluation-results > summary').click()
     interval.locator('details p.quiet').filter(has_text='Device cuda:1').wait_for()
     assert 'On busy · skip' in interval.inner_text()
@@ -1106,4 +1106,93 @@ def test_view_worker_frame_batch_atomic_rollback_and_batched_reduction_parity(re
     assert post_group['count'] == 7
     assert post_group['max']['value'] == 18.75
     assert post_group['last']['value'] == 5.0
+    assert not errors
+
+
+def test_live_evaluation_activity_modes_progress_and_no_spurious_alerts(real_viewer):
+    experiment, session, token, page, _, errors, _ = real_viewer
+    experiment.create()
+    catalog_path = experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json'
+    catalog = json.loads(catalog_path.read_text())
+    for metric, label, dev in (
+        ('fid50k_train', 'Inception FID (50k)', 'cuda:1'),
+        ('dinov2_fd', 'DINOv2 FD', 'cuda:1'),
+    ):
+        definition = dict(
+            kind='scalar', source=f'custom:{metric}', scope='snapshot', label=label,
+            specification={'trigger': 'interval', 'every_steps': 2500, 'execution_mode': 'pause',
+                           'evaluation': {'device': dev, 'sample_count': 50000}},
+        )
+        definition['definition_hash'] = digest(definition)
+        catalog['metrics'][metric] = definition
+    experiment.catalog_revision = digest(catalog)
+    atomic_json(experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json', catalog)
+
+    # Seed legacy spurious warnings + uncorroborated critic/accuracy > 0.98 alert on healthy metrics.
+    eid = 'step-00005000-fid50k_train-11223344'
+    experiment.manifest['warnings'] = [
+        'Interval evaluation of fid50k_train uses evaluation device cuda:1, which may be the training device cuda:1: '
+        'the evaluator then shares that GPU with training and slows it down. Name a separate visible GPU to avoid that contention.'
+    ]
+    experiment.manifest['evaluation_schedule'] = {
+        'fid50k_train': {
+            'status': 'running', 'source_step': 5000, 'next_step': 7500, 'skipped_busy': 0,
+            'evaluation_id': eid, 'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+            'training_paused': True, 'shared_gpu': True, 'device': 'cuda:1', 'hostname': 'train-node-1',
+            'sample_count': 50000,
+        },
+        'dinov2_fd': {
+            'status': 'pending', 'next_step': 7500, 'skipped_busy': 0,
+            'queued': True, 'queued_step': 5000, 'reason': 'worker_busy',
+            'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+            'device': 'cuda:1', 'hostname': 'train-node-1', 'sample_count': 10000,
+        },
+    }
+    atomic_json(experiment.root / 'summary.json', {
+        'run_id': experiment.manifest['run_id'], 'status': 'running', 'step': 5000,
+        'latest': {
+            'critic/accuracy': 0.99, 'critic/margin': 0.41, 'loss/d_adversarial': 0.90,
+            'grad_norm/generator': 1.7, 'diversity/ratio': 1.0,
+        },
+        'telemetry_trends': {
+            'critic/accuracy': 0.985, 'critic/margin': 0.41, 'loss/d_adversarial': 0.90,
+            'grad_norm/generator': 1.7, 'diversity/ratio': 1.0,
+        },
+        'health_alerts': ['Discriminator overpowering generator (critic/accuracy > 0.98)'],
+    })
+    edir = experiment.root / 'metrics' / 'evaluations' / eid
+    edir.mkdir(parents=True)
+    atomic_json(edir / 'receipt.json', {
+        'schema_version': 1, 'status': 'running', 'run_id': experiment.manifest['run_id'],
+        'evaluation_id': eid, 'metric_id': 'fid50k_train', 'source_step': 5000,
+        'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+        'training_paused': True, 'shared_gpu': True, 'device': 'cuda:1',
+        'hostname': 'train-node-1', 'sample_count': 50000,
+    })
+    atomic_json(edir / 'progress.json', {
+        'schema_version': 1, 'phase': 'evaluating', 'samples_done': 20000, 'sample_count': 50000,
+        'progress': 0.4, 'samples_per_second': 320.0, 'elapsed_seconds': 62.0, 'eta_seconds': 93.0,
+        'device': 'cuda:1', 'hostname': 'train-node-1',
+    })
+    experiment.publish()
+
+    sign_in(page, session, token)
+
+    # Zero spurious alerts despite legacy warning + healthy high critic/accuracy.
+    page.locator('#run-eval-pill').filter(has_text='training paused').wait_for(timeout=10000)
+    assert page.locator('#health-alerts').is_hidden()
+    assert '40%' in page.locator('#run-eval-pill').inner_text()
+    assert page.locator('#steps-rate-note').inner_text() == 'Paused for active evaluation'
+
+    # Rich live Evaluation Activity strip shows paused active eval + queued eval.
+    activity = page.locator('#evaluation-activity')
+    assert activity.is_visible()
+    activity_text = activity.inner_text()
+    assert 'Inception FID (50k)' in activity_text
+    assert 'Auto · paused training' in activity_text
+    assert 'Training paused cleanly on cuda:1 while evaluation completes' in activity_text
+    assert '20,000 / 50,000 samples (40%)' in activity_text
+    assert 'train-node-1' in activity_text
+    assert 'Queued' in activity_text and 'DINOv2 FD' in activity_text
+    assert activity.locator('[role="progressbar"]').first.get_attribute('aria-valuenow') == '40'
     assert not errors

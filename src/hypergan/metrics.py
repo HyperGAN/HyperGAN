@@ -234,8 +234,84 @@ def same_gpu(left, right):
     return any(a == b or 'cuda' in (a, b) for a in left for b in right)
 
 
+VALID_EVALUATION_EXECUTION_MODES = ('auto', 'pause', 'parallel')
+
+
+def training_gpu_devices(config, manifest=None):
+    """Collect all local training device specs across single-GPU, multi-GPU, and DDP runs."""
+    devices = []
+    if isinstance(config, dict):
+        train_dev = config.get('training', {}).get('device')
+        if isinstance(train_dev, str) and train_dev.strip():
+            devices.append(train_dev.strip())
+        run_devs = config.get('run', {}).get('devices') if isinstance(config.get('run'), dict) else None
+        if isinstance(run_devs, str) and run_devs.strip():
+            devices.extend(part.strip() for part in run_devs.split(',') if part.strip())
+        elif isinstance(run_devs, (list, tuple)):
+            for item in run_devs:
+                if isinstance(item, (str, int)) and not isinstance(item, bool):
+                    devices.append(item)
+    if isinstance(manifest, dict):
+        runtime_dev = manifest.get('runtime', {}).get('device') if isinstance(manifest.get('runtime'), dict) else None
+        if isinstance(runtime_dev, str) and runtime_dev.strip():
+            devices.append(runtime_dev.strip())
+        exec_cfg = manifest.get('execution') if isinstance(manifest.get('execution'), dict) else None
+        if exec_cfg and exec_cfg.get('name') == 'cuda-replicated-nccl':
+            ranks_per_node = exec_cfg.get('ranks_per_node')
+            if type(ranks_per_node) is int and ranks_per_node >= 1:
+                for idx in range(ranks_per_node):
+                    devices.append(f'cuda:{idx}')
+            else:
+                devices.append('cuda')
+    normalized = set()
+    for item in devices:
+        try:
+            normalized.update(_device_set(item))
+        except ValueError:
+            continue
+    return sorted(normalized)
+
+
+def resolve_evaluation_execution_mode(spec, config, manifest=None):
+    """Resolve effective interval evaluation mode ('pause' or 'parallel').
+
+    - ``execution_mode = "pause"`` always pauses training at the complete update
+      boundary until the evaluation completes.
+    - ``execution_mode = "parallel"`` always runs evaluation concurrently in a
+      background worker while training continues.
+    - ``execution_mode = "auto"`` (default) pauses training when the evaluation
+      device overlaps any local training GPU (single-GPU, or overlapping DDP GPU)
+      to prevent VRAM contention/OOM and NCCL straggler stalls, and runs in
+      parallel when using a dedicated GPU or CPU.
+    """
+    configured = spec.get('execution_mode', 'auto') if isinstance(spec, dict) else 'auto'
+    if configured not in VALID_EVALUATION_EXECUTION_MODES:
+        configured = 'auto'
+    raw_eval_dev = spec.get('evaluation', {}).get('device', 'cuda') if isinstance(spec, dict) else 'cuda'
+    try:
+        eval_device = normalize_device(raw_eval_dev)
+    except ValueError:
+        eval_device = str(raw_eval_dev)
+    train_devices = training_gpu_devices(config, manifest)
+    try:
+        shared = any(same_gpu(eval_device, td) for td in train_devices)
+    except ValueError:
+        shared = False
+    if configured == 'auto':
+        effective = 'pause' if shared else 'parallel'
+    else:
+        effective = configured
+    return {
+        'configured': configured,
+        'mode': effective,
+        'shared_gpu': shared,
+        'eval_device': eval_device,
+        'training_devices': train_devices,
+    }
+
+
 def evaluation_warnings(config):
-    """Notice when declared snapshot metrics never run, or share the training GPU."""
+    """Notice when declared snapshot metrics never run, or explicitly run parallel on a training GPU."""
     messages = []
     manual = snapshot_metrics(config, 'manual')
     interval = snapshot_metrics(config, 'interval')
@@ -249,15 +325,19 @@ def evaluation_warnings(config):
             'trigger = "interval" in legacy [metrics.custom.<id>]) and name an evaluation device '
             f'to evaluate every {DEFAULT_EVALUATION_EVERY_STEPS} steps by default.')
     custom = config['metrics']['custom']
-    shared = [name for name in interval
-              if same_gpu(custom[name]['evaluation']['device'], config['training']['device'])]
-    if shared:
-        devices = sorted({custom[name]['evaluation']['device'] for name in shared})
+    shared_parallel = []
+    for name in interval:
+        resolved = resolve_evaluation_execution_mode(custom[name], config)
+        if resolved['mode'] == 'parallel' and resolved['shared_gpu']:
+            shared_parallel.append((name, resolved['eval_device']))
+    if shared_parallel:
+        names = [name for name, _ in shared_parallel]
+        devices = sorted({dev for _, dev in shared_parallel})
         messages.append(
-            'Interval evaluation of ' + ', '.join(shared) + ' uses evaluation device '
+            'Parallel interval evaluation of ' + ', '.join(names) + ' uses evaluation device '
             + ', '.join(devices) + f", which may be the training device {config['training']['device']}: "
-            'the evaluator then shares that GPU with training and slows it down. Name a separate '
-            'visible GPU to avoid that contention.')
+            'the evaluator shares that GPU with training. Use execution_mode = "pause" (or "auto") '
+            'or a separate visible GPU to avoid GPU contention.')
     return messages
 
 

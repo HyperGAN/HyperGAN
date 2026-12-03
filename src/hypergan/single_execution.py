@@ -231,6 +231,12 @@ class SingleProcessExecution:
         require_main_guard('Interval evaluations')
         return {'state': capture_evaluation_state(self._trainer, identity)}
 
+    def release_evaluation_memory(self):
+        """Return unused cached CUDA blocks before a paused same-GPU evaluator starts."""
+        if self._device.type == 'cuda' and torch.cuda.is_initialized():
+            torch.cuda.synchronize(self._device)
+            torch.cuda.empty_cache()
+
     @property
     def preview_busy(self):
         return self._previews is not None and self._previews.busy

@@ -286,14 +286,25 @@ def test_config_and_manual_evaluation_device_warnings_agree(tmp_path, monkeypatc
     run_dir, cfg = _setup_run(tmp_path / "run", step=2000, status="running", train_device=train_device)
     config = copy.deepcopy(cfg)
     config["metrics"]["custom"]["fid50k_train"]["evaluation"]["device"] = eval_device
-    config_warns = any("may be the training device" in message for message in evaluation_warnings(config))
+
+    # Default auto mode and explicit pause mode pause training on a shared GPU,
+    # so there is no GPU contention warning.
+    assert not any("may be the training device" in message for message in evaluation_warnings(config))
+    pause_cfg = copy.deepcopy(config)
+    pause_cfg["metrics"]["custom"]["fid50k_train"]["execution_mode"] = "pause"
+    assert not any("may be the training device" in message for message in evaluation_warnings(pause_cfg))
+
+    # Explicit parallel mode shares the GPU with training and agrees with manual evaluation.
+    parallel_cfg = copy.deepcopy(config)
+    parallel_cfg["metrics"]["custom"]["fid50k_train"]["execution_mode"] = "parallel"
+    config_warns = any("may be the training device" in message for message in evaluation_warnings(parallel_cfg))
 
     recorded = []
     monkeypatch.setattr("hypergan.metric_evaluation.prepare_custom", lambda c: c.setdefault("_metric_runtime", {
         "fid50k_train": {"descriptor": {"kind": "scalar"}, "factory_sources": {"module": "a" * 64},
                          "protocol": "hypergan-metric/v1"}}))
     monkeypatch.setattr("hypergan.metric_evaluation._evaluate_pinned",
-                        lambda *args, warnings=None: recorded.extend(warnings or []) or {"status": "complete"})
+                        lambda *args, warnings=None, **kwargs: recorded.extend(warnings or []) or {"status": "complete"})
     evaluate(run_dir, metric_id="fid50k_train", devices=eval_device)
     manual_warns = any(w.get("code") == "DEVICE_COLLISION" for w in recorded)
     assert config_warns == manual_warns == collides

@@ -2276,6 +2276,232 @@ td:first-child {
 .evaluation-list .table-scroll { max-height: 260px; }
 .evaluation-list pre { max-height: 260px; overflow: auto; }
 
+/* Calm live evaluation header pill & activity telemetry */
+.eval-pill {
+  text-decoration: none;
+  border-color: rgb(163 230 53 / 36%);
+  background: rgb(163 230 53 / 10%);
+  color: var(--ink);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.eval-pill:hover {
+  border-color: rgb(163 230 53 / 62%);
+  background: rgb(163 230 53 / 16%);
+}
+.eval-pill[data-mode="pause"] {
+  border-color: rgb(125 211 252 / 40%);
+  background: rgb(125 211 252 / 11%);
+}
+.eval-pill[data-mode="external"] {
+  border-color: rgb(196 181 253 / 40%);
+  background: rgb(196 181 253 / 11%);
+}
+.eval-pill[data-mode="queued"] {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.evaluation-activity {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 16px;
+}
+.evaluation-activity-item {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--live);
+  border-radius: 8px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 8px;
+}
+.evaluation-activity-item.mode-pause {
+  border-left-color: #7dd3fc;
+}
+.evaluation-activity-item.mode-external {
+  border-left-color: var(--lilac, #c4b5fd);
+}
+.evaluation-activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+}
+.evaluation-activity-title,
+.evaluation-activity-where,
+.evaluation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.evaluation-activity-title strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.evaluation-activity-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.evaluation-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+  white-space: nowrap;
+}
+.evaluation-mode-chip.mode-pause {
+  border-color: rgb(125 211 252 / 40%);
+  background: rgb(125 211 252 / 10%);
+  color: #bae6fd;
+}
+.evaluation-mode-chip.mode-parallel {
+  border-color: rgb(163 230 53 / 35%);
+  background: rgb(163 230 53 / 9%);
+  color: var(--live);
+}
+.evaluation-mode-chip.mode-external {
+  border-color: rgb(196 181 253 / 38%);
+  background: rgb(196 181 253 / 10%);
+  color: #ddd6fe;
+}
+.evaluation-mode-chip.mode-queued {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+.evaluation-queued-list {
+  display: grid;
+  gap: 6px;
+}
+.evaluation-queued-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--muted);
+}
+.evaluation-progress-block {
+  display: grid;
+  gap: 6px;
+}
+.evaluation-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  position: relative;
+}
+.evaluation-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--live);
+  transition: width 260ms ease;
+}
+.evaluation-activity-item.mode-pause .evaluation-progress-fill,
+.evaluation-card-progress.mode-pause .evaluation-progress-fill {
+  background: #7dd3fc;
+}
+.evaluation-activity-item.mode-parallel .evaluation-progress-fill,
+.evaluation-card-progress.mode-parallel .evaluation-progress-fill {
+  background: var(--live);
+}
+.evaluation-activity-item.mode-external .evaluation-progress-fill,
+.evaluation-card-progress.mode-external .evaluation-progress-fill {
+  background: var(--lilac, #c4b5fd);
+}
+.evaluation-progress-track.indeterminate .evaluation-progress-fill {
+  animation: eval-indeterminate 1.6s ease-in-out infinite;
+}
+@keyframes eval-indeterminate {
+  0% { transform: translateX(-80%); }
+  100% { transform: translateX(320%); }
+}
+.evaluation-progress-details {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+}
+.evaluation-progress-time {
+  color: var(--ink);
+}
+.evaluation-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.evaluation-card-head h3 {
+  margin: 0;
+}
+.evaluation-meta {
+  margin: 6px 0 4px;
+}
+.evaluation-card-progress {
+  margin: 10px 0 6px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.evaluation-state-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 11px/1.4 var(--mono);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--bg);
+}
+.evaluation-state-badge.state-running-pause {
+  border-color: rgb(125 211 252 / 42%);
+  background: rgb(125 211 252 / 11%);
+  color: #bae6fd;
+}
+.evaluation-state-badge.state-running-parallel {
+  border-color: rgb(163 230 53 / 38%);
+  background: rgb(163 230 53 / 10%);
+  color: var(--live);
+}
+.evaluation-state-badge.state-running-external {
+  border-color: rgb(196 181 253 / 40%);
+  background: rgb(196 181 253 / 11%);
+  color: #ddd6fe;
+}
+.evaluation-state-badge.state-queued {
+  border-color: var(--line);
+  color: var(--ink);
+}
+.evaluation-state-badge.state-complete {
+  border-color: rgb(163 230 53 / 28%);
+  color: var(--accent);
+}
+.evaluation-state-badge.state-failed,
+.evaluation-state-badge.state-cancelled {
+  border-color: rgb(240 178 138 / 38%);
+  color: var(--warn);
+}
+
 #sample-empty {
   margin-top: 18px;
   padding: 24px 20px;

@@ -1,10 +1,14 @@
 """Numerical snapshot evaluator, imported only inside its bounded worker."""
+from datetime import datetime, timezone
 import hashlib
 import importlib
 import inspect
 import json
+import os
 from pathlib import Path
 import random
+import socket
+import time
 
 import numpy as np
 import torch
@@ -68,13 +72,85 @@ def _sources(objects):
     return result
 
 
-def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity):
+class _ProgressWriter:
+    """Throttled, best-effort atomic progress writer for live UI observability."""
+
+    def __init__(self, path, *, sample_count, device, hostname):
+        self._path = Path(path) if path else None
+        self._sample_count = int(sample_count)
+        self._device = str(device)
+        self._hostname = str(hostname)
+        self._started_mono = time.monotonic()
+        self._eval_started_mono = None
+        self._started_at = datetime.now(timezone.utc).isoformat()
+        self._last_write = 0.0
+        self._last_phase = None
+
+    def set_device(self, device):
+        self._device = str(device)
+
+    def mark_eval_start(self):
+        if self._eval_started_mono is None:
+            self._eval_started_mono = time.monotonic()
+
+    def write(self, phase, samples_done=0, *, force=False):
+        if self._path is None:
+            return
+        now = time.monotonic()
+        if not force and phase == self._last_phase and (now - self._last_write) < 0.4:
+            return
+        elapsed = max(0.0, now - self._started_mono)
+        done = max(0, min(int(samples_done), self._sample_count))
+        fraction = (done / self._sample_count) if self._sample_count > 0 else 0.0
+        sps = None
+        eta = None
+        if phase == 'evaluating' and done > 0 and self._eval_started_mono is not None:
+            batch_elapsed = max(1e-6, now - self._eval_started_mono)
+            sps = round(done / batch_elapsed, 2)
+            remaining = max(0, self._sample_count - done)
+            eta = round(remaining / (done / batch_elapsed), 2) if remaining > 0 else 0.0
+        elif phase == 'finalizing':
+            eta = 0.0
+        payload = {
+            'schema_version': 1,
+            'phase': phase,
+            'samples_done': done,
+            'sample_count': self._sample_count,
+            'progress': round(fraction, 4),
+            'samples_per_second': sps,
+            'elapsed_seconds': round(elapsed, 2),
+            'eta_seconds': eta,
+            'device': self._device,
+            'hostname': self._hostname,
+            'started_at': self._started_at,
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(f'.{self._path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(payload, sort_keys=True, separators=(',', ':')), encoding='utf-8')
+            os.replace(tmp, self._path)
+            self._last_write = now
+            self._last_phase = phase
+        except OSError:
+            pass
+
+
+def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity, progress_path=None):
     from .metric_evaluation import _sha256, MAX_SNAPSHOT_BYTES
     from .numerical_policy import apply_backend_policy, backend_info
     path = Path(snapshot)
     if path.is_symlink() or not 0 < path.stat().st_size <= MAX_SNAPSHOT_BYTES or _sha256(path) != snapshot_sha256:
         raise ValueError('Pinned evaluation snapshot identity changed')
     evaluation = spec['evaluation']
+    hostname = socket.gethostname()
+    progress = _ProgressWriter(
+        progress_path,
+        sample_count=evaluation.get('sample_count', 0),
+        device=evaluation.get('device', 'cuda'),
+        hostname=hostname,
+    )
+    progress.write('initializing', 0, force=True)
     seed = evaluation['seed']
     random.seed(seed)
     np.random.seed(seed)
@@ -99,6 +175,8 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity):
             raise ValueError(f'Snapshot does not contain evaluation.generated component: {binding}')
     apply_backend_policy({'training': {**config['training'], 'device': evaluation['device']}})
     device = execution_device(evaluation['device'])
+    progress.set_device(device)
+    progress.write('initializing', 0, force=True)
     graph = ComponentGraph(saved['components']).float().eval().requires_grad_(False)
     for name, model in graph.models.items():
         model.load_state_dict(saved['model_states'][name])
@@ -154,6 +232,8 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity):
                'backend': backend_info(), 'configured_training_backend': config['training']['backend']}
     def batches():
         nonlocal count, observed_backend
+        progress.mark_eval_start()
+        progress.write('evaluating', 0, force=True)
         while count < evaluation['sample_count']:
             size = min(evaluation['batch_size'], evaluation['sample_count'] - count)
             batch = _draw(data, size, data_rng, count, evaluation['sample_count'])
@@ -180,6 +260,8 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity):
                 raise ValueError('Evaluation generated/reference tensors must be finite and bounded')
             count += size
             yield {name: tensors[path] for name, path in bindings.items()}
+            progress.write('evaluating', count, force=(count >= evaluation['sample_count']))
+        progress.write('finalizing', count, force=True)
     protocol = {'schema_version': 1, 'metric_factory': spec['factory'], 'factory_sources': description['factory_sources'],
                 'args': spec['args'], 'inputs': spec['inputs'], 'data_identity': data_identity,
                 'evaluation': evaluation, 'ema': True, 'sources': code,

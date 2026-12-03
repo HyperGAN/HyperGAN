@@ -161,6 +161,7 @@ def test_generator_probe_post_component_referencing_generated():
 
 @pytest.mark.parametrize("defaults_spec,expected_kind", [
     ("particlegan", "unified_v16"),
+    ("particlegan:unified_v17", "unified_v17"),
     ("particlegan:axiom", "axiom"),
     ("particlegan:unified_v15", "unified_v15"),
     ("particlegan:unified_v11", "unified_v11"),

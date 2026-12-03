@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **ParticleGAN `unified_v17` runtime, pullback, BF16 & DDP compatibility (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `tests/`).**
+  - Wired `formulation == "unified_v17"` into `ReferenceTrainer._bind_critic_record`, `_bind_generator_probe`, `objective_program.py` (`should_use_unified_v17_pullback` / `unified_v17_pullback_step`), `ReplicatedTrainer`, `aggregation.py` (`_v17_g_peak_ref*`), `execution_profiles.py`, and `schema_info.py` (`"particlegan:unified_v17"`), with CPU, 2-rank replicated, pullback, and bit-exact checkpoint/resume tests.
+
 - **ParticleGAN `0.15.0` `unified_v16` default runtime, pullback, BF16 & DDP compatibility (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `tests/`).**
   - Wired `formulation == "unified_v16"` into `ReferenceTrainer._bind_critic_record` and `_bind_generator_probe` (`bind_unified_v16_record`, `_attach_unified_v16_critic_hook`, `collect_conv_layouts`, and `record_unified_v16_generator_probe`), added `unified_v16_pullback_step` / `should_use_unified_v16_pullback` (respecting masked-observation gating) in `objective_program.py`, and exposed `"particlegan:unified_v16"` in `schema_info.py` and `execution_profiles.py`.
   - Extended `ReplicatedTrainer` and `aggregation.py` to recognize `UnifiedV16StepRecord` / `UnifiedV16GANLoss` (4096 4D spatial cutoff, element-budgeted `_probe_batch_count` / `_select_probe_indices`, `_v16_g_peak_ref*`, `grad_sq_initialized` / `ema_grad_sq`, and `UnifiedV16Optimizer` `fast_rms_val` / `_ema_ref_data_scale` / `_prev_data_scale` / `_peak_data_scale` / `_ds_drop` state synchronization).

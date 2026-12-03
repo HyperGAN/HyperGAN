@@ -170,6 +170,55 @@ def test_axiom_checkpoint_resume_exact_continuation(tmp_path: Path):
         torch.set_num_threads(prev_threads)
 
 
+def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
+    """Explicit unified_v17 preset binds record, probe, thermal coordinator, and resumes bit-exact."""
+    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v17"))
+    trainer = ReferenceTrainer(cfg)
+    assert trainer.recipe.name == "unified_v17"
+    assert trainer.recipe.optimizer_family == "unified_v17_equil"
+    assert trainer.recipe.effective_critic_formulation == "unified_v17"
+    rec = trainer.opt_d.record
+    assert rec is not None
+    assert trainer.gan.record is rec
+    assert trainer.spread.unified_v17_record is rec
+    assert trainer.opt_g._unified_v17_record is rec
+    assert trainer.prior._unified_v17_record is rec
+    row, _ = trainer.update()
+    assert torch.isfinite(torch.tensor(row["d_loss"]))
+    assert torch.isfinite(torch.tensor(row["g_loss"]))
+
+    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v17")
+    raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
+    raw_ns["losses"] = [
+        {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
+    ]
+    trainer_ns = ReferenceTrainer(load_config(raw_ns))
+    row_ns, _ = trainer_ns.update()
+    assert torch.isfinite(torch.tensor(row_ns["d_loss"]))
+    assert torch.isfinite(torch.tensor(row_ns["g_loss"]))
+    assert trainer_ns.opt_g.probe_consumptions >= 1
+    assert trainer_ns.opt_g.last_probe_consumed is True
+    assert trainer_ns.opt_d.record._g_probe_cache is None
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan:unified_v17"))
+        full_dir = tmp_path / "v17_full"
+        assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
+        split_dir = tmp_path / "v17_split"
+        assert train(bn_cfg, split_dir, steps=4, checkpoint_every=2, stop_after_steps=2)["steps"] == 2
+        assert resume(split_dir)["status"] == "complete"
+        from hypergan.checkpoints import read_checkpoint
+        _, _, full_state = read_checkpoint(full_dir)
+        _, _, split_state = read_checkpoint(split_dir)
+        for k, v in full_state["graph"].items():
+            if isinstance(v, torch.Tensor):
+                torch.testing.assert_close(v, split_state["graph"][k], rtol=1e-6, atol=1e-6)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
 def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
     """Default preset ('particlegan' -> unified_v16) binds record, probe, thermal coordinator, and resumes."""
     cfg = load_config(_axiom_2d_model(defaults="particlegan"))

@@ -1020,6 +1020,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
     for prefix, mod_prefix in (
         ("_v15_g_peak_ref", "particlegan._unified_v15"),
         ("_v16_g_peak_ref", "particlegan._unified_v16"),
+        ("_v17_g_peak_ref", "particlegan._unified_v17"),
     ):
         t_attr = f"{prefix}_t"
         if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):

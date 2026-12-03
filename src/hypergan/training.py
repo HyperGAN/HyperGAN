@@ -513,9 +513,16 @@ class ReferenceTrainer:
         if formulation == 'bispf':
             from particlegan.bispf import bind_thermal_source
             bind_thermal_source(record, loss, self.spread if primary else None)
-        elif formulation in ('unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
+        elif formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
             record_probe = None
-            if formulation == 'unified_v16':
+            if formulation == 'unified_v17':
+                import particlegan._unified_v17 as v17
+                bind = v17.bind_unified_v17_record
+                collect_conv_layouts = v17.collect_conv_layouts
+                record_probe = getattr(v17, 'record_unified_v17_generator_probe', None)
+                attrs = ('_unified_v17_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
+                v17._attach_unified_v17_critic_hook(getattr(optimizer, 'critic', None), record)
+            elif formulation == 'unified_v16':
                 import particlegan._unified_v16 as v16
                 bind = v16.bind_unified_v16_record
                 collect_conv_layouts = v16.collect_conv_layouts
@@ -554,7 +561,7 @@ class ReferenceTrainer:
                     setattr(self.opt_g, attr, record)
                     if attr != '_t2_record':
                         setattr(self.prior, attr, record)
-            if primary and formulation in ('unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
+            if primary and formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
                 if hasattr(self.opt_g, '_conv_layouts'):
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
                 self._bind_generator_probe(record, record_probe=record_probe)
@@ -600,6 +607,8 @@ class ReferenceTrainer:
             isinstance(m, (torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.dropout._DropoutNd))
             for m in probe_module.modules()
         )
+        probe_module._unified_v17_record = record
+        probe_module._unified_v17_gen_has_bn = has_bn
         probe_module._unified_v16_record = record
         probe_module._unified_v16_gen_has_bn = has_bn
         probe_module._unified_v15_record = record

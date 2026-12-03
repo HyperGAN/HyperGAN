@@ -712,3 +712,102 @@ def test_replicated_unified_v16_image_replica_agreement(tmp_path):
     assert abs(r0["v16_g_peak_ref"] - 0.4) < 1e-6
     assert abs(r0["opt_g_ema_ref_data_scale"] - 1.5) < 1e-6
     assert abs(r0["opt_g_ds_drop"] - 0.7) < 1e-6
+
+
+def _unified_v17_image_worker(rank, world_size, config_dict, full_batches, shared_dir):
+    """Run 3 4D image steps on 2 ranks with unified_v17 and verify controller sync."""
+    from hypergan.aggregation import _synchronize_optimizers
+
+    config = resolve_config(config_dict)
+    replicated = ReplicatedCPUTrainer(config, world_size=world_size, accumulation_steps=1)
+    assert replicated.recipe.name == "unified_v17"
+    assert replicated.recipe.optimizer_family == "unified_v17_equil"
+    assert replicated.recipe.effective_critic_formulation == "unified_v17"
+    for full_batch in full_batches:
+        local_batch = {"real": full_batch["real"].chunk(world_size)[rank]}
+        local_ids = full_batch["_ids"].chunk(world_size)[rank]
+        prior_arg = (replicated.prior.z[local_ids], local_ids)
+        replicated.update(local_batch, prior_arg)
+    replicated._assert_replicas("unified_v17 image step 3")
+
+    rec = replicated.opt_d.record
+    rec._g_func_gain = 0.4 if rank == 0 else 0.8
+    rec._thermal_scale = 0.5 if rank == 0 else 0.9
+    rec.ema_grad_sq = 1.0 if rank == 0 else 3.0
+    rec._v17_g_peak_ref = 0.2 if rank == 0 else 0.6
+    replicated.opt_g._ema_ref_data_scale = 1.0 if rank == 0 else 2.0
+    replicated.opt_g._ds_drop = 0.6 if rank == 0 else 0.8
+    _synchronize_optimizers(replicated, None, world_size)
+    replicated._assert_replicas("unified_v17 synced controller state")
+
+    torch.save(
+        {
+            "digest": replicated._replica_digest(),
+            "ema_grad_sq": rec.ema_grad_sq,
+            "g_func_gain": rec._g_func_gain,
+            "thermal_scale": rec._thermal_scale,
+            "v17_g_peak_ref": rec._v17_g_peak_ref,
+            "opt_g_ema_ref_data_scale": replicated.opt_g._ema_ref_data_scale,
+            "opt_g_ds_drop": replicated.opt_g._ds_drop,
+        },
+        Path(shared_dir) / f"rank-{rank}.pt",
+    )
+
+
+def test_replicated_unified_v17_image_replica_agreement(tmp_path):
+    """2-rank unified_v17 on 4D images maintains exact replica agreement."""
+    config = {
+        "defaults": "particlegan:unified_v17",
+        "training": {
+            "steps": 3,
+            "batch_size": 8,
+            "device": "cpu",
+            "seed": 42,
+            "initialization": "deterministic_orthogonal",
+        },
+        "prior": {"kind": "mog", "fixed_sigma": 0.2, "args": {"num_particles": 16, "z_dim": 4}},
+        "components": {
+            "generator": {
+                "factory": "hndl",
+                "args": {
+                    "source": "linear(1200)\nreshape(3,20,20)\ntanh()",
+                    "input_shape": ["B", 4],
+                    "output_shape": ["B", 3, 20, 20],
+                },
+                "inputs": {"x": "latent"},
+            },
+            "discriminator": {
+                "factory": "hndl",
+                "args": {
+                    "source": "conv(8, kernel_size=3, padding=1)\nleaky_relu(0.2)\nadaptive_avg_pool(2)\nflatten()\nlinear(1)",
+                    "input_shape": ["B", 3, 20, 20],
+                    "output_shape": ["B", 1],
+                },
+                "inputs": {"x": "candidate"},
+            },
+        },
+    }
+    gen = torch.Generator().manual_seed(7)
+    full_batches = [
+        {
+            "real": torch.randn(8, 3, 20, 20, generator=gen),
+            "_ids": torch.arange(8, dtype=torch.long),
+        }
+        for _ in range(3)
+    ]
+    launch_cpu_workers(
+        _unified_v17_image_worker,
+        args=(config, full_batches, str(tmp_path)),
+        world_size=2,
+        timeout=60,
+        collective_timeout=20,
+    )
+    r0 = torch.load(tmp_path / "rank-0.pt", weights_only=False)
+    r1 = torch.load(tmp_path / "rank-1.pt", weights_only=False)
+    assert r0 == r1
+    assert abs(r0["g_func_gain"] - 0.6) < 1e-6
+    assert abs(r0["thermal_scale"] - 0.7) < 1e-6
+    assert abs(r0["ema_grad_sq"] - 2.0) < 1e-6
+    assert abs(r0["v17_g_peak_ref"] - 0.4) < 1e-6
+    assert abs(r0["opt_g_ema_ref_data_scale"] - 1.5) < 1e-6
+    assert abs(r0["opt_g_ds_drop"] - 0.7) < 1e-6

@@ -70,7 +70,7 @@ DEFAULT_REPO_URL = "https://github.com/HyperGAN/HyperGAN.git"
 DEFAULT_PARTICLEGAN_SPEC = "particlegan>=0.16.0,<0.17"
 DEFAULT_HNDL_SPEC = "hndl>=0.12.0,<1"
 DEFAULT_TORCH_FIDELITY_SPEC = "torch-fidelity==0.4.0"
-DEFAULT_FOLDLITEDB_SPEC = "foldlitedb>=0.5.1,<0.6"
+DEFAULT_FOLDLITEDB_SPEC = "foldlitedb>=0.5.2,<0.6"
 DEFAULT_SAFETENSORS_SPEC = "safetensors>=0.8,<1"
 
 REMOTE_REPO_DIR = "/content/HyperGAN"

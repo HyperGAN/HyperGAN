@@ -40,7 +40,7 @@ WEB_ASSET_FILES = (
     "logo.png",
 )
 
-# Verified landing-page showcase snippets (valid HyperGAN 2.2.0 usage).
+# Verified landing-page showcase snippets (valid HyperGAN 2.3.0 usage).
 LANDING_SNIPPETS: dict[str, dict[str, str]] = {
     "cli": {
         "label": "CLI Workflow",
@@ -725,7 +725,7 @@ def build_site(
 
     data = introspect.collect_site_data(repo_root)
     meta = dict(data.get("meta") or {})
-    meta.setdefault("version", "2.2.0")
+    meta.setdefault("version", "2.3.0")
     meta.setdefault("commit", "master")
     meta.setdefault("site_url", "https://hypergan.github.io/HyperGAN/")
     meta.setdefault("repo_url", "https://github.com/HyperGAN/HyperGAN")

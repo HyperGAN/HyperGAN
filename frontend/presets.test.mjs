@@ -5,6 +5,9 @@ import {
   collectHealthAlerts,
   defaultMetrics,
   formatBatchPill,
+  formatEvalDuration,
+  formatEvalHeaderPill,
+  formatEvalModeLabel,
   formatHostPill,
   formatTopologyPill,
   groupCatalogMetrics,
@@ -335,13 +338,83 @@ test("header pill and health alert helpers deduplicate topology and filter noisy
   const alerts = collectHealthAlerts({
     health_alerts: ["Mode collapse risk: diversity/ratio dropped to 0.12"],
     warnings: [
+      "Interval evaluation of fid50k_train uses evaluation device cuda:1, which may be the training device cuda:1: the evaluator then shares that GPU with training and slows it down. Name a separate visible GPU to avoid that contention.",
       "Snapshot evaluator fid50k_train is sharing device cuda:0 with training (GPU contention)",
+      "CUDA out of memory while allocating generator activations",
       "Unrelated benign configuration note",
       noisyCompile,
     ],
   });
   assert.deepEqual(alerts, [
     "Mode collapse risk: diversity/ratio dropped to 0.12",
-    "Snapshot evaluator fid50k_train is sharing device cuda:0 with training (GPU contention)",
+    "CUDA out of memory while allocating generator activations",
   ]);
+});
+
+test("evaluation duration, mode label, and header pill format paused, parallel, external, and queued states", () => {
+  assert.equal(formatEvalDuration(42), "42s");
+  assert.equal(formatEvalDuration(125), "2m 05s");
+  assert.equal(formatEvalDuration(3720), "1h 02m");
+  assert.equal(formatEvalDuration(null), "");
+
+  assert.equal(
+    formatEvalModeLabel("pause", { configured: "auto", trainingPaused: true }),
+    "Auto · paused training",
+  );
+  assert.equal(
+    formatEvalModeLabel("parallel", { configured: "parallel", sharedGpu: true }),
+    "Parallel (shared GPU)",
+  );
+  assert.equal(formatEvalModeLabel("external"), "External evaluator");
+
+  assert.deepEqual(
+    formatEvalHeaderPill({
+      active_evaluations: [
+        {
+          metric_id: "fid50k_train",
+          execution_mode: "pause",
+          training_paused: true,
+          phase: "evaluating",
+          progress: 0.43,
+          eta_seconds: 90,
+          device: "cuda:1",
+        },
+      ],
+      evaluation_schedule: {
+        dinov2_fd: { status: "pending", queued: true, queued_step: 7500 },
+      },
+    }),
+    {
+      text: "Evaluating fid50k_train · 43% · training paused · ETA 1m 30s · +1 more",
+      mode: "pause",
+    },
+  );
+
+  assert.deepEqual(
+    formatEvalHeaderPill({
+      active_evaluations: [
+        {
+          metric_id: "dinov2_fd",
+          execution_mode: "external",
+          phase: "finalizing",
+          hostname: "eval-node-02",
+        },
+      ],
+    }),
+    {
+      text: "Evaluating dinov2_fd · finalizing · external · eval-node-02",
+      mode: "external",
+    },
+  );
+
+  assert.deepEqual(
+    formatEvalHeaderPill({
+      evaluation_schedule: {
+        fid50k_train: { status: "pending", queued: true, queued_step: 5000 },
+      },
+    }),
+    { text: "1 eval queued", mode: "queued" },
+  );
+
+  assert.deepEqual(formatEvalHeaderPill({}), { text: "", mode: "" });
 });

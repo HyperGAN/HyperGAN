@@ -339,9 +339,79 @@ export function formatHostPill(run) {
 }
 
 const ACTIONABLE_WARNING_RE =
-  /contention|shar(?:e|es|ing)\s+.*(?:device|gpu|cuda)|same\s+(?:device|gpu|cuda)|evaluat.*(?:device|gpu|cuda)|collapse|\bnan\b|\binf\b|diverg|out of memory|\boom\b|memory/i;
+  /collapse|\bnan\b|\binf\b|diverg|out of memory|\boom\b|memory(?:\s+exhaust|\s+error|\s+limit|\s+pressure)/i;
+const EVAL_PLACEMENT_WARNING_RE =
+  /interval evaluation of .+ uses evaluation device|snapshot evaluator .+ sharing device|shares that gpu with training|name a separate visible gpu/i;
 const NOISY_TRACEBACK_RE =
   /torch\.compile|torch\._dynamo|torch\._inductor|inductor|dynamo|traceback \(most recent call last\)|File ".*", line \d+/i;
+
+export function formatEvalDuration(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+export function formatEvalModeLabel(mode, { configured, sharedGpu, trainingPaused } = {}) {
+  const effective = mode || (trainingPaused ? "pause" : null);
+  if (effective === "pause") {
+    return configured === "auto" ? "Auto · paused training" : "Paused training";
+  }
+  if (effective === "parallel") {
+    const base = configured === "auto" ? "Auto · parallel" : "Parallel";
+    return sharedGpu ? `${base} (shared GPU)` : base;
+  }
+  if (effective === "external") return "External evaluator";
+  return "";
+}
+
+export function formatEvalHeaderPill(run) {
+  if (!run || typeof run !== "object") return { text: "", mode: "" };
+  const active = Array.isArray(run.active_evaluations) ? run.active_evaluations : [];
+  const schedule = run.evaluation_schedule && typeof run.evaluation_schedule === "object"
+    ? Object.entries(run.evaluation_schedule)
+    : [];
+  let primary = active[0] || null;
+  if (!primary) {
+    const runningEntry = schedule.find(([, entry]) => entry && entry.status === "running");
+    if (runningEntry) primary = { metric_id: runningEntry[0], ...runningEntry[1] };
+  }
+  const queuedCount = schedule.filter(
+    ([, entry]) => entry && (entry.queued || (entry.status === "pending" && Number.isSafeInteger(entry.queued_step))),
+  ).length;
+  if (!primary) {
+    if (queuedCount > 0) {
+      return { text: `${queuedCount} eval${queuedCount === 1 ? "" : "s"} queued`, mode: "queued" };
+    }
+    return { text: "", mode: "" };
+  }
+  const name = primary.metric_id || "evaluation";
+  const parts = [`Evaluating ${name}`];
+  if (typeof primary.progress === "number" && Number.isFinite(primary.progress) && primary.phase === "evaluating") {
+    parts.push(`${Math.round(primary.progress * 100)}%`);
+  } else if (primary.phase === "finalizing") {
+    parts.push("finalizing");
+  } else if (primary.phase === "snapshotting") {
+    parts.push("snapshotting");
+  }
+  const mode = primary.execution_mode || (primary.training_paused ? "pause" : "parallel");
+  if (mode === "pause" || primary.training_paused) {
+    parts.push("training paused");
+  } else if (mode === "external") {
+    parts.push(primary.hostname ? `external · ${primary.hostname}` : "external");
+  } else {
+    parts.push(primary.device ? `parallel · ${primary.device}` : "parallel");
+  }
+  const eta = formatEvalDuration(primary.eta_seconds);
+  if (eta && primary.phase === "evaluating") parts.push(`ETA ${eta}`);
+  const extra = Math.max(0, active.length - 1) + queuedCount;
+  if (extra > 0) parts.push(`+${extra} more`);
+  return { text: parts.join(" · "), mode: mode === "pause" || primary.training_paused ? "pause" : mode };
+}
 
 export function collectHealthAlerts(run) {
   if (!run || typeof run !== "object") return [];
@@ -350,6 +420,7 @@ export function collectHealthAlerts(run) {
   const push = (raw) => {
     const clean = String(raw ?? "").replace(/\s+/g, " ").trim();
     if (!clean || seen.has(clean)) return;
+    if (EVAL_PLACEMENT_WARNING_RE.test(clean)) return;
     seen.add(clean);
     result.push(clean);
   };
@@ -363,6 +434,7 @@ export function collectHealthAlerts(run) {
       if (typeof warning !== "string") continue;
       if (warning.length > 240 && NOISY_TRACEBACK_RE.test(warning)) continue;
       const clean = warning.replace(/\s+/g, " ").trim();
+      if (EVAL_PLACEMENT_WARNING_RE.test(clean)) continue;
       if (clean.length > 240 && !ACTIONABLE_WARNING_RE.test(clean.slice(0, 240))) continue;
       if (ACTIONABLE_WARNING_RE.test(clean)) {
         push(clean.length > 240 ? `${clean.slice(0, 240)}…` : clean);

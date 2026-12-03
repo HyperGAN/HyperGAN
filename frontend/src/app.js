@@ -14,6 +14,7 @@ import {
   deduplicatedTopologyParts,
   defaultMetrics,
   formatBatchPill,
+  formatEvalHeaderPill,
   formatHostPill,
   formatTopologyPill,
   groupCatalogMetrics,
@@ -487,6 +488,14 @@ function updateRun(run) {
       : "");
   setPill("run-batch-pill", batchText);
   setPill("run-host-pill", formatHostPill(run));
+  const evalPill = $("run-eval-pill");
+  if (evalPill) {
+    const evalInfo = formatEvalHeaderPill(run);
+    evalPill.textContent = evalInfo.text;
+    evalPill.hidden = !evalInfo.text;
+    if (evalInfo.mode) evalPill.dataset.mode = evalInfo.mode;
+    else delete evalPill.dataset.mode;
+  }
 
   // 1. One step is a completed global training update, shared by all ranks.
   $("step").textContent = Number.isFinite(run.steps)
@@ -501,7 +510,9 @@ function updateRun(run) {
   if (active) {
     $("steps-per-second").textContent = rate(rawSps);
     if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent = "Completed global training updates/s";
+      $("steps-rate-note").textContent = run.training_paused_for_evaluation
+        ? "Paused for active evaluation"
+        : "Completed global training updates/s";
     }
   } else {
     $("steps-per-second").textContent = "—";

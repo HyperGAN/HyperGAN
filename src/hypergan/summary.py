@@ -272,6 +272,198 @@ def compute_best_evaluation(evaluations: list[dict], checkpoints_by_step: dict |
     }
 
 
+HEALTH_WINDOW_SIZE = 5
+HEALTH_TRACKED_KEYS = (
+    "critic/accuracy",
+    "critic/margin",
+    "loss/d_adversarial",
+    "grad_norm/critic",
+    "grad_norm/generator",
+    "diversity/ratio",
+)
+_HEALTH_ALIASES = {
+    "critic/accuracy": ("critic/accuracy", "critic_accuracy"),
+    "critic/margin": ("critic/margin", "critic_margin"),
+    "loss/d_adversarial": ("loss/d_adversarial", "d_adversarial"),
+    "grad_norm/critic": ("grad_norm/critic", "grad_norm_critic"),
+    "grad_norm/generator": ("grad_norm/generator", "grad_norm_generator"),
+    "diversity/ratio": ("diversity/ratio", "diversity_ratio"),
+}
+_LEGACY_OVERPOWERING_ALERT = "Discriminator overpowering generator (critic/accuracy > 0.98)"
+_LEGACY_INTERVAL_DEVICE_RE = re.compile(
+    r"^Interval evaluation of .+ uses evaluation device .+(?:may be the training device|shares that GPU)",
+    re.IGNORECASE,
+)
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _metric_value(mapping: dict | None, canonical: str) -> float | None:
+    if not isinstance(mapping, dict):
+        return None
+    for key in _HEALTH_ALIASES.get(canonical, (canonical,)):
+        val = mapping.get(key)
+        if _is_finite_number(val):
+            return float(val)
+    return None
+
+
+def _update_health_window(
+    existing_window: dict | None,
+    fresh_metrics: dict | None,
+    *,
+    step: int | None = None,
+) -> dict[str, list[float]]:
+    window: dict[str, list[float]] = {}
+    if isinstance(existing_window, dict):
+        for canonical in HEALTH_TRACKED_KEYS:
+            raw = existing_window.get(canonical)
+            if isinstance(raw, list):
+                cleaned = [round(float(x), 6) for x in raw if _is_finite_number(x)][-HEALTH_WINDOW_SIZE:]
+                if cleaned:
+                    window[canonical] = cleaned
+    if isinstance(fresh_metrics, dict) and fresh_metrics:
+        for canonical in HEALTH_TRACKED_KEYS:
+            if canonical == "critic/accuracy" and step is not None and step < 20:
+                continue
+            val = _metric_value(fresh_metrics, canonical)
+            if val is not None:
+                series = window.get(canonical, [])
+                series.append(round(val, 6))
+                window[canonical] = series[-HEALTH_WINDOW_SIZE:]
+    return window
+
+
+def _smoothed_health_metrics(
+    health_window: dict | None,
+    telemetry_trends: dict | None,
+    latest_metrics: dict | None,
+) -> dict[str, float]:
+    smoothed: dict[str, float] = {}
+    for canonical in HEALTH_TRACKED_KEYS:
+        vals = health_window.get(canonical) if isinstance(health_window, dict) else None
+        if isinstance(vals, list) and vals:
+            finite_vals = [float(x) for x in vals if _is_finite_number(x)]
+            if finite_vals:
+                smoothed[canonical] = sum(finite_vals) / len(finite_vals)
+                continue
+        trend_val = _metric_value(telemetry_trends, canonical)
+        if trend_val is not None:
+            smoothed[canonical] = trend_val
+            continue
+        latest_val = _metric_value(latest_metrics, canonical)
+        if latest_val is not None:
+            smoothed[canonical] = latest_val
+    return smoothed
+
+
+def is_discriminator_overpowering(metrics_view: dict | None) -> tuple[bool, str | None]:
+    """Return (overpowering, diagnostic_detail) only when high ranking accuracy is corroborated.
+
+    ``critic/accuracy`` is pairwise ranking accuracy ``mean(real_score > fake_score)``.
+    On smooth/regularized ParticleGAN and HNDL critics, low intra-batch variance causes
+    ``critic/accuracy`` to sit near 0.98–1.0 even while margins are small (0.1–0.6),
+    adversarial loss is unsaturated, generator gradients are healthy, and FID improves.
+    True discriminator overpowering requires corroboration from logit/loss saturation
+    or generator signal/diversity collapse.
+    """
+    c_acc = _metric_value(metrics_view, "critic/accuracy")
+    if c_acc is None or c_acc <= 0.98:
+        return False, None
+
+    margin = _metric_value(metrics_view, "critic/margin")
+    d_adv = _metric_value(metrics_view, "loss/d_adversarial")
+    gn_gen = _metric_value(metrics_view, "grad_norm/generator")
+    div_ratio = _metric_value(metrics_view, "diversity/ratio")
+
+    reasons: list[str] = []
+    if margin is not None and margin > 4.0:
+        reasons.append(f"margin={margin:.2f}")
+    if d_adv is not None and d_adv < 0.15 and (margin is None or margin > 2.0):
+        reasons.append(f"loss/d_adversarial={d_adv:.3f}")
+    if gn_gen is not None and gn_gen < 1e-4:
+        reasons.append(f"grad_norm/generator={gn_gen:.2e}")
+    if div_ratio is not None and div_ratio < 0.25:
+        reasons.append(f"diversity/ratio={div_ratio:.2f}")
+
+    if not reasons:
+        return False, None
+    return True, f"critic/accuracy={c_acc:.2f}, " + ", ".join(reasons)
+
+
+def compute_health_alerts(metrics_view: dict | None, *, step: int | None = None) -> list[str]:
+    """Compute advisory training health alerts from smoothed metrics."""
+    alerts: list[str] = []
+    gn_critic = _metric_value(metrics_view, "grad_norm/critic")
+    if gn_critic is not None and gn_critic < 1e-5:
+        alerts.append("Discriminator vanishing gradient (grad_norm/critic < 1e-5)")
+
+    gn_gen = _metric_value(metrics_view, "grad_norm/generator")
+    if gn_gen is not None and gn_gen < 1e-5:
+        alerts.append("Generator vanishing gradient (grad_norm/generator < 1e-5)")
+
+    div_ratio = _metric_value(metrics_view, "diversity/ratio")
+    if div_ratio is not None and div_ratio < 0.2:
+        alerts.append("Mode collapse risk (diversity/ratio < 0.2)")
+
+    if step is not None and step >= 20:
+        overpowering, detail = is_discriminator_overpowering(metrics_view)
+        if overpowering and detail:
+            alerts.append(f"Discriminator overpowering generator ({detail})")
+        else:
+            c_acc = _metric_value(metrics_view, "critic/accuracy")
+            if c_acc is not None and c_acc < 0.05:
+                margin = _metric_value(metrics_view, "critic/margin")
+                if margin is None or margin <= 0.01 or (gn_critic is not None and gn_critic < 1e-4):
+                    alerts.append("Critic collapsed (critic/accuracy < 0.05)")
+    return alerts
+
+
+def filter_health_alerts(raw_alerts: list | None, *, summary: dict | None = None) -> list[str]:
+    """Clean persisted health alerts for legacy runs on disk.
+
+    Filters out:
+    - Legacy uncorroborated ``Discriminator overpowering generator (critic/accuracy > 0.98)``
+      alerts when the run's own summary metrics show healthy margins/gradients/diversity.
+    - Legacy static interval-evaluation GPU-sharing advisory messages.
+    """
+    if not isinstance(raw_alerts, list):
+        return []
+    metrics_view = None
+    has_corroborators = False
+    if isinstance(summary, dict):
+        metrics_view = _smoothed_health_metrics(
+            summary.get("health_window"),
+            summary.get("telemetry_trends"),
+            summary.get("latest"),
+        )
+        has_corroborators = any(
+            key in metrics_view
+            for key in ("critic/margin", "loss/d_adversarial", "grad_norm/generator", "diversity/ratio")
+        )
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for item in raw_alerts:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip()
+        if not clean or clean in seen:
+            continue
+        if _LEGACY_INTERVAL_DEVICE_RE.match(clean):
+            continue
+        if clean == _LEGACY_OVERPOWERING_ALERT and has_corroborators:
+            overpowering, detail = is_discriminator_overpowering(metrics_view)
+            if not overpowering:
+                continue
+            if detail:
+                clean = f"Discriminator overpowering generator ({detail})"
+        seen.add(clean)
+        filtered.append(clean)
+    return filtered
+
+
 def write_summary_json(run_dir: Path | str, manifest: dict | None = None, metrics: dict | None = None, status: str | None = None) -> Path:
     """Atomically write canonical summary.json for run_dir."""
     run_dir = Path(run_dir).resolve()
@@ -374,37 +566,26 @@ def write_summary_json(run_dir: Path | str, manifest: dict | None = None, metric
     )
     pid = manifest.get("pid") or (os.getpid() if canonical_status in ("running", "initializing") else existing_summary.get("pid"))
 
-    # Update telemetry trends (rolling EMA alpha=0.2)
+    # Update telemetry trends (rolling EMA alpha=0.2) only on fresh metric updates
+    # so checkpoint/eval summary writes do not double-count stale step metrics.
     telemetry_trends = dict(existing_summary.get("telemetry_trends", {}))
+    if metrics:
+        for k, v in metrics.items():
+            if _is_finite_number(v):
+                old_trend = telemetry_trends.get(k)
+                if _is_finite_number(old_trend):
+                    telemetry_trends[k] = round(0.2 * float(v) + 0.8 * float(old_trend), 6)
+                else:
+                    telemetry_trends[k] = round(float(v), 6)
     for k, v in latest_metrics.items():
-        if isinstance(v, (int, float)) and math.isfinite(v):
-            old_trend = telemetry_trends.get(k)
-            if old_trend is not None and isinstance(old_trend, (int, float)):
-                telemetry_trends[k] = round(0.2 * float(v) + 0.8 * float(old_trend), 6)
-            else:
-                telemetry_trends[k] = round(float(v), 6)
+        if k not in telemetry_trends and _is_finite_number(v):
+            telemetry_trends[k] = round(float(v), 6)
 
-    # Advisory health alerts
-    health_alerts = []
-    gn_critic = latest_metrics.get("grad_norm/critic", latest_metrics.get("grad_norm_critic"))
-    if gn_critic is not None and isinstance(gn_critic, (int, float)) and not isinstance(gn_critic, bool) and gn_critic < 1e-5:
-        health_alerts.append("Discriminator vanishing gradient (grad_norm/critic < 1e-5)")
-
-    gn_gen = latest_metrics.get("grad_norm/generator", latest_metrics.get("grad_norm_generator"))
-    if gn_gen is not None and isinstance(gn_gen, (int, float)) and not isinstance(gn_gen, bool) and gn_gen < 1e-5:
-        health_alerts.append("Generator vanishing gradient (grad_norm/generator < 1e-5)")
-
-    div_ratio = latest_metrics.get("diversity/ratio", latest_metrics.get("diversity_ratio"))
-    if div_ratio is not None and isinstance(div_ratio, (int, float)) and not isinstance(div_ratio, bool) and div_ratio < 0.2:
-        health_alerts.append("Mode collapse risk (diversity/ratio < 0.2)")
-
-    if step is not None and step >= 20:
-        c_acc = latest_metrics.get("critic/accuracy", latest_metrics.get("critic_accuracy"))
-        if c_acc is not None and isinstance(c_acc, (int, float)) and not isinstance(c_acc, bool):
-            if c_acc > 0.98:
-                health_alerts.append("Discriminator overpowering generator (critic/accuracy > 0.98)")
-            elif c_acc < 0.05:
-                health_alerts.append("Critic collapsed (critic/accuracy < 0.05)")
+    # Update bounded rolling health window on fresh metric updates and compute
+    # corroborated advisory health alerts from smoothed signals.
+    health_window = _update_health_window(existing_summary.get("health_window"), metrics, step=step)
+    smoothed = _smoothed_health_metrics(health_window, telemetry_trends, latest_metrics)
+    health_alerts = compute_health_alerts(smoothed, step=step)
 
     summary_doc = {
         "run_id": run_id,
@@ -427,6 +608,7 @@ def write_summary_json(run_dir: Path | str, manifest: dict | None = None, metric
         "checkpoints": ckpt_list,
         "evaluations": eval_list,
         "health_alerts": health_alerts,
+        "health_window": health_window,
         "telemetry_trends": telemetry_trends,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "error": manifest.get("error"),

@@ -8,10 +8,12 @@ lock. Both paths use a fresh supervised worker, then atomically register an
 independent result stream. No trainer state, training sampler, or training
 event writer is reused.
 """
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 import time
@@ -40,8 +42,8 @@ def _sha256(path):
     return result.hexdigest()
 
 
-def _worker_factory(rank, world_size, spec, expected, snapshot, snapshot_sha256, identity):
-    return spec, expected, snapshot, snapshot_sha256, identity
+def _worker_factory(rank, world_size, spec, expected, snapshot, snapshot_sha256, identity, progress_path=None):
+    return spec, expected, snapshot, snapshot_sha256, identity, progress_path
 
 
 def _worker_command(state, operation, payload):
@@ -114,7 +116,9 @@ def evaluate(run_dir, metric_id=None, *, checkpoint=None, devices=None, config_p
 
     train_device = manifest.get('runtime', {}).get('device') or config.get('training', {}).get('device', 'cuda')
     try:
-        shared = manifest.get('status') == 'running' and same_gpu(eval_device, train_device)
+        from .metrics import training_gpu_devices
+        train_devs = training_gpu_devices(config, manifest) or [train_device]
+        shared = manifest.get('status') == 'running' and any(same_gpu(eval_device, td) for td in train_devs)
     except ValueError:  # An unrecognized recorded training device cannot be compared.
         shared = False
     if shared:
@@ -126,6 +130,15 @@ def evaluate(run_dir, metric_id=None, *, checkpoint=None, devices=None, config_p
             'evaluation_device': eval_device,
             'training_device': train_device,
         })
+    execution_meta = {
+        'execution_mode': 'external',
+        'training_paused': False,
+        'shared_gpu': shared,
+        'device': eval_device,
+        'hostname': socket.gethostname(),
+        'sample_count': spec['evaluation']['sample_count'],
+        'started_at': datetime.now(timezone.utc).isoformat(),
+    }
 
     # Resolve bundle or checkpoint
     from .checkpoints import resolve_checkpoint, extract_ema_bundle
@@ -189,16 +202,18 @@ def evaluate(run_dir, metric_id=None, *, checkpoint=None, devices=None, config_p
     with file_lock(directory, name=OWNER_LOCK):
         try:
             receipt = _evaluate_owned(root, manifest, selected, metric_id, directory, dir_name, step,
-                                      attempt_id, source_file, bundle_dict, warnings_list)
+                                      attempt_id, source_file, bundle_dict, warnings_list,
+                                      execution_meta=execution_meta)
         finally:
             (directory / 'snapshot.pt').unlink(missing_ok=True)
+            (directory / 'progress.json').unlink(missing_ok=True)
     if receipt.get('evaluation_id', dir_name) != dir_name:
         _retire_running(directory)
     return receipt
 
 
 def _evaluate_owned(root, manifest, selected, metric_id, directory, evaluation_id, step,
-                    attempt_id, source_file, bundle_dict, warnings_list):
+                    attempt_id, source_file, bundle_dict, warnings_list, *, execution_meta=None):
     import torch
     snapshot = directory / 'snapshot.pt'
     torch.save(bundle_dict, snapshot)
@@ -211,27 +226,32 @@ def _evaluate_owned(root, manifest, selected, metric_id, directory, evaluation_i
     if 'attempt_index' in bundle_dict['identity']:
         identity['attempt_index'] = bundle_dict['identity']['attempt_index']
     catalog = metric_catalog(selected)
+    meta = dict(execution_meta or {})
     receipt_running = {
         'schema_version': 1, 'status': 'running', **identity,
         'snapshot_sha256': expected_hash, 'metric_id': metric_id,
         'catalog': _write_catalog(root, catalog), **_running_outputs(catalog),
+        **meta,
     }
     if warnings_list:
         receipt_running['warnings'] = warnings_list
     atomic_json(directory / 'receipt.json', receipt_running)
 
-    return _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_hash, identity, warnings=warnings_list)
+    return _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_hash, identity,
+                            warnings=warnings_list)
 
 
-def _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_hash, identity, *, cancellation_event=None, timeout=None, warnings=None):
+def _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_hash, identity, *,
+                     cancellation_event=None, timeout=None, warnings=None, execution_meta=None):
     """Evaluate and register owned immutable bytes; caller owns run coordination."""
     from .cpu_worker_service import CPUServiceCancelled, CPUWorkerService
     spec = selected['metrics']['custom'][metric_id]
     evaluation_id = identity['evaluation_id']
     timeout = spec['timeout'] if timeout is None else timeout
     started = time.monotonic()
+    progress_path = Path(directory) / 'progress.json'
     service = CPUWorkerService(_worker_factory, _worker_command,
-        args=(spec, selected['_metric_runtime'][metric_id], str(snapshot), expected_hash, identity),
+        args=(spec, selected['_metric_runtime'][metric_id], str(snapshot), expected_hash, identity, str(progress_path)),
         run_id=identity['run_id'], attempt_id=evaluation_id, world_size=1, initialize_process_group=False,
         cancellation_event=cancellation_event,
         startup_timeout=timeout, command_timeout=timeout,
@@ -240,14 +260,29 @@ def _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_ha
     definitions = catalog['metrics']
     outputs = _running_outputs(catalog)
     known = type(identity.get('source_step')) is int and identity.get('attempt_id') is not None
+    meta = dict(execution_meta or {})
+    if not meta:
+        try:
+            existing_receipt = json.loads((Path(directory) / 'receipt.json').read_text(encoding='utf-8'))
+            if isinstance(existing_receipt, dict):
+                for key in ('execution_mode', 'configured_execution_mode', 'training_paused',
+                            'shared_gpu', 'device', 'hostname', 'sample_count', 'started_at'):
+                    if key in existing_receipt:
+                        meta[key] = existing_receipt[key]
+        except (OSError, ValueError):
+            pass
+    meta.setdefault('hostname', socket.gethostname())
+    meta.setdefault('device', spec.get('evaluation', {}).get('device', 'cuda'))
+    meta.setdefault('sample_count', spec.get('evaluation', {}).get('sample_count'))
     event = {'schema_version': 2, 'event': 'evaluation', 'run_id': identity['run_id'],
              'attempt_id': identity.get('attempt_id', evaluation_id), 'sequence': 1,
              'stream_id': 'evaluation:' + evaluation_id, 'stream_generation': evaluation_id,
              'step': identity.get('source_step', 0), 'source_position_known': known,
              'metrics': {}, 'measurement_status': {}, 'evaluation_id': evaluation_id,
-             'snapshot_sha256': expected_hash, 'snapshot_identity': identity if known else {}}
+             'snapshot_sha256': expected_hash, 'snapshot_identity': identity if known else {},
+             **{k: meta[k] for k in ('execution_mode', 'hostname', 'device', 'training_paused', 'shared_gpu') if k in meta}}
     receipt = {'schema_version': 1, **identity, 'metric_id': metric_id, **outputs,
-               'snapshot_sha256': expected_hash}
+               'snapshot_sha256': expected_hash, **meta}
     if warnings:
         receipt['warnings'] = warnings
     failure = None
@@ -295,6 +330,8 @@ def _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_ha
             write_summary_json(root)
         except Exception:
             pass
+    finally:
+        progress_path.unlink(missing_ok=True)
     if isinstance(failure, (KeyboardInterrupt, SystemExit)):
         raise failure
     if status == 'failed' and spec['on_error'] == 'fail':
@@ -304,7 +341,7 @@ def _evaluate_pinned(root, selected, metric_id, directory, snapshot, expected_ha
 
 def _retire_running(path):
     # A named score set has its own immutable, protocol-addressed stream.
-    for name in ('receipt.json', 'snapshot.pt', OWNER_LOCK):
+    for name in ('receipt.json', 'snapshot.pt', 'progress.json', OWNER_LOCK):
         (path / name).unlink(missing_ok=True)
     try:
         path.rmdir()
@@ -361,9 +398,11 @@ def _recover_abandoned(root, run_id=None):
             continue
         if (path / 'stream.json').exists():
             (path / 'snapshot.pt').unlink(missing_ok=True)
+            (path / 'progress.json').unlink(missing_ok=True)
             continue
         if not receipt_path.exists():
             (path / 'snapshot.pt').unlink(missing_ok=True)
+            (path / 'progress.json').unlink(missing_ok=True)
             continue
         try:
             if receipt_path.is_symlink() or receipt_path.stat().st_size > 65536:
@@ -408,6 +447,7 @@ def _recover_abandoned(root, run_id=None):
                 'path': event_path.relative_to(root).as_posix(), 'role': 'measurement',
                 'modality': 'histogram' if event.get('distributions') else 'scalar'})
             (path / 'snapshot.pt').unlink(missing_ok=True)
+            (path / 'progress.json').unlink(missing_ok=True)
             continue
         if receipt.get('status') != 'running':
             raise ValueError('Unsupported evaluation receipt status')
@@ -437,4 +477,5 @@ def _recover_abandoned(root, run_id=None):
             'stream_generation': path.name, 'run_id': effective_run_id,
             'path': event_path.relative_to(root).as_posix(), 'role': 'measurement', 'modality': 'scalar'})
         (path / 'snapshot.pt').unlink(missing_ok=True)
+        (path / 'progress.json').unlink(missing_ok=True)
 

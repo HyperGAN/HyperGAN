@@ -111,7 +111,8 @@ def read_run_info(run_dir: Union[Path, str, None] = None) -> RunInfo:
     best_metric = summary.get("best")
     checkpoints = summary.get("checkpoints") or collect_checkpoints(target_path)
     evaluations = summary.get("evaluations") or collect_evaluations(target_path)
-    health_alerts = summary.get("health_alerts") or []
+    from .summary import filter_health_alerts
+    health_alerts = filter_health_alerts(summary.get("health_alerts") or [], summary=summary)
     telemetry_trends = summary.get("telemetry_trends") or {}
 
     tag_name = read_run_tag(target_path)

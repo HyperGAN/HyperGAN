@@ -381,10 +381,11 @@ def extract_fid_and_health(manifest: dict, summary: dict | None = None) -> dict:
         manifest.get("fid_latest"),
     )
 
+    from .summary import filter_health_alerts
     raw_alerts = summary.get("health_alerts") if (summary and isinstance(summary.get("health_alerts"), list)) else None
     if raw_alerts is None and isinstance(manifest.get("health_alerts"), list):
         raw_alerts = manifest.get("health_alerts")
-    health_alerts = [str(a) for a in (raw_alerts or []) if isinstance(a, str) and a.strip()]
+    health_alerts = filter_health_alerts(raw_alerts or [], summary=summary)
 
     raw_warnings = manifest.get("warnings")
     warnings = [str(w) for w in raw_warnings if isinstance(w, str)] if isinstance(raw_warnings, list) else []
@@ -435,6 +436,9 @@ class ObservationService:
         self.artifact_error = None
         self._model_cache = None
         self._summary_cache = None
+        self._completed_eval_dirs = set()
+        self._active_eval_cache = None
+        self._active_eval_signature = None
         self._artifact_lock = asyncio.Lock()
         self.run_id = None
         self.manifest = {'status': 'waiting'}
@@ -484,6 +488,134 @@ class ObservationService:
                 loaded = None
         self._summary_cache = (signature, loaded)
         return loaded
+
+    def _read_active_eval_entry(self, path, prev_entry=None, *, run_active=True):
+        """Read one uncompleted evaluation directory's receipt + progress if changed."""
+        if path.is_symlink() or not path.is_dir():
+            return None, None
+        stream_path = path / 'stream.json'
+        try:
+            if _stat.S_ISREG(stream_path.lstat().st_mode):
+                self._completed_eval_dirs.add(path.name)
+                return None, None
+        except OSError:
+            pass
+        receipt_path = path / 'receipt.json'
+        progress_path = path / 'progress.json'
+        try:
+            r_st = receipt_path.lstat()
+            if not _stat.S_ISREG(r_st.st_mode) or r_st.st_size > 65536:
+                return None, None
+            r_sig = (r_st.st_mtime_ns, r_st.st_size)
+        except OSError:
+            return None, None
+        try:
+            p_st = progress_path.lstat()
+            p_sig = (p_st.st_mtime_ns, p_st.st_size) if (_stat.S_ISREG(p_st.st_mode) and p_st.st_size <= 16384) else None
+        except OSError:
+            p_sig = None
+        owner_lock_path = path / '.owner.lock'
+        has_owner_lock = False
+        try:
+            has_owner_lock = _stat.S_ISREG(owner_lock_path.lstat().st_mode)
+        except OSError:
+            has_owner_lock = False
+        if has_owner_lock:
+            from .metric_evaluation import _owner_alive
+            if not _owner_alive(path):
+                return None, None
+        elif not run_active:
+            return None, None
+        sig = (r_sig, p_sig, has_owner_lock)
+        if prev_entry is not None and prev_entry[0] == sig:
+            return sig, prev_entry[1]
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None, None
+        if not isinstance(receipt, dict) or receipt.get('status') != 'running':
+            return None, None
+        if self.run_id is not None and receipt.get('run_id') != self.run_id:
+            return None, None
+        progress = {}
+        if p_sig is not None:
+            try:
+                loaded_prog = json.loads(progress_path.read_text(encoding='utf-8'))
+                if isinstance(loaded_prog, dict):
+                    progress = loaded_prog
+            except (OSError, ValueError):
+                progress = {}
+        training_paused = bool(receipt.get('training_paused', False))
+        exec_mode = receipt.get('execution_mode')
+        if not isinstance(exec_mode, str) or not exec_mode:
+            exec_mode = 'external' if has_owner_lock else ('pause' if training_paused else 'parallel')
+        entry = {
+            'evaluation_id': str(receipt.get('evaluation_id') or path.name),
+            'metric_id': str(receipt.get('metric_id') or ''),
+            'status': 'running',
+            'source_step': receipt.get('source_step'),
+            'execution_mode': exec_mode,
+            'configured_execution_mode': receipt.get('configured_execution_mode'),
+            'training_paused': training_paused,
+            'shared_gpu': bool(receipt.get('shared_gpu', False)),
+            'device': progress.get('device') or receipt.get('device'),
+            'hostname': progress.get('hostname') or receipt.get('hostname'),
+            'started_at': progress.get('started_at') or receipt.get('started_at'),
+            'phase': progress.get('phase') or 'initializing',
+            'samples_done': progress.get('samples_done', 0),
+            'sample_count': progress.get('sample_count') or receipt.get('sample_count'),
+            'progress': progress.get('progress', 0.0),
+            'samples_per_second': progress.get('samples_per_second'),
+            'elapsed_seconds': progress.get('elapsed_seconds'),
+            'eta_seconds': progress.get('eta_seconds'),
+        }
+        return sig, {k: v for k, v in entry.items() if v is not None}
+
+    def _scan_active_evaluations(self, *, run_active=True) -> list[dict]:
+        """Cheap stat-cached scan of currently running evaluations (interval + external/multi-host)."""
+        eval_root = self.root / 'metrics' / 'evaluations'
+        try:
+            root_st = eval_root.lstat()
+            if not _stat.S_ISDIR(root_st.st_mode):
+                self._active_eval_cache = None
+                return []
+            dir_mtime = root_st.st_mtime_ns
+        except OSError:
+            self._active_eval_cache = None
+            return []
+
+        if self._active_eval_cache is not None:
+            cached_mtime, cached_active_map, cached_list, cached_run_active = self._active_eval_cache
+            if cached_mtime == dir_mtime and cached_run_active == run_active:
+                if not cached_active_map:
+                    return cached_list
+                updated_map = {}
+                updated_list = []
+                for name, prev in cached_active_map.items():
+                    sig, entry = self._read_active_eval_entry(eval_root / name, prev, run_active=run_active)
+                    if entry is not None:
+                        updated_map[name] = (sig, entry)
+                        updated_list.append(entry)
+                self._active_eval_cache = (dir_mtime, updated_map, updated_list, run_active)
+                return updated_list
+
+        prev_map = self._active_eval_cache[1] if self._active_eval_cache is not None else {}
+        active_map = {}
+        active_list = []
+        try:
+            entries = sorted(islice(eval_root.iterdir(), MAX_STREAMS + 1), key=lambda p: p.name)
+        except OSError:
+            return []
+        for path in entries:
+            name = path.name
+            if name in self._completed_eval_dirs or not _EVAL_DIR_RE.fullmatch(name):
+                continue
+            sig, entry = self._read_active_eval_entry(path, prev_map.get(name), run_active=run_active)
+            if entry is not None:
+                active_map[name] = (sig, entry)
+                active_list.append(entry)
+        self._active_eval_cache = (dir_mtime, active_map, active_list, run_active)
+        return active_list
 
     def public_manifest(self):
         summary = self._read_cached_summary()
@@ -605,6 +737,33 @@ class ObservationService:
         result['best_metric'] = fid_health['best_metric']
         result['health_alerts'] = fid_health['health_alerts']
         result['warnings'] = fid_health['warnings']
+
+        active_evals = self._scan_active_evaluations(run_active=active)
+        result['active_evaluations'] = active_evals
+        if active_evals and isinstance(result.get('evaluation_schedule'), dict):
+            merged_schedule = {
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in result['evaluation_schedule'].items()
+            }
+            for ev in active_evals:
+                mid = ev.get('metric_id')
+                sched_entry = merged_schedule.get(mid)
+                if isinstance(sched_entry, dict) and (
+                    sched_entry.get('evaluation_id') == ev.get('evaluation_id')
+                    or sched_entry.get('status') == 'running'
+                ):
+                    for key in ('phase', 'samples_done', 'sample_count', 'progress',
+                                'samples_per_second', 'elapsed_seconds', 'eta_seconds',
+                                'device', 'hostname', 'started_at', 'execution_mode',
+                                'training_paused', 'shared_gpu'):
+                        if key in ev:
+                            sched_entry[key] = ev[key]
+            result['evaluation_schedule'] = merged_schedule
+        sched_map = result.get('evaluation_schedule') if isinstance(result.get('evaluation_schedule'), dict) else {}
+        result['training_paused_for_evaluation'] = bool(
+            any(ev.get('training_paused') for ev in active_evals)
+            or any(isinstance(v, dict) and v.get('status') == 'running' and v.get('training_paused') for v in sched_map.values())
+        )
 
         boundary = self.manifest.get('durable_event_boundary')
         if isinstance(boundary, dict):
@@ -979,8 +1138,13 @@ class ObservationService:
                 prev_summary_sig = self._summary_cache[0] if self._summary_cache is not None else None
                 await asyncio.to_thread(self._read_cached_summary)
                 new_summary_sig = self._summary_cache[0] if self._summary_cache is not None else None
+                run_active = str(manifest.get('status') or '').strip().lower() in ('running', 'training', 'initializing', 'starting')
+                active_evals = await asyncio.to_thread(self._scan_active_evaluations, run_active=run_active)
+                active_sig = json.dumps(active_evals, sort_keys=True, default=str)
+                active_changed = active_sig != self._active_eval_signature
+                self._active_eval_signature = active_sig
                 revision = self._metadata_key(manifest)
-                changed = manifest != self.manifest or new_summary_sig != prev_summary_sig
+                changed = manifest != self.manifest or new_summary_sig != prev_summary_sig or active_changed
                 self.manifest = manifest
                 await self.refresh_artifacts()
                 if changed:

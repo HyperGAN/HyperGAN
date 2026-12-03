@@ -82,7 +82,8 @@ RUN_CADENCE_FIELDS = {'checkpoint_every', 'preview_every', 'progress_every'}
 RUN_FIELDS = {'devices', 'nodes', 'node_rank', 'rendezvous', 'ranks_per_node', 'strategy', 'sync_every', 'sync_every_steps', 'env', 'viewer', 'cpu_threads', *RUN_CADENCE_FIELDS}
 PENALTY_FIELDS = {'kappa', 'lazy_k', 'anchor_weight', 'anchor_decay'}
 _EVAL_FIELDS = {'fn', 'factory', 'args', 'inputs', 'every', 'every_steps', 'device', 'samples', 'batch_size',
-                'seed', 'prior_seed', 'data_seed', 'data', 'output', 'target', 'timeout', 'on_error', 'on_busy', 'label', 'unit',
+                'seed', 'prior_seed', 'data_seed', 'data', 'output', 'target', 'timeout', 'on_error', 'on_busy',
+                'execution_mode', 'execution', 'label', 'unit',
                 'direction', 'description', 'reduce', 'kind'}
 _PATH_KEYS = {'hndl', 'file', 'root', 'manifest', 'cache_dir', 'weights_path', 'source_path', 'path', 'network_files'}
 PRIOR_FIELDS = {'kind', 'initialization_device', 'initialization_seed', 'fixed_sigma'}
@@ -765,11 +766,16 @@ class _Lowering:
                 output = evaluation['output']
                 protocol['generated'] = 'generated' if output == 'generated' else self.bind(output, f'{location}.output')
             lowered = {'mode': 'snapshot', 'inputs': inputs, 'evaluation': protocol}
+            if 'execution' in evaluation:
+                exec_alias = evaluation.pop('execution')
+                if 'execution_mode' in evaluation and evaluation['execution_mode'] != exec_alias:
+                    raise ModelFileError(f'{location}: execution and execution_mode must match when both are set')
+                evaluation.setdefault('execution_mode', exec_alias)
             if 'every' in evaluation:
                 lowered.update(trigger='interval', every_steps=evaluation['every'])
             else:
                 lowered['trigger'] = 'manual'
-            lowered.update({key: evaluation[key] for key in ('timeout', 'on_error', 'on_busy') if key in evaluation})
+            lowered.update({key: evaluation[key] for key in ('timeout', 'on_error', 'on_busy', 'execution_mode') if key in evaluation})
             lowered.update(self._plugin(evaluation, location, SNAPSHOT_FUNCTION))
             custom[name] = lowered
         return custom

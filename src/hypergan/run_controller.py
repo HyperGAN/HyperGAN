@@ -1210,6 +1210,16 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             poll_requests(force=periodic_checkpoint)
             if not is_stopping():
                 evaluations.schedule()
+                if evaluations.training_paused:
+                    publish()
+                    def _pause_tick(*, progress_changed=False):
+                        poll_requests()
+                        publish(wait=False)
+                    evaluations.wait_while_paused(
+                        stop_requested=lambda: is_stopping() or (max_seconds is not None and time.monotonic() - started >= max_seconds),
+                        on_tick=_pause_tick,
+                    )
+                    publish(wait=False)
             if not is_stopping() and manifest['preview_every'] and manifest['steps'] % manifest['preview_every'] == 0:
                 preview_now()
             publish(wait=False)

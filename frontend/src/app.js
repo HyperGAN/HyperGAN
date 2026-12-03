@@ -8,12 +8,19 @@ import {
   initialBucket,
 } from "./coarsen.js";
 import {
+  AdaptiveRenderScheduler,
+  buildStreamQuery,
+  classifyGapRecovery,
+  createGapTracker,
+} from "./stream_cadence.js";
+import {
   MAX_CHART_SERIES,
   buildViewSearch,
   collectHealthAlerts,
   deduplicatedTopologyParts,
   defaultMetrics,
   formatBatchPill,
+  formatEvalHeaderPill,
   formatHostPill,
   formatTopologyPill,
   groupCatalogMetrics,
@@ -64,6 +71,11 @@ const state = {
   observedFid: null,
   urlSyncReady: false,
   pageHidden: false,
+  skipNextReadyRefresh: false,
+  adaptiveStreaming: false,
+  gapTracker: createGapTracker(),
+  pendingEvalSync: false,
+  streamCadence: null,
 };
 let requestID = 0;
 /* host.js falls back to a portable SHA-256, so a missing Web Crypto API no longer
@@ -158,6 +170,7 @@ function stopStream() {
   if (state.stream) {
     state.stream.close();
     state.stream = null;
+    state.skipNextReadyRefresh = false;
   }
   clearTimeout(state.retry);
   state.retry = null;
@@ -487,6 +500,14 @@ function updateRun(run) {
       : "");
   setPill("run-batch-pill", batchText);
   setPill("run-host-pill", formatHostPill(run));
+  const evalPill = $("run-eval-pill");
+  if (evalPill) {
+    const evalInfo = formatEvalHeaderPill(run);
+    evalPill.textContent = evalInfo.text;
+    evalPill.hidden = !evalInfo.text;
+    if (evalInfo.mode) evalPill.dataset.mode = evalInfo.mode;
+    else delete evalPill.dataset.mode;
+  }
 
   // 1. One step is a completed global training update, shared by all ranks.
   $("step").textContent = Number.isFinite(run.steps)
@@ -501,7 +522,9 @@ function updateRun(run) {
   if (active) {
     $("steps-per-second").textContent = rate(rawSps);
     if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent = "Completed global training updates/s";
+      $("steps-rate-note").textContent = run.training_paused_for_evaluation
+        ? "Paused for active evaluation"
+        : "Completed global training updates/s";
     }
   } else {
     $("steps-per-second").textContent = "—";
@@ -1453,12 +1476,20 @@ function renderCatalog() {
   }
   updatePresetButtons();
 }
-async function metadata(expectedEpoch = state.epoch) {
-  const [run, catalog, views] = await Promise.all([
-    api(base()),
-    api(`${base()}/metrics/catalog`),
-    api(`${base()}/views`),
+async function fetchRunMetadata(runBase) {
+  const [runRes, catalogRes, viewsRes] = await Promise.allSettled([
+    api(runBase),
+    api(`${runBase}/metrics/catalog`),
+    api(`${runBase}/views`),
   ]);
+  if (runRes.status === "fulfilled") updateRun(runRes.value.data);
+  if (runRes.status === "rejected") throw runRes.reason;
+  if (catalogRes.status === "rejected") throw catalogRes.reason;
+  if (viewsRes.status === "rejected") throw viewsRes.reason;
+  return { run: runRes.value, catalog: catalogRes.value, views: viewsRes.value };
+}
+async function metadata(expectedEpoch = state.epoch, prefetched = null) {
+  const { run, catalog, views } = prefetched || (await fetchRunMetadata(base()));
   if (expectedEpoch !== state.epoch) return;
   updateRun(run.data);
   state.catalog = catalog.data;
@@ -1474,10 +1505,11 @@ async function metadata(expectedEpoch = state.epoch) {
     [...state.selected].filter((id) => isScalarTrainingMetric(metricDefinitions()[id])),
   );
   renderCatalog();
-  // Always populate the inline Model & configuration section eagerly.
+  // Populate Model & configuration and Samples/artifacts in parallel so chart
+  // bootstrap is never blocked waiting on artifact or model payloads.
   model.invalidate();
   model.load().catch((error) => notice(error.message));
-  await refreshArtifacts();
+  refreshArtifacts().catch((error) => notice(error.message));
 }
 function resolveRunId(fallbackRunId) {
   const match = location.pathname.match(/\/runs\/([^/]+)/);
@@ -1488,16 +1520,35 @@ function resolveRunId(fallbackRunId) {
 }
 async function connect() {
   connection("Connecting…");
-  const capability = await api("/capabilities");
-  const runId = resolveRunId(capability.data.run_id);
-  if (!runId) {
-    waitForRun();
-    return;
-  }
   const initialSearch = location.search;
-  const run = await api(`/runs/${encodeURIComponent(runId)}`);
-  updateRun(run.data);
-  await metadata();
+  let runId = resolveRunId(null);
+  let prefetched = null;
+  if (runId) {
+    const [capRes, metaRes] = await Promise.allSettled([
+      api("/capabilities"),
+      fetchRunMetadata(`/runs/${encodeURIComponent(runId)}`),
+    ]);
+    if (capRes.status === "fulfilled") {
+      state.adaptiveStreaming = Boolean(
+        capRes.value.data?.streaming?.framing?.includes("adaptive"),
+      );
+    }
+    if (metaRes.status === "rejected") throw metaRes.reason;
+    prefetched = metaRes.value;
+  } else {
+    const capability = await api("/capabilities");
+    state.adaptiveStreaming = Boolean(
+      capability.data?.streaming?.framing?.includes("adaptive"),
+    );
+    runId = resolveRunId(capability.data.run_id);
+    if (!runId) {
+      waitForRun();
+      return;
+    }
+    prefetched = await fetchRunMetadata(`/runs/${encodeURIComponent(runId)}`);
+  }
+  await metadata(state.epoch, prefetched);
+  state.skipNextReadyRefresh = !state.stream;
   const parsedView = parseViewQuery(initialSearch, metricDefinitions());
   state.selected = new Set(parsedView.selected);
   state.stepFrom = parsedView.stepFrom;
@@ -1568,6 +1619,8 @@ async function reconfigure({ coarser = false } = {}) {
   state.queue = Promise.resolve();
   state.queueCount = 0;
   state.queueBytes = 0;
+  state.gapTracker = createGapTracker();
+  state.streamCadence = null;
   if (coarser) {
     state.bucket = coarserBucket(state.bucket, state.run?.steps);
     state.coarsenAttempts++;
@@ -1669,10 +1722,16 @@ function parse(event) {
 function openStream(epoch) {
   if (epoch !== state.epoch) return;
   if (state.stream) state.stream.close();
-  const query = new URLSearchParams({ stream_id: `projection:${state.map}` });
-  if (state.cursor) query.set("cursor", state.cursor);
-  const stream = new EventSource(`/api/v1${base()}/stream?${query}`);
   const controlsOnly = viewSelection().length === 0;
+  const query = buildStreamQuery({
+    mapRevision: state.map,
+    ready: state.ready,
+    controlsOnly,
+    cursor: state.cursor,
+    series: viewSelection(),
+    supportsAdaptive: state.adaptiveStreaming,
+  });
+  const stream = new EventSource(`/api/v1${base()}/stream?${query}`);
   state.stream = stream;
   stream.onopen = () => {
     if (epoch === state.epoch && (state.ready || controlsOnly))
@@ -1690,14 +1749,16 @@ function openStream(epoch) {
         const data = parse(event);
         if (data.run) updateRun(data.run);
         if (name === "ready") {
-          api(`${base()}/views`)
-            .then((result) => evaluations.refresh(result.data.streams || []))
-            .then(() => syncEvaluationsJumpAndFid())
-            .catch((error) => notice(error.message));
-        }
-        if (name === "ready") {
           state.retries = 0;
-          refreshArtifacts().catch((error) => notice(error.message));
+          const skipRefresh = state.skipNextReadyRefresh;
+          state.skipNextReadyRefresh = false;
+          if (!skipRefresh) {
+            api(`${base()}/views`)
+              .then((result) => evaluations.refresh(result.data.streams || []))
+              .then(() => syncEvaluationsJumpAndFid())
+              .catch((error) => notice(error.message));
+            refreshArtifacts().catch((error) => notice(error.message));
+          }
         }
         if (state.ready || controlsOnly) connection("Live stream", "live");
         else if (name === "ready") loadBootstrap(epoch);
@@ -1732,14 +1793,33 @@ function openStream(epoch) {
     if (epoch === state.epoch)
       refreshArtifacts().catch((error) => notice(error.message));
   });
-  stream.addEventListener("gap", () => {
+  stream.addEventListener("gap", (event) => {
     if (epoch !== state.epoch) return;
+    let payload = {};
+    try {
+      payload = event.data ? parse(event) : {};
+    } catch {}
     stream.close();
-    notice("Catching up from the last applied frame…");
-    // A gap concerns delivery, not mathematical state. Preserve the worker and
-    // drain its queue before resuming the acknowledged cursor. Each bounded
-    // replay makes progress even when a cold bootstrap has a large live suffix.
-    scheduleReconnect(epoch, true);
+    if (state.stream === stream) state.stream = null;
+    // Wait for any already-queued frames to apply before deciding whether the
+    // cursor made forward progress or needs a fresh bounded bootstrap.
+    state.queue
+      .catch(() => {})
+      .then(() => {
+        if (epoch !== state.epoch) return;
+        const recovery = classifyGapRecovery(
+          payload,
+          state.cursor,
+          state.gapTracker,
+        );
+        state.gapTracker = recovery.tracker;
+        notice(recovery.notice);
+        if (recovery.action === "rebootstrap") {
+          reconfigure();
+        } else {
+          scheduleReconnect(epoch, true);
+        }
+      });
   });
   stream.addEventListener("reset_required", () => {
     if (epoch !== state.epoch) return;
@@ -1747,22 +1827,13 @@ function openStream(epoch) {
     notice("Run history changed. Reloading the current view.");
     refreshMetadata(epoch);
   });
-  stream.addEventListener("frame", (event) => {
-    if (epoch !== state.epoch || !state.ready) return;
-    let envelope;
-    try {
-      envelope = parse(event);
-    } catch (error) {
-      notice(error.message);
-      stream.close();
-      refreshMetadata(epoch);
-      return;
-    }
+  function enqueueWorkerUpdate(message, byteLength, cadence = null) {
     if (
       state.queueCount >= 128 ||
-      state.queueBytes + event.data.length > 1048576
+      state.queueBytes + byteLength > 1048576
     ) {
       stream.close();
+      if (state.stream === stream) state.stream = null;
       connection("Catching up…", "error");
       notice(
         "The browser queue reached its limit. Reconnecting from the last applied frame.",
@@ -1771,29 +1842,30 @@ function openStream(epoch) {
       return;
     }
     state.queueCount++;
-    state.queueBytes += event.data.length;
+    state.queueBytes += byteLength;
     state.queue = state.queue
       .then(async () => {
         if (epoch !== state.epoch) return;
-        const result = await state.worker.call({ op: "frame", envelope });
+        const result = await state.worker.call(message);
         if (epoch !== state.epoch) return;
         for (const group of result.groups)
           state.groups.set(JSON.stringify(group.key), group);
         state.cursor = result.cursor;
         state.sequence = result.projection_sequence;
+        if (cadence) state.streamCadence = cadence;
         markViewUpdated();
         if (result.latestStep !== null && result.latestStep !== undefined) {
           state.run.steps = Math.max(state.run.steps || 0, result.latestStep);
-          evaluations.update(state.catalog, state.run);
-          syncEvaluationsJumpAndFid();
           $("step").textContent = fmtInt(state.run.steps);
           updateTotalStepsSubtext(state.run, isRunActive(state.run));
+          state.pendingEvalSync = true;
         }
         scheduleRender();
       })
       .catch((error) => {
         if (epoch !== state.epoch) return;
         stream.close();
+        if (state.stream === stream) state.stream = null;
         notice(error.message);
         if (
           error.message.includes("capacity") &&
@@ -1810,9 +1882,39 @@ function openStream(epoch) {
       .finally(() => {
         if (epoch === state.epoch) {
           state.queueCount--;
-          state.queueBytes -= event.data.length;
+          state.queueBytes -= byteLength;
         }
       });
+  }
+  stream.addEventListener("frame", (event) => {
+    if (epoch !== state.epoch || !state.ready) return;
+    let envelope;
+    try {
+      envelope = parse(event);
+    } catch (error) {
+      notice(error.message);
+      stream.close();
+      refreshMetadata(epoch);
+      return;
+    }
+    enqueueWorkerUpdate({ op: "frame", envelope }, event.data.length);
+  });
+  stream.addEventListener("frame_batch", (event) => {
+    if (epoch !== state.epoch || !state.ready) return;
+    let batch;
+    try {
+      batch = parse(event);
+    } catch (error) {
+      notice(error.message);
+      stream.close();
+      refreshMetadata(epoch);
+      return;
+    }
+    enqueueWorkerUpdate(
+      { op: "frame_batch", batch },
+      event.data.length,
+      batch.cadence || null,
+    );
   });
 }
 async function refreshMetadata(epoch) {
@@ -1830,12 +1932,19 @@ async function refreshMetadata(epoch) {
     state.refreshing = false;
   }
 }
+const renderScheduler = new AdaptiveRenderScheduler(() => {
+  if (state.pendingEvalSync && state.run) {
+    state.pendingEvalSync = false;
+    evaluations.update(state.catalog, state.run);
+    syncEvaluationsJumpAndFid();
+  }
+  render();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) renderScheduler.onVisible();
+});
 function scheduleRender() {
-  if (state.renderTimer) return;
-  state.renderTimer = setTimeout(() => {
-    state.renderTimer = null;
-    render();
-  }, 120);
+  renderScheduler.schedule();
 }
 function markViewUpdated() {
   $("stream-position").dataset.projection = String(state.sequence);

@@ -547,13 +547,21 @@ def test_inline_model_section_shows_formulation_losses_networks_and_plots_a_loss
                      'hypergan/networks/reference.hndl', 'gaussian_grid'):
         assert expected in text
     generator = page.locator('.model-network').first
-    generator.locator('.model-layers summary').click()
-    assert generator.locator('.model-layers tbody tr').count() >= 2
-    assert 'B × 64' in generator.locator('.model-layers').inner_text()
-    generator.locator('.model-source summary').click()
-    assert 'linear(64)' in generator.locator('.model-source code').inner_text()
-    # The discriminator has no recorded detail and says why instead.
-    assert 'Layer detail unavailable' in page.locator('.model-network').nth(1).inner_text()
+    # Combined inline HNDL + shape + parameter viewer is open immediately without clicking expand.
+    assert generator.locator('details.model-layers, details.model-source').count() == 0
+    viewer_el = generator.locator('.hndl-viewer')
+    assert viewer_el.is_visible()
+    assert 'linear(64)' in viewer_el.inner_text()
+    assert '[B, 64]' in viewer_el.inner_text()
+    assert '320' in viewer_el.inner_text()
+    # Table mode remains accessible inline via the viewer's mode switcher.
+    viewer_el.locator('.hndl-seg-btn[data-view-mode="table"]').click()
+    assert viewer_el.locator('tbody tr').count() >= 2
+    assert '[B, 64]' in viewer_el.locator('tbody').inner_text()
+    # The discriminator has no recorded detail and says why alongside its inline HNDL source.
+    disc_card = page.locator('.model-network').nth(1)
+    assert 'Layer detail unavailable' in disc_card.inner_text()
+    assert 'linear(64)' in disc_card.locator('.hndl-viewer').inner_text()
     # A loss row plots its series in Learning curves; a series outside the catalog is plain text.
     assert page.locator('.model-table code', has_text='loss/d_adversarial').count() == 1
     page.locator('input[value="loss/gradient_penalty"]').uncheck()
@@ -837,30 +845,166 @@ def test_model_overview_dataflow_networks_and_layer_args_toggle(viewer):
     assert 'frozen' in disc_card.locator('.model-param-split').inner_text()
     assert '1× pretrained (frozen)' in disc_card.locator('.model-op-chips').inner_text()
 
-    # >16-node subgraph shows explicit Args and Key layers only / Show all N nodes toggle.
-    gen_layers = gen_card.locator('.model-layers')
-    gen_layers.locator('summary').click()
-    assert gen_layers.locator('.model-layers-count').text_content() == 'Showing 6 key layers of 18 nodes'
-    toggle = gen_layers.locator('.model-layers-toggle')
+    # >16-node subgraph (unmapped synthetic lines -> inline Table default) shows explicit Args and Key layers toggle.
+    gen_viewer = gen_card.locator('.hndl-viewer')
+    assert gen_viewer.locator('.model-layers-count').text_content() == 'Showing 6 key layers of 18 nodes'
+    toggle = gen_viewer.locator('.model-layers-toggle')
     assert toggle.text_content() == 'Show all 18 nodes'
-    assert gen_layers.locator('tbody tr:not(.model-group)').count() == 6
-    assert 'ch=64, k=3, s=1' in gen_layers.locator('.model-args').first.text_content()
+    assert gen_viewer.locator('tbody tr:not(.model-group)').count() == 6
+    assert 'ch=64, k=3, s=1' in gen_viewer.locator('.model-args').first.text_content()
 
     toggle.click()
-    assert gen_layers.locator('.model-layers-count').text_content() == 'Showing all 18 nodes'
+    assert gen_viewer.locator('.model-layers-count').text_content() == 'Showing all 18 nodes'
     assert toggle.text_content() == 'Key layers only (6)'
-    assert gen_layers.locator('tbody tr:not(.model-group)').count() == 18
+    assert gen_viewer.locator('tbody tr:not(.model-group)').count() == 18
 
     toggle.click()
-    assert gen_layers.locator('tbody tr:not(.model-group)').count() == 6
+    assert gen_viewer.locator('tbody tr:not(.model-group)').count() == 6
     assert toggle.text_content() == 'Show all 18 nodes'
 
-    # <=16-node subgraph shows all rows by default without a filter toggle.
-    disc_layers = disc_card.locator('.model-layers')
-    disc_layers.locator('summary').click()
-    assert disc_layers.locator('.model-layers-toggle').count() == 0
-    assert disc_layers.locator('tbody tr:not(.model-group)').count() == 4
-    assert 'model=dinov3_vits16, freeze=true' in disc_layers.locator('.model-args').first.text_content()
+    # <=16-node subgraph shows all rows without a filter toggle when switching to Table mode.
+    disc_viewer = disc_card.locator('.hndl-viewer')
+    disc_viewer.locator('.hndl-seg-btn[data-view-mode="table"]').click()
+    assert disc_viewer.locator('.model-layers-toggle').count() == 0
+    assert disc_viewer.locator('tbody tr:not(.model-group)').count() == 4
+    assert 'model=dinov3_vits16, freeze=true' in disc_viewer.locator('.model-args').first.text_content()
+    assert not errors
+
+
+def test_combined_inline_hndl_viewer_shapes_params_modes_and_inspector(viewer):
+    from hypergan.config import resolve_config
+    from hypergan.model_description import describe_run
+    page, control, _condition, errors = viewer
+
+    config = resolve_config({})
+    model = describe_run(
+        {'config': config, 'config_sha256': 'e' * 64, 'run_id': RUN},
+        catalog={'metrics': {key: {} for key in METRICS}},
+    )
+
+    # Rich HNDL source with comments, multi-line glue, frozen multi-line pretrained, loop, and nested ops.
+    hndl_lines = [
+        '# Feature critic with preprocessing, frozen backbone, and loop block',
+        'c = constant(x, 3, 32, 32)',
+        's = scale(x, 0.5)',
+        'h = broadcast_add(s, c)',
+        'f1, f2, f3 = pretrained(h, ${weights_path},',
+        '    provider="resnet18",',
+        '    layers=("l1", "l2", "l3"), trainable=False, name="resnet")',
+        '',
+        '# Trainable transformer bottleneck + head',
+        't = reshape(f1, 16, 64)',
+        'for _ in range(2):',
+        '    t = transformer_block(t, 4, name="blk")',
+        '    t = layer_norm(t, name="norm")',
+        'h = conv(f1, 64, kernel_size=3, padding=1, name="head_conv")',
+        'h = leaky_relu(h, 0.2)',
+        'h = conv(h, 32, kernel_size=3, padding=1, name="head_conv2")',
+        'h = leaky_relu(h, 0.2)',
+        'h = conv(h, 16, kernel_size=3, padding=1, name="head_conv3")',
+        'h = leaky_relu(h, 0.2)',
+        'h = flatten(h)',
+        'out = linear(h, 1, name="score")',
+    ]
+    nodes = [
+        {'id': 'n0', 'op': 'constant', 'category': 'arithmetic', 'line': 2, 'in': {'x': ['B', 3, 32, 32]}, 'out': {'out': ['B', 3, 32, 32]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'n1', 'op': 'scale', 'category': 'arithmetic', 'line': 3, 'in': {'x': ['B', 3, 32, 32]}, 'out': {'out': ['B', 3, 32, 32]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'n2', 'op': 'broadcast_add', 'category': 'arithmetic', 'line': 4, 'in': {'a': ['B', 3, 32, 32]}, 'out': {'out': ['B', 3, 32, 32]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {
+            'id': 'resnet', 'op': 'pretrained', 'category': 'pretrained', 'line': 5,
+            'args': {'provider': 'resnet18', 'layers': ['l1', 'l2', 'l3']},
+            'explicit': ['provider', 'layers'],
+            'in': {'x': ['B', 3, 32, 32]},
+            'out': {'out0': ['B', 64, 16, 16], 'out1': ['B', 128, 8, 8], 'out2': ['B', 256, 4, 4]},
+            'params': 11_689_512, 'trainable_params': 0, 'trainable': False,
+        },
+        {'id': 'n4', 'op': 'reshape', 'category': 'shape', 'line': 10, 'in': {'x': ['B', 64, 16, 16]}, 'out': {'out': ['B', 16, 64]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'blk0', 'op': 'transformer_block', 'category': 'sequence', 'line': 12, 'in': {'x': ['B', 16, 64]}, 'out': {'out': ['B', 16, 64]}, 'params': 100_000, 'trainable_params': 100_000, 'trainable': True},
+        {'id': 'blk1', 'op': 'transformer_block', 'category': 'sequence', 'line': 12, 'in': {'x': ['B', 16, 64]}, 'out': {'out': ['B', 16, 64]}, 'params': 100_000, 'trainable_params': 100_000, 'trainable': True},
+        {'id': 'norm0', 'op': 'layer_norm', 'category': 'normalization', 'line': 13, 'in': {'x': ['B', 16, 64]}, 'out': {'out': ['B', 16, 64]}, 'params': 128, 'trainable_params': 128, 'trainable': True},
+        {'id': 'norm1', 'op': 'layer_norm', 'category': 'normalization', 'line': 13, 'in': {'x': ['B', 16, 64]}, 'out': {'out': ['B', 16, 64]}, 'params': 128, 'trainable_params': 128, 'trainable': True},
+        {'id': 'head_conv', 'op': 'conv', 'category': 'convolution', 'line': 14, 'args': {'out_channels': 64, 'kernel_size': [3, 3]}, 'explicit': ['out_channels', 'kernel_size'], 'in': {'x': ['B', 64, 16, 16]}, 'out': {'out': ['B', 64, 16, 16]}, 'params': 36_928, 'trainable_params': 36_928, 'trainable': True},
+        {'id': 'n10', 'op': 'leaky_relu', 'category': 'activation', 'line': 15, 'in': {'x': ['B', 64, 16, 16]}, 'out': {'out': ['B', 64, 16, 16]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'head_conv2', 'op': 'conv', 'category': 'convolution', 'line': 16, 'in': {'x': ['B', 64, 16, 16]}, 'out': {'out': ['B', 32, 16, 16]}, 'params': 18_464, 'trainable_params': 18_464, 'trainable': True},
+        {'id': 'n12', 'op': 'leaky_relu', 'category': 'activation', 'line': 17, 'in': {'x': ['B', 32, 16, 16]}, 'out': {'out': ['B', 32, 16, 16]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'head_conv3', 'op': 'conv', 'category': 'convolution', 'line': 18, 'in': {'x': ['B', 32, 16, 16]}, 'out': {'out': ['B', 16, 16, 16]}, 'params': 4_624, 'trainable_params': 4_624, 'trainable': True},
+        {'id': 'n14', 'op': 'leaky_relu', 'category': 'activation', 'line': 19, 'in': {'x': ['B', 16, 16, 16]}, 'out': {'out': ['B', 16, 16, 16]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'n15', 'op': 'flatten', 'category': 'shape', 'line': 20, 'in': {'x': ['B', 16, 16, 16]}, 'out': {'out': ['B', 4096]}, 'params': 0, 'trainable_params': 0, 'trainable': True},
+        {'id': 'score', 'op': 'linear', 'category': 'core', 'line': 21, 'in': {'x': ['B', 4096]}, 'out': {'out': ['B', 1]}, 'params': 4_097, 'trainable_params': 4_097, 'trainable': True},
+    ]
+
+    model['networks'][0]['source'] = {
+        'kind': 'inline',
+        'file': 'examples/networks/combined_test.hndl',
+        'text': '\n'.join(hndl_lines) + '\n',
+        'lines': len(hndl_lines),
+        'sections': [{'line': 1, 'title': 'Feature critic'}, {'line': 9, 'title': 'Trainable transformer bottleneck + head'}],
+        'parameters': {'weights_path': '…/resnet18.pth'},
+    }
+    model['networks'][0]['graph'] = {
+        'status': 'built',
+        'origin': 'recorded',
+        'parameters': {'total': 11_953_881, 'trainable': 264_369, 'frozen': 11_689_512},
+        'subgraphs': [{'module_path': 'network', 'node_count': len(nodes), 'nodes': nodes}],
+    }
+    control['model'] = model
+    login(page)
+    page.locator('#model-net-generator .hndl-viewer').wait_for()
+
+    card = page.locator('#model-net-generator')
+    viewer_el = card.locator('.hndl-viewer')
+    scroll_box = viewer_el.locator('.hndl-code-scroll').bounding_box()
+    # Bounded height so the inline viewer never takes over the screen.
+    assert scroll_box['height'] <= 360
+
+    # Multi-line pretrained distributes 3 output shapes across lines 5-7 + frozen indicator.
+    assert '[B, 64, 16, 16]' in viewer_el.locator('.hndl-row[data-line="5"]').inner_text()
+    assert '11.69M' in viewer_el.locator('.hndl-row[data-line="5"]').inner_text()
+    assert '[B, 128, 8, 8]' in viewer_el.locator('.hndl-row[data-line="6"]').inner_text()
+    assert 'frozen' in viewer_el.locator('.hndl-row[data-line="6"]').inner_text().lower()
+    assert '[B, 256, 4, 4]' in viewer_el.locator('.hndl-row[data-line="7"]').inner_text()
+
+    # Loop-unrolled line 12 shows ×2 badge and summed 200K params.
+    loop_row = viewer_el.locator('.hndl-row[data-line="12"]')
+    assert '×2' in loop_row.inner_text()
+    assert '200K' in loop_row.inner_text()
+
+    # Clicking line 12 opens the inline inspector with both loop instances and dismisses cleanly.
+    loop_row.click()
+    inspector = viewer_el.locator('.hndl-inspector')
+    assert inspector.is_visible()
+    assert 'blk0' in inspector.inner_text()
+    assert 'blk1' in inspector.inner_text()
+    inspector.locator('.hndl-inspector-close').click()
+    assert inspector.count() == 0
+
+    # Clicking an op-summary chip highlights matching rows and dims others; clicking again clears.
+    pretrained_chip = card.locator('.model-op-chip-btn[data-op="pretrained"]')
+    pretrained_chip.click()
+    assert pretrained_chip.get_attribute('aria-pressed') == 'true'
+    assert viewer_el.locator('.hndl-row[data-line="5"].is-op-match').count() == 1
+    assert viewer_el.locator('.hndl-row[data-line="14"].is-op-dim').count() == 1
+    pretrained_chip.click()
+    assert viewer_el.locator('.hndl-row.is-op-match').count() == 0
+
+    # Key ops mode folds the multi-line preprocessing block and lets users expand it inline.
+    viewer_el.locator('.hndl-seg-btn[data-view-mode="key"]').click()
+    folds = viewer_el.locator('.hndl-fold-row')
+    assert folds.count() >= 1
+    folds.first.click()
+    assert viewer_el.locator('.hndl-row[data-line="2"]').count() == 1
+
+    # Expand / Compact height toggle grows the viewport and collapses it back.
+    viewer_el.locator('.hndl-seg-btn[data-view-mode="all"]').click()
+    expand_btn = viewer_el.locator('.hndl-tool-btn', has_text='Expand')
+    assert expand_btn.is_visible()
+    expand_btn.click()
+    assert viewer_el.locator('.hndl-code-scroll').bounding_box()['height'] > scroll_box['height']
+    viewer_el.locator('.hndl-tool-btn', has_text='Compact').click()
+    assert viewer_el.locator('.hndl-code-scroll').bounding_box()['height'] <= 360
+
+    # Source variables footer renders cleanly.
+    assert 'resnet18.pth' in viewer_el.locator('.hndl-source-params').inner_text()
     assert not errors
 
 

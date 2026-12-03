@@ -348,7 +348,11 @@ def resolve_config(raw):
             extra = (
                 {'particle_ids', 'generated', 'views', 'comparison'}
                 if key == 'sampling'
-                else ({'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight'} if key == 'adversarial' else set())
+                else (
+                    {'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight'}
+                    if key == 'adversarial'
+                    else ({'cadence', 'target_fps'} if key == 'metrics' else set())
+                )
             )
             allowed = set(result[key]) | extra
             _keys(value, allowed, key)

@@ -678,6 +678,8 @@ class ServiceRegistry:
         self._services: OrderedDict[str, ObservationService] = OrderedDict()
         self.services = self._services
         self._summary_cache: dict[Path, tuple[tuple, dict]] = {}
+        self._run_id_cache: dict[Path, tuple[tuple, str | None]] = {}
+        self._registered_dirs_cache: tuple[tuple[int, int, int], list[Path]] | None = None
         self._lock = asyncio.Lock()
 
     def is_single(self) -> bool:
@@ -717,8 +719,18 @@ class ServiceRegistry:
         """Registered runs nested under this root; a dashboard never serves another root's runs."""
         if self.is_single():
             return []
+        try:
+            reg_file = _reg_mod.get_registry_dir(self.root) / "registry.json"
+            wm = _stat_watermark(reg_file)
+        except (OSError, RuntimeError):
+            wm = (0, 0, 0)
+        cached = self._registered_dirs_cache
+        if cached is not None and cached[0] == wm:
+            return cached[1]
         from .web_autostart import registered_run_dirs
-        return registered_run_dirs(self.root)
+        dirs = registered_run_dirs(self.root)
+        self._registered_dirs_cache = (wm, dirs)
+        return dirs
 
     def _read_cached_summary(self, run_dir: Path) -> dict:
         run_dir = Path(run_dir).resolve()
@@ -740,10 +752,23 @@ class ServiceRegistry:
         self._summary_cache[run_dir] = (_summary_watermark(run_dir), dict(row))
         return row
 
-    def _discover_runs(self) -> list[dict]:
+    def _cached_disk_run_id(self, run_dir: Path) -> str | None:
+        run_dir = Path(run_dir).resolve()
+        wm = (
+            _stat_watermark(run_dir / "manifest.json"),
+            _stat_watermark(run_dir / "summary.json"),
+        )
+        cached = self._run_id_cache.get(run_dir)
+        if cached is not None and cached[0] == wm:
+            return cached[1]
+        rid = _disk_run_id(run_dir)
+        self._run_id_cache[run_dir] = (wm, rid)
+        return rid
+
+    def _candidate_run_dirs(self) -> list[Path]:
         root = self.root
         if (root / "manifest.json").is_file():
-            return [self._read_cached_summary(root)]
+            return [root]
 
         candidate_dirs: list[Path] = []
         seen_dirs: set[Path] = set()
@@ -765,7 +790,27 @@ class ServiceRegistry:
             if reg_dir not in seen_dirs:
                 seen_dirs.add(reg_dir)
                 candidate_dirs.append(reg_dir)
+        return candidate_dirs
 
+    def _count_runs(self) -> int:
+        """Fast run count for /capabilities without scanning disk usage or active locks."""
+        seen_run_ids: set[str] = set()
+        for rdir in self._candidate_run_dirs():
+            try:
+                if not rdir.is_dir():
+                    continue
+                rid = str(self._cached_disk_run_id(rdir) or rdir.name)
+                seen_run_ids.add(rid)
+            except OSError:
+                continue
+        return len(seen_run_ids)
+
+    def _discover_runs(self) -> list[dict]:
+        root = self.root
+        if (root / "manifest.json").is_file():
+            return [self._read_cached_summary(root)]
+
+        candidate_dirs = self._candidate_run_dirs()
         results: list[dict] = []
         seen_run_ids: set[str] = set()
         for rdir in candidate_dirs:
@@ -850,7 +895,26 @@ class ServiceRegistry:
                 return res_p
         return None
 
+    def _lookup_cached_service(self, run_id: str) -> tuple[str, ObservationService] | None:
+        if run_id in self._services:
+            return run_id, self._services[run_id]
+        for key, svc in self._services.items():
+            if (svc.run_id == run_id
+                    or getattr(svc, "_expected_run_id", None) == run_id
+                    or svc.root.name == run_id):
+                return key, svc
+        return None
+
     def _find_run_under_root(self, candidate: Path, run_id: str) -> Path | None:
+        cached = self._lookup_cached_service(run_id)
+        if cached is not None:
+            cached_dir = cached[1].root
+            if cached_dir.is_dir() and ((cached_dir / "manifest.json").is_file() or (cached_dir / "summary.json").is_file()):
+                disk_rid = self._cached_disk_run_id(cached_dir)
+                known_rid = cached[1].run_id or getattr(cached[1], "_expected_run_id", None)
+                if known_rid is None or disk_rid is None or known_rid == disk_rid:
+                    return cached_dir
+
         # Check direct subdirectory (and runs/ subdirectory if present)
         for direct in (candidate, (self.root / "runs" / run_id).resolve()):
             if not direct.is_relative_to(self.root):
@@ -897,6 +961,7 @@ class ServiceRegistry:
                     evicted.append(existing_svc)
         if evicted:
             self._summary_cache.pop(run_dir, None)
+            self._run_id_cache.pop(run_dir, None)
             _disk_cache.pop(run_dir, None)
             for svc in evicted:
                 self._retire_service(svc, "The run in this directory was replaced; reload the view")
@@ -926,20 +991,21 @@ class ServiceRegistry:
 
     def get_service(self, run_id: str, run_dir: Path | None = None) -> ObservationService:
         """Cached service for `run_id`; projection is owned by the viewer's projector, never a request."""
-        if run_id in self._services:
-            svc = self._services[run_id]
-            disk_rid = _disk_run_id(svc.root)
+        hit = self._lookup_cached_service(run_id)
+        if hit is not None:
+            cached_key, svc = hit
+            disk_rid = self._cached_disk_run_id(svc.root)
             self._evict_stale_for_dir(svc.root, disk_rid)
-            if run_id in self._services:
-                self._services.move_to_end(run_id)
-                return self._services[run_id]
+            if cached_key in self._services:
+                self._services.move_to_end(cached_key)
+                return self._services[cached_key]
 
         if run_dir is None:
             run_dir = self.resolve_run_dir(run_id)
         if run_dir is None:
             raise FileNotFoundError(f"Unknown run identity: {run_id}")
 
-        disk_rid = _disk_run_id(run_dir)
+        disk_rid = self._cached_disk_run_id(run_dir)
         self._evict_stale_for_dir(run_dir, disk_rid)
 
         svc = None
@@ -961,7 +1027,7 @@ class ServiceRegistry:
 
     async def get(self, run_id: str) -> ObservationService:
         async with self._lock:
-            was_cached = run_id in self._services
+            was_cached = self._lookup_cached_service(run_id) is not None
             # Resolution scans the root and reads summaries: keep it off the loop.
             run_dir = None if was_cached else await asyncio.to_thread(self.resolve_run_dir, run_id)
             if not was_cached and run_dir is None:
@@ -1120,40 +1186,53 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
                           secure=secure, max_age=86400, path='/')
         return result
 
+    _static_caps: dict | None = None
+
     def capabilities_payload():
+        nonlocal _static_caps
         from . import __version__
         from .provenance import hypergan_source
         from .web_assets import compute_asset_hash
         from .metrics_reducer import descriptor
         from .web_service import MAX_BOOTSTRAP_BYTES
 
-        source = hypergan_source()
-        runs = registry._discover_runs()
+        if _static_caps is None:
+            source = hypergan_source()
+            _static_caps = {
+                'version': __version__,
+                'git_commit': source.get('hypergan_commit'),
+                'git_dirty': source.get('hypergan_dirty'),
+                'asset_hash': None if dev.active else compute_asset_hash(None),
+                'reducer': descriptor(),
+            }
+        asset_hash = compute_asset_hash(dev._web_assets) if dev.active else _static_caps['asset_hash']
+        run_count = registry._count_runs()
         if registry.is_single() and single_service is not None:
             # Read only: the service registers its own streams when it activates.
             run_id = single_service.run_id
             status = single_service.manifest.get('status', 'waiting')
         else:
             run_id = None
-            status = 'ready' if runs else 'waiting'
+            status = 'ready' if run_count else 'waiting'
         return {
             'schema_version': 1,
             'api_version': 'v1',
             'run_id': run_id,
             'status': status,
             'server_instance_id': session.instance_id,
-            'version': __version__,
-            'git_commit': source.get('hypergan_commit'),
-            'git_dirty': source.get('hypergan_dirty'),
-            'asset_hash': compute_asset_hash(dev._web_assets if dev.active else None),
+            'version': _static_caps['version'],
+            'git_commit': _static_caps['git_commit'],
+            'git_dirty': _static_caps['git_dirty'],
+            'asset_hash': asset_hash,
             'runs_root': str(root),
-            'run_count': len(runs),
+            'run_count': run_count,
             'auth_mode': session.auth_mode,
             'bind_host': session.bind_host,
             'public_origin': session.public_origin,
             'transports': ['sse'],
+            'streaming': {'framing': ['raw', 'adaptive'], 'control_only': True},
             'controls': list(CONTROL_ACTIONS) if session.controls_allowed else [],
-            'reducer': descriptor(),
+            'reducer': _static_caps['reducer'],
             'limits': {
                 'subscribers': MAX_SUBSCRIBERS, 'queue_bytes': MAX_QUEUE_BYTES, 'groups': MAX_GROUPS,
                 'bootstrap_bytes': MAX_BOOTSTRAP_BYTES, 'stream_count': MAX_STREAMS,
@@ -1414,12 +1493,46 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
 
         stream_id = request.query_params.get('stream_id', '*')
         cursor = request.query_params.get('cursor')
+        framing = request.query_params.get('framing', 'raw')
+        raw_frames = request.query_params.get('frames')
+        if raw_frames is None or raw_frames.strip().lower() in ('', '1', 'true'):
+            include_frames = True
+        elif raw_frames.strip().lower() in ('0', 'false'):
+            include_frames = False
+        else:
+            raise ValueError('frames must be 0 or 1')
+        raw_series = request.query_params.get('series')
+        series = [item for item in raw_series.split(',') if item] if raw_series else None
+        raw_fps = request.query_params.get('target_fps')
+        if raw_fps is not None:
+            try:
+                target_fps = float(raw_fps)
+            except ValueError as exc:
+                raise ValueError('target_fps must be a finite number') from exc
+        else:
+            target_fps = None
         # Refuse a bad selector, a full viewer or a malformed cursor as HTTP 400,
         # before the event stream starts.
-        svc.check_subscription(stream_id)
+        svc.check_subscription(
+            stream_id,
+            framing=framing,
+            frames=include_frames,
+            series=series,
+            target_fps=target_fps,
+        )
         cursor_offset(cursor)
-        return ClosingStream(svc.events(stream_id, cursor), media_type='text/event-stream',
-                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+        return ClosingStream(
+            svc.events(
+                stream_id,
+                cursor,
+                framing=framing,
+                frames=include_frames,
+                series=series,
+                target_fps=target_fps,
+            ),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+        )
 
     async def artifacts(request):
         svc = await registry.get(request.path_params['run_id'])

@@ -636,6 +636,12 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "string",
                     "description": "Execution device for the evaluation worker ('cuda', 'cuda:0', 'cpu').",
                 },
+                "execution_mode": {
+                    "type": "string",
+                    "default": "auto",
+                    "choices": ["auto", "pause", "parallel"],
+                    "description": "Interval evaluation scheduling mode ('auto' pauses training on shared GPUs and runs parallel on dedicated GPUs/CPU; 'pause' pauses training at update boundaries; 'parallel' runs asynchronously).",
+                },
                 "data": {
                     "type": "object",
                     "description": "Evaluation dataset table ({builtin/dataset/factory, ...}) or 'train' to reuse [data] with shuffle=false.",

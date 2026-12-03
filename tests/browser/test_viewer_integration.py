@@ -632,8 +632,8 @@ def test_configured_snapshot_metrics_visible_before_results_and_live_schedule(re
     # The label already is the metric id, so the id is not repeated under it.
     assert interval.locator('p.quiet').count() == 0
     assert interval.locator('.chart-canvas').count() == 0
-    # Device and busy policy are one expansion away, not in the tile body.
-    assert 'cuda:1' not in interval.inner_text()
+    # Device chip is shown cleanly on the tile; full policy/history stay inside Details.
+    assert 'cuda:1' in interval.locator('.evaluation-meta').inner_text()
     interval.locator('details.evaluation-results > summary').click()
     interval.locator('details p.quiet').filter(has_text='Device cuda:1').wait_for()
     assert 'On busy · skip' in interval.inner_text()
@@ -835,4 +835,364 @@ def test_live_named_scores_backfill_retry_and_reload(real_viewer):
         assert sorted(cards.locator('h3').all_text_contents()) == sorted(v['label'] for v in outputs.values())
         assert cards.locator('.chart-canvas canvas').count() == 12
         page.reload()
+    assert not errors
+
+
+def test_adaptive_framed_streaming_handles_fast_burst_without_queue_overflow_or_reconnect_loop(real_viewer, monkeypatch):
+    experiment, session, token, page, context, errors, requests = real_viewer
+    experiment.create(3)
+    sign_in(page, session, token)
+    page.locator('#g-loss').filter(has_text='3').wait_for()
+    page.locator('#connection').filter(has_text='Live stream').wait_for()
+
+    stream_queries = [parse_qs(urlparse(url).query) for url in requests if '/stream?' in url]
+    adaptive_queries = [q for q in stream_queries if q.get('framing') == ['adaptive']]
+    assert len(adaptive_queries) == 1, stream_queries
+    assert adaptive_queries[0].get('series') == ['loss/g_total']
+    # Any stream opened before bootstrap completes must stay control-only (frames=0).
+    for query in stream_queries:
+        if query.get('framing') != ['adaptive']:
+            assert query.get('frames') == ['0'], query
+
+    monkeypatch.setattr(
+        Reducer,
+        'add',
+        lambda *args, **kwargs: pytest.fail('Live adaptive streaming ran server reduction'),
+    )
+
+    # Burst-append 600 rapid training events (450 empty cadence rows + 150 sampled rows)
+    # in one shot and project them at once.
+    burst_lines = []
+    for offset in range(1, 601):
+        step = 3 + offset
+        experiment.sequence += 1
+        event = {
+            'schema_version': 2,
+            'run_id': experiment.manifest['run_id'],
+            'stream_id': 'training',
+            'stream_generation': 'browser-run',
+            'attempt_id': experiment.manifest['attempt_id'],
+            'sequence': experiment.sequence,
+            'step': step,
+            'event': 'train',
+            'catalog': experiment.catalog_revision,
+        }
+        if offset == 600:
+            event['metrics'] = {'loss/g_total': 42.5}
+        elif offset % 4 == 0:
+            event['metrics'] = {'loss/g_total': round(1.0 + offset / 100.0, 4)}
+        burst_lines.append(json.dumps(event, allow_nan=False).encode() + b'\n')
+    with (experiment.root / 'events.jsonl').open('ab') as handle:
+        handle.writelines(burst_lines)
+    experiment.manifest['steps'] = 603
+    experiment.publish()
+    experiment.project()
+
+    page.locator('#stream-position[data-projection="604"]').wait_for(timeout=15000)
+    page.locator('#g-loss').filter(has_text='42.5').wait_for(timeout=15000)
+    assert page.locator('#step').inner_text().replace(',', '') == '603'
+    assert page.locator('#connection').inner_text() == 'Live stream'
+    notice_text = page.locator('#notice').inner_text() if page.locator('#notice').is_visible() else ''
+    assert 'queue reached its limit' not in notice_text
+    assert 'Delivery gap' not in notice_text
+
+    # No reconnect loop occurred during the 600-event burst.
+    post_burst_adaptive = [
+        parse_qs(urlparse(url).query)
+        for url in requests
+        if '/stream?' in url and parse_qs(urlparse(url).query).get('framing') == ['adaptive']
+    ]
+    assert len(post_burst_adaptive) == 1, post_burst_adaptive
+
+    # Critical non-droppable evaluation event arrives cleanly right after the burst.
+    publish_evaluation(experiment, 'a' * 32, 'scalar', 1.25, step=603)
+    quality = page.locator('#evaluation-items li[data-metric="quality"]')
+    quality.filter(has_text='1.25 distance').wait_for(timeout=10000)
+    assert not errors
+
+
+def test_view_worker_frame_batch_atomic_rollback_and_batched_reduction_parity(real_viewer):
+    experiment, session, token, page, context, errors, _requests = real_viewer
+    experiment.create(3)
+    sign_in(page, session, token)
+    page.locator('#g-loss').filter(has_text='3').wait_for()
+
+    catalog_path = experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json'
+    def_hash = json.loads(catalog_path.read_text())['metrics']['loss/g_total']['definition_hash']
+    bootstrap_url = (
+        f'{session.origin}/api/v1/runs/browser-run/views/{MapSpec().revision}/bootstrap'
+        '?series=loss/g_total&bucket_steps=100'
+    )
+    deadline = time.monotonic() + 10
+    bootstrap = None
+    while time.monotonic() < deadline:
+        bootstrap_resp = context.request.get(bootstrap_url)
+        if bootstrap_resp.status == 200:
+            bootstrap = bootstrap_resp.json()
+            break
+        assert bootstrap_resp.status == 202, (bootstrap_resp.status, bootstrap_resp.text())
+        time.sleep(0.05)
+    assert bootstrap is not None
+    assert bootstrap['projection_sequence'] == 4
+
+    outcome = page.evaluate(
+        """async ({ bootstrap, defHash }) => {
+          const worker = new Worker('/assets/view-worker.js', { type: 'module' });
+          let nextId = 1;
+          const call = (payload) => new Promise((resolve, reject) => {
+            const id = nextId++;
+            const onMessage = ({ data }) => {
+              if (data.id !== id) return;
+              cleanup();
+              if (data.error) reject(new Error(data.error));
+              else resolve(data.ok);
+            };
+            const onError = (err) => {
+              cleanup();
+              reject(new Error(err.message || 'Worker error'));
+            };
+            const cleanup = () => {
+              worker.removeEventListener('message', onMessage);
+              worker.removeEventListener('error', onError);
+            };
+            worker.addEventListener('message', onMessage);
+            worker.addEventListener('error', onError);
+            worker.postMessage({ id, ...payload });
+          });
+          const hex = (n) => n.toString(16).padStart(64, '0');
+          try {
+            const boot = await call({ op: 'bootstrap', bootstrap, selected: ['loss/g_total'] });
+            const streamId = `projection:${bootstrap.map_revision}`;
+            const batchOk = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-10',
+                start_sequence: 5,
+                end_sequence: 10,
+                frame_count: 6,
+                emitted_frames: 3,
+                latest_step: 9,
+                frames: [
+                  {
+                    projection_sequence: 5,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 4 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 4], id: hex(5), definition_hash: defHash, value: 10.0 }],
+                  },
+                  {
+                    projection_sequence: 7,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 6 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 6], id: hex(7), definition_hash: defHash, value: 2.5 }],
+                  },
+                  {
+                    projection_sequence: 10,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 9 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 9], id: hex(10), definition_hash: defHash, value: 18.75 }],
+                  },
+                ],
+              },
+            });
+
+            const replay = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-10',
+                start_sequence: 5,
+                end_sequence: 10,
+                frames: [],
+              },
+            });
+
+            let gapError = null;
+            try {
+              await call({
+                op: 'frame_batch',
+                batch: {
+                  stream_id: streamId,
+                  map_revision: bootstrap.map_revision,
+                  run_id: bootstrap.run_id,
+                  cursor: 'cursor:batch-14',
+                  start_sequence: 12,
+                  end_sequence: 14,
+                  frames: [],
+                },
+              });
+            } catch (err) {
+              gapError = err.message;
+            }
+
+            let badError = null;
+            try {
+              await call({
+                op: 'frame_batch',
+                batch: {
+                  stream_id: streamId,
+                  map_revision: bootstrap.map_revision,
+                  run_id: bootstrap.run_id,
+                  cursor: 'cursor:batch-12-bad',
+                  start_sequence: 11,
+                  end_sequence: 12,
+                  frames: [
+                    {
+                      projection_sequence: 11,
+                      source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 10 },
+                      emissions: [{ key: ['loss/g_total', 'attempt-a', 10], id: hex(11), definition_hash: defHash, value: 99.0 }],
+                    },
+                    {
+                      projection_sequence: 12,
+                      source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 11 },
+                      emissions: [{ key: ['loss/g_total', 'attempt-a', 11], id: hex(12), definition_hash: defHash, value: null }],
+                    },
+                  ],
+                },
+              });
+            } catch (err) {
+              badError = err.message;
+            }
+
+            const afterRollback = await call({
+              op: 'frame_batch',
+              batch: {
+                stream_id: streamId,
+                map_revision: bootstrap.map_revision,
+                run_id: bootstrap.run_id,
+                cursor: 'cursor:batch-11-ok',
+                start_sequence: 11,
+                end_sequence: 11,
+                frames: [
+                  {
+                    projection_sequence: 11,
+                    source: { run_id: bootstrap.run_id, attempt_id: 'attempt-a', step: 10 },
+                    emissions: [{ key: ['loss/g_total', 'attempt-a', 10], id: hex(11), definition_hash: defHash, value: 5.0 }],
+                  },
+                ],
+              },
+            });
+
+            return { bootSeq: boot.projection_sequence, batchOk, replay, gapError, badError, afterRollback };
+          } finally {
+            worker.terminate();
+          }
+        }""",
+        {'bootstrap': bootstrap, 'defHash': def_hash},
+    )
+
+    assert outcome['bootSeq'] == 4
+    assert outcome['batchOk']['projection_sequence'] == 10
+    assert outcome['batchOk']['cursor'] == 'cursor:batch-10'
+    assert outcome['batchOk']['latestStep'] == 9
+    group = outcome['batchOk']['groups'][0]['value']
+    assert group['count'] == 6
+    assert group['first']['value'] == 1.0
+    assert group['min']['value'] == 1.0
+    assert group['max']['value'] == 18.75
+    assert group['last']['value'] == 18.75
+
+    assert outcome['replay']['replay'] is True
+    assert outcome['replay']['groups'] == []
+    assert outcome['replay']['projection_sequence'] == 10
+
+    assert outcome['gapError'] == 'Coverage gap; bootstrap required'
+    assert outcome['badError'] == 'Invalid contribution'
+
+    assert outcome['afterRollback']['projection_sequence'] == 11
+    assert outcome['afterRollback']['cursor'] == 'cursor:batch-11-ok'
+    post_group = outcome['afterRollback']['groups'][0]['value']
+    assert post_group['count'] == 7
+    assert post_group['max']['value'] == 18.75
+    assert post_group['last']['value'] == 5.0
+    assert not errors
+
+
+def test_live_evaluation_activity_modes_progress_and_no_spurious_alerts(real_viewer):
+    experiment, session, token, page, _, errors, _ = real_viewer
+    experiment.create()
+    catalog_path = experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json'
+    catalog = json.loads(catalog_path.read_text())
+    for metric, label, dev in (
+        ('fid50k_train', 'Inception FID (50k)', 'cuda:1'),
+        ('dinov2_fd', 'DINOv2 FD', 'cuda:1'),
+    ):
+        definition = dict(
+            kind='scalar', source=f'custom:{metric}', scope='snapshot', label=label,
+            specification={'trigger': 'interval', 'every_steps': 2500, 'execution_mode': 'pause',
+                           'evaluation': {'device': dev, 'sample_count': 50000}},
+        )
+        definition['definition_hash'] = digest(definition)
+        catalog['metrics'][metric] = definition
+    experiment.catalog_revision = digest(catalog)
+    atomic_json(experiment.root / 'metrics' / f'catalog-{experiment.catalog_revision}.json', catalog)
+
+    # Seed legacy spurious warnings + uncorroborated critic/accuracy > 0.98 alert on healthy metrics.
+    eid = 'step-00005000-fid50k_train-11223344'
+    experiment.manifest['warnings'] = [
+        'Interval evaluation of fid50k_train uses evaluation device cuda:1, which may be the training device cuda:1: '
+        'the evaluator then shares that GPU with training and slows it down. Name a separate visible GPU to avoid that contention.'
+    ]
+    experiment.manifest['evaluation_schedule'] = {
+        'fid50k_train': {
+            'status': 'running', 'source_step': 5000, 'next_step': 7500, 'skipped_busy': 0,
+            'evaluation_id': eid, 'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+            'training_paused': True, 'shared_gpu': True, 'device': 'cuda:1', 'hostname': 'train-node-1',
+            'sample_count': 50000,
+        },
+        'dinov2_fd': {
+            'status': 'pending', 'next_step': 7500, 'skipped_busy': 0,
+            'queued': True, 'queued_step': 5000, 'reason': 'worker_busy',
+            'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+            'device': 'cuda:1', 'hostname': 'train-node-1', 'sample_count': 10000,
+        },
+    }
+    atomic_json(experiment.root / 'summary.json', {
+        'run_id': experiment.manifest['run_id'], 'status': 'running', 'step': 5000,
+        'latest': {
+            'critic/accuracy': 0.99, 'critic/margin': 0.41, 'loss/d_adversarial': 0.90,
+            'grad_norm/generator': 1.7, 'diversity/ratio': 1.0,
+        },
+        'telemetry_trends': {
+            'critic/accuracy': 0.985, 'critic/margin': 0.41, 'loss/d_adversarial': 0.90,
+            'grad_norm/generator': 1.7, 'diversity/ratio': 1.0,
+        },
+        'health_alerts': ['Discriminator overpowering generator (critic/accuracy > 0.98)'],
+    })
+    edir = experiment.root / 'metrics' / 'evaluations' / eid
+    edir.mkdir(parents=True)
+    atomic_json(edir / 'receipt.json', {
+        'schema_version': 1, 'status': 'running', 'run_id': experiment.manifest['run_id'],
+        'evaluation_id': eid, 'metric_id': 'fid50k_train', 'source_step': 5000,
+        'execution_mode': 'pause', 'configured_execution_mode': 'auto',
+        'training_paused': True, 'shared_gpu': True, 'device': 'cuda:1',
+        'hostname': 'train-node-1', 'sample_count': 50000,
+    })
+    atomic_json(edir / 'progress.json', {
+        'schema_version': 1, 'phase': 'evaluating', 'samples_done': 20000, 'sample_count': 50000,
+        'progress': 0.4, 'samples_per_second': 320.0, 'elapsed_seconds': 62.0, 'eta_seconds': 93.0,
+        'device': 'cuda:1', 'hostname': 'train-node-1',
+    })
+    experiment.publish()
+
+    sign_in(page, session, token)
+
+    # Zero spurious alerts despite legacy warning + healthy high critic/accuracy.
+    page.locator('#run-eval-pill').filter(has_text='training paused').wait_for(timeout=10000)
+    assert page.locator('#health-alerts').is_hidden()
+    assert '40%' in page.locator('#run-eval-pill').inner_text()
+    assert page.locator('#steps-rate-note').inner_text() == 'Paused for active evaluation'
+
+    # Rich live Evaluation Activity strip shows paused active eval + queued eval.
+    activity = page.locator('#evaluation-activity')
+    assert activity.is_visible()
+    activity_text = activity.inner_text()
+    assert 'Inception FID (50k)' in activity_text
+    assert 'Auto · paused training' in activity_text
+    assert 'Training paused cleanly on cuda:1 while evaluation completes' in activity_text
+    assert '20,000 / 50,000 samples (40%)' in activity_text
+    assert 'train-node-1' in activity_text
+    assert 'Queued' in activity_text and 'DINOv2 FD' in activity_text
+    assert activity.locator('[role="progressbar"]').first.get_attribute('aria-valuenow') == '40'
     assert not errors

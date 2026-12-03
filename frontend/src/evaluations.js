@@ -1,8 +1,11 @@
 // Immutable snapshot results use their own source catalog and position. Loading
-// is serialized, bounded to the server's 4096 streams, and never reduces history.
+// uses bounded concurrency, stays within the server's 4096 streams, and never reduces history.
 // Completed scalar results are grouped by metric across streams and drawn as one
 // chart per metric, source step on the x axis, one visible point per evaluation.
 import { chartStyle, chartColors, init } from './chart.js';
+import { formatEvalDuration, formatEvalModeLabel } from './presets.js';
+
+const FETCH_CONCURRENCY = 6;
 const node = (tag, text, className) => {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
@@ -10,6 +13,7 @@ const node = (tag, text, className) => {
   return result;
 };
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
+const fmtInt = (value) => (finite(value) ? Math.round(value).toLocaleString() : '');
 // Run-owned strings reach table cells and status lines; keep them one-line and short.
 const brief = (value, limit = 240) => {
   const text = value === undefined || value === null ? '' : String(value).replace(/\s+/g, ' ').trim();
@@ -75,10 +79,91 @@ const stepOf = (record) => record.known && Number.isSafeInteger(record.event.ste
 const byStep = (a, b) => stepOf(a) - stepOf(b) || (a.event.evaluation_id || '').localeCompare(b.event.evaluation_id || '');
 const protocolOf = (event) => (event.evaluation_protocol && typeof event.evaluation_protocol === 'object') ? event.evaluation_protocol : {};
 const evaluationSpec = (event) => { const spec = protocolOf(event).evaluation; return spec && typeof spec === 'object' ? spec : {}; };
-const deviceOf = (event) => evaluationSpec(event).device ?? protocolOf(event).runtime?.device;
+const deviceOf = (event) => event.device ?? evaluationSpec(event).device ?? protocolOf(event).runtime?.device;
 const samplesOf = (event) => evaluationSpec(event).sample_count ?? protocolOf(event).sample_count;
+const modeOf = (event) => {
+  if (event.execution_mode === 'pause' || event.training_paused) return 'Paused training';
+  if (event.execution_mode === 'parallel') return event.shared_gpu ? 'Parallel (shared GPU)' : 'Parallel';
+  if (event.execution_mode === 'external') return 'External';
+  return '—';
+};
+const hostOf = (event) => event.hostname || '—';
 const statusLabels = {complete: 'Complete', failed: 'Failed', cancelled: 'Cancelled'};
 const positionOf = (record) => record.known ? `Source step ${record.event.step}` : 'Source position unknown';
+const phaseLabels = {
+  snapshotting: 'Snapshotting EMA weights',
+  initializing: 'Loading model & dataset',
+  evaluating: 'Evaluating samples',
+  finalizing: 'Finalizing metrics',
+};
+function modeExplanation(item) {
+  const mode = item.execution_mode || (item.training_paused ? 'pause' : 'parallel');
+  const dev = item.device ? brief(item.device, 40) : 'assigned device';
+  const host = item.hostname ? brief(item.hostname, 64) : '';
+  if (mode === 'pause' || item.training_paused) {
+    return `Training paused cleanly on ${dev} while evaluation completes`;
+  }
+  if (mode === 'external') {
+    return host
+      ? `External evaluator running on ${host} (${dev})`
+      : `External evaluator running on ${dev}`;
+  }
+  if (item.shared_gpu) {
+    return `Running in parallel on shared GPU ${dev}`;
+  }
+  return `Running in parallel on dedicated device ${dev}`;
+}
+function liveTiming(item, nowMs, snapshotMs) {
+  const drift = snapshotMs ? Math.max(0, (nowMs - snapshotMs) / 1000) : 0;
+  let elapsed = finite(item.elapsed_seconds) ? item.elapsed_seconds + drift : null;
+  if (elapsed === null && typeof item.started_at === 'string') {
+    const parsed = Date.parse(item.started_at);
+    if (Number.isFinite(parsed)) elapsed = Math.max(0, (nowMs - parsed) / 1000);
+  }
+  let eta = finite(item.eta_seconds) ? Math.max(0, item.eta_seconds - drift) : null;
+  if (item.phase === 'finalizing') eta = 0;
+  return { elapsed, eta };
+}
+function progressBlock(item, nowMs, snapshotMs) {
+  const wrap = node('div', undefined, 'evaluation-progress-block');
+  const phase = item.phase || 'initializing';
+  const pct = finite(item.progress) ? Math.max(0, Math.min(100, Math.round(item.progress * 100))) : null;
+  const indeterminate = phase === 'snapshotting' || phase === 'initializing' || pct === null;
+
+  const track = node('div', undefined, `evaluation-progress-track${indeterminate ? ' indeterminate' : ''}`);
+  track.setAttribute('role', 'progressbar');
+  track.setAttribute('aria-label', `${item.metric_id || 'Evaluation'} progress`);
+  if (!indeterminate) {
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+    track.setAttribute('aria-valuenow', String(pct));
+  }
+  const fill = node('div', undefined, 'evaluation-progress-fill');
+  fill.style.width = indeterminate ? '32%' : `${pct}%`;
+  track.append(fill);
+
+  const details = node('div', undefined, 'evaluation-progress-details');
+  const leftParts = [phaseLabels[phase] || brief(phase, 40)];
+  if (finite(item.samples_done) && finite(item.sample_count) && item.sample_count > 0 && (phase === 'evaluating' || phase === 'finalizing')) {
+    leftParts.push(`${fmtInt(item.samples_done)} / ${fmtInt(item.sample_count)} samples${pct !== null ? ` (${pct}%)` : ''}`);
+  }
+  if (finite(item.samples_per_second) && item.samples_per_second > 0 && phase === 'evaluating') {
+    leftParts.push(`${item.samples_per_second >= 10 ? Math.round(item.samples_per_second) : item.samples_per_second.toFixed(1)} samples/s`);
+  }
+  details.append(node('span', leftParts.join(' · '), 'evaluation-progress-phase'));
+
+  const { elapsed, eta } = liveTiming(item, nowMs, snapshotMs);
+  const timeParts = [];
+  if (elapsed !== null) timeParts.push(`Elapsed ${formatEvalDuration(elapsed)}`);
+  if (eta !== null && phase === 'evaluating') timeParts.push(`ETA ~${formatEvalDuration(eta)}`);
+  else if (phase === 'finalizing') timeParts.push('Finalizing…');
+  if (timeParts.length) {
+    details.append(node('span', timeParts.join(' · '), 'evaluation-progress-time'));
+  }
+
+  wrap.append(track, details);
+  return wrap;
+}
 // Discrete measurements: one series per definition and protocol, never averaged,
 // with the marker always drawn so a single result is a visible point.
 function chartSeries(records) {
@@ -100,7 +185,7 @@ function resultsTable(label, records) {
   const table = node('table');
   table.append(node('caption', `${label} · every evaluation by source step`));
   const head = node('thead'), header = node('tr');
-  for (const title of ['Source step', 'Value', 'Status', 'Seconds', 'Device', 'Samples', 'Attempt', 'Evaluation']) {
+  for (const title of ['Source step', 'Value', 'Status', 'Seconds', 'Mode', 'Device', 'Host', 'Samples', 'Attempt', 'Evaluation']) {
     const cell = node('th', title); cell.scope = 'col'; header.append(cell);
   }
   head.append(header); table.append(head);
@@ -114,7 +199,10 @@ function resultsTable(label, records) {
       : finite(record.value) ? `${record.value} ${record.definition.unit || ''}`.trim()
       : `${record.value.counts.length} histogram bins`;
     for (const text of [record.known ? String(event.step) : 'unknown', value, statusLabels[record.status],
-      finite(event.seconds) ? String(event.seconds) : 'unknown', brief(deviceOf(event) ?? 'unrecorded', 64),
+      finite(event.seconds) ? String(Math.round(event.seconds * 10) / 10) : 'unknown',
+      brief(modeOf(event), 40),
+      brief(deviceOf(event) ?? 'unrecorded', 64),
+      brief(hostOf(event), 64),
       brief(samplesOf(event) ?? 'unrecorded', 64), brief(event.attempt_id, 64),
       brief(event.stream_generation || event.evaluation_id, 64)]) row.append(node('td', text));
     body.append(row);
@@ -176,17 +264,159 @@ const scheduleWords = {running: 'running', complete: 'last', failed: 'failed', s
   cancelled: 'cancelled', pending: 'pending', disabled: 'disabled'};
 const scheduleSteps = {running: 'since', complete: 'at', failed: 'at', skipped: 'at', cancelled: 'at'};
 function scheduleState(schedule) {
+  if (schedule.queued || (schedule.status === 'pending' && Number.isSafeInteger(schedule.queued_step))) {
+    return Number.isSafeInteger(schedule.queued_step)
+      ? `queued (due at step ${schedule.queued_step})`
+      : 'queued';
+  }
   const word = scheduleWords[schedule.status];
   if (!word) return null;
   return scheduleSteps[schedule.status] && Number.isSafeInteger(schedule.source_step)
     ? `${word} ${scheduleSteps[schedule.status]} step ${schedule.source_step}` : word;
 }
+function cardBadgeInfo(schedule, activeEntry, hasComplete) {
+  if (activeEntry || schedule.status === 'running') {
+    const mode = activeEntry?.execution_mode || schedule.execution_mode;
+    const paused = Boolean(activeEntry?.training_paused || schedule.training_paused || mode === 'pause');
+    if (mode === 'external') return { label: 'Running · external', kind: 'running-external' };
+    return paused
+      ? { label: 'Running · training paused', kind: 'running-pause' }
+      : { label: 'Running · parallel', kind: 'running-parallel' };
+  }
+  if (schedule.queued || (schedule.status === 'pending' && Number.isSafeInteger(schedule.queued_step))) {
+    return { label: 'Queued', kind: 'queued' };
+  }
+  if (schedule.status === 'failed') return { label: 'Failed', kind: 'failed' };
+  if (schedule.status === 'cancelled') return { label: 'Cancelled', kind: 'cancelled' };
+  if (schedule.status === 'disabled') return { label: 'Disabled', kind: 'disabled' };
+  if (schedule.status === 'complete' || hasComplete) return { label: 'Complete', kind: 'complete' };
+  return null;
+}
 export function evaluationShelf(api, base) {
   const records = new Map();
   const cards = new Map();
-  let definitions = {}, run = {};
+  let definitions = {}, run = {}, snapshotAt = Date.now(), tickTimer = null;
   const ready = () => [...records.values()].filter(entry => entry.status === 'ready');
   const training = () => ['running', 'training'].includes(run.status);
+
+  function collectActivity() {
+    const activeById = new Map();
+    const activeList = [];
+    const fromRun = Array.isArray(run.active_evaluations) ? run.active_evaluations : [];
+    for (const item of fromRun) {
+      if (!item || typeof item !== 'object') continue;
+      const key = item.evaluation_id || item.metric_id || String(activeList.length);
+      if (activeById.has(key)) continue;
+      activeById.set(key, item);
+      activeList.push(item);
+    }
+    const schedule = run.evaluation_schedule && typeof run.evaluation_schedule === 'object'
+      ? run.evaluation_schedule : {};
+    const queuedList = [];
+    for (const [metricId, entry] of Object.entries(schedule)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.status === 'running') {
+        const key = entry.evaluation_id || metricId;
+        if (!activeById.has(key) && !activeList.some(item => item.metric_id === metricId && item.execution_mode !== 'external')) {
+          const synth = { metric_id: metricId, ...entry };
+          activeById.set(key, synth);
+          activeList.push(synth);
+        }
+      } else if (entry.queued || (entry.status === 'pending' && Number.isSafeInteger(entry.queued_step))) {
+        queuedList.push({ metric_id: metricId, ...entry });
+      }
+    }
+    return { activeList, queuedList };
+  }
+
+  function metricLabel(metricId) {
+    return definitions[metricId]?.label || metricId;
+  }
+
+  function renderActivity(activeList, queuedList) {
+    const target = document.getElementById('evaluation-activity');
+    if (!target) return;
+    if (!activeList.length && !queuedList.length) {
+      target.replaceChildren();
+      target.hidden = true;
+      return;
+    }
+    const nowMs = Date.now();
+    const children = [];
+    for (const item of activeList) {
+      const mode = item.execution_mode || (item.training_paused ? 'pause' : 'parallel');
+      const card = node('div', undefined, `evaluation-activity-item mode-${mode}`);
+      const top = node('div', undefined, 'evaluation-activity-head');
+      const titleGroup = node('div', undefined, 'evaluation-activity-title');
+      titleGroup.append(node('strong', metricLabel(item.metric_id || 'Evaluation')));
+      if (Number.isSafeInteger(item.source_step)) {
+        titleGroup.append(node('span', `Step ${fmtInt(item.source_step)}`, 'evaluation-chip'));
+      }
+      const modeText = formatEvalModeLabel(mode, {
+        configured: item.configured_execution_mode,
+        sharedGpu: item.shared_gpu,
+        trainingPaused: item.training_paused,
+      });
+      if (modeText) {
+        titleGroup.append(node('span', modeText, `evaluation-chip evaluation-mode-chip mode-${mode}`));
+      }
+      const where = node('div', undefined, 'evaluation-activity-where');
+      if (item.device) where.append(node('span', brief(item.device, 48), 'evaluation-chip'));
+      if (item.hostname) where.append(node('span', brief(item.hostname, 64), 'evaluation-chip'));
+      top.append(titleGroup, where);
+      card.append(top);
+      card.append(node('p', modeExplanation(item), 'evaluation-activity-note'));
+      card.append(progressBlock(item, nowMs, snapshotAt));
+      children.push(card);
+    }
+    if (queuedList.length) {
+      const qWrap = node('div', undefined, 'evaluation-queued-list');
+      for (const q of queuedList) {
+        const row = node('div', undefined, 'evaluation-queued-item');
+        const modeText = formatEvalModeLabel(q.execution_mode, {
+          configured: q.configured_execution_mode,
+          sharedGpu: q.shared_gpu,
+          trainingPaused: q.training_paused,
+        });
+        const parts = [
+          metricLabel(q.metric_id),
+          Number.isSafeInteger(q.queued_step) ? `due at step ${fmtInt(q.queued_step)}` : 'waiting for evaluator slot',
+          modeText || null,
+          q.device ? brief(q.device, 48) : null,
+        ].filter(Boolean);
+        row.append(node('span', 'Queued', 'evaluation-chip evaluation-mode-chip mode-queued'), node('span', parts.join(' · ')));
+        qWrap.append(row);
+      }
+      children.push(qWrap);
+    }
+    target.replaceChildren(...children);
+    target.hidden = false;
+  }
+
+  function syncTicker(hasActive) {
+    if (hasActive && !tickTimer) {
+      tickTimer = setInterval(() => {
+        const { activeList, queuedList } = collectActivity();
+        if (!activeList.length) {
+          clearInterval(tickTimer);
+          tickTimer = null;
+          return;
+        }
+        renderActivity(activeList, queuedList);
+        // Update inline progress blocks on active cards without re-rendering ECharts.
+        const nowMs = Date.now();
+        for (const item of activeList) {
+          const card = cards.get(item.metric_id);
+          if (!card || !card.progressSlot) continue;
+          card.progressSlot.replaceChildren(progressBlock(item, nowMs, snapshotAt));
+        }
+      }, 1000);
+    } else if (!hasActive && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  }
+
   // Derived from the catalog specification and the run's schedule, both already
   // fetched; a run with nothing scheduled otherwise looks exactly like one that
   // has simply not reached its first interval yet.
@@ -230,7 +460,7 @@ export function evaluationShelf(api, base) {
     const details = node('details', undefined, 'evaluation-results');
     const summary = node('summary'), content = node('div');
     details.append(summary, content);
-    card = {element, canvas, chart: null, details, summary, content, label: id, records: [], notes: [], signature: null};
+    card = {element, canvas, chart: null, details, summary, content, progressSlot: null, label: id, records: [], notes: [], signature: null};
     details.addEventListener('toggle', () => {
       content.replaceChildren();
       if (!details.open) return;
@@ -242,11 +472,13 @@ export function evaluationShelf(api, base) {
     cards.set(id, card);
     return card;
   }
-  // One tile per metric: heading, one status line, the chart or a quiet empty
-  // line, the problems that need reading, and everything else behind details.
-  function renderCard(id, entries, catalogued) {
+  // One tile per metric: heading + state badge, execution mode/device/host metadata,
+  // status line, inline active progress, the chart or a quiet empty line, problems,
+  // and full history/protocol behind details.
+  function renderCard(id, entries, catalogued, activeEntry) {
     const card = cardFor(id);
     card.records = entries;
+    card.progressSlot = null;
     // Charts are redrawn only when this metric gained a result, not on every
     // other stream that happens to finish loading.
     const signature = entries.map(record => record.event.evaluation_id).join(',');
@@ -256,11 +488,39 @@ export function evaluationShelf(api, base) {
     const label = definition.label || id;
     card.label = label;
     const spec = definition.specification || {};
-    const schedule = run.evaluation_schedule?.[definition.evaluator_id || id] || {};
+    const evalKey = definition.evaluator_id || id;
+    const schedule = run.evaluation_schedule?.[evalKey] || {};
     const complete = entries.filter(record => record.status === 'complete');
     const scalars = complete.filter(record => record.definition.kind === 'scalar');
-    const children = [node('h3', label)];
+
+    const head = node('div', undefined, 'evaluation-card-head');
+    head.append(node('h3', label));
+    const badge = cardBadgeInfo(schedule, activeEntry, complete.length > 0);
+    if (badge) {
+      head.append(node('span', badge.label, `evaluation-state-badge state-${badge.kind}`));
+    }
+    const children = [head];
     if (label !== id) children.push(node('p', id, 'quiet'));
+
+    // Calm execution mode / device / host metadata strip on the card.
+    const metaParts = [];
+    const effectiveMode = activeEntry?.execution_mode || schedule.execution_mode || spec.execution_mode;
+    const modeLabel = formatEvalModeLabel(effectiveMode, {
+      configured: activeEntry?.configured_execution_mode || schedule.configured_execution_mode,
+      sharedGpu: activeEntry?.shared_gpu ?? schedule.shared_gpu,
+      trainingPaused: activeEntry?.training_paused ?? schedule.training_paused,
+    });
+    if (modeLabel) metaParts.push(modeLabel);
+    const displayDevice = activeEntry?.device || schedule.device || spec.evaluation?.device;
+    if (displayDevice) metaParts.push(brief(displayDevice, 48));
+    const displayHost = activeEntry?.hostname || schedule.hostname;
+    if (displayHost) metaParts.push(brief(displayHost, 64));
+    if (metaParts.length) {
+      const meta = node('div', undefined, 'evaluation-meta');
+      for (const part of metaParts) meta.append(node('span', part, 'evaluation-chip'));
+      children.push(meta);
+    }
+
     const next = nextStep(spec, schedule);
     const later = Number.isSafeInteger(next) ? `${next}${training() ? '' : ' when training resumes'}` : null;
     const state = scheduleState(schedule);
@@ -271,6 +531,16 @@ export function evaluationShelf(api, base) {
     // the empty line before that; it is never printed twice.
     const status = [cadence, state, entries.length && later ? `next at ${later}` : null].filter(Boolean).join(' · ');
     if (status) children.push(node('p', status, 'evaluation-schedule-status'));
+
+    const activeData = activeEntry || (schedule.status === 'running' ? { metric_id: evalKey, ...schedule } : null);
+    if (activeData && (activeData.phase || finite(activeData.progress) || finite(activeData.elapsed_seconds) || activeData.started_at)) {
+      const activeMode = activeData.execution_mode || (activeData.training_paused ? 'pause' : 'parallel');
+      const slot = node('div', undefined, `evaluation-card-progress mode-${activeMode}`);
+      slot.append(progressBlock(activeData, Date.now(), snapshotAt));
+      card.progressSlot = slot;
+      children.push(slot);
+    }
+
     if (complete.length) {
       const last = complete.at(-1);
       children.push(node('p', finite(last.value) ? `${last.value} ${last.definition.unit || ''}`.trim()
@@ -301,7 +571,9 @@ export function evaluationShelf(api, base) {
     }
     const notes = [];
     if (Number.isSafeInteger(schedule.source_step) && !(state || '').includes('step ')) notes.push(`Source step ${schedule.source_step}`);
+    if (modeLabel) notes.push(`Execution mode · ${modeLabel}`);
     if (spec.evaluation?.device) notes.push(`Device ${brief(spec.evaluation.device, 64)}`);
+    if (displayHost) notes.push(`Host ${brief(displayHost, 64)}`);
     if (spec.on_busy === 'skip') notes.push('On busy · skip');
     if (Number.isSafeInteger(schedule.skipped_busy) && schedule.skipped_busy > 0)
       notes.push(`${schedule.skipped_busy} skipped while busy${Number.isSafeInteger(schedule.last_skipped_step) ? ` · last at step ${schedule.last_skipped_step}` : ''}`);
@@ -323,6 +595,13 @@ export function evaluationShelf(api, base) {
   function renderPanel() {
     const snapshots = Object.entries(definitions).filter(([, definition]) => definition.scope === 'snapshot');
     renderUnscheduled(snapshots);
+    const { activeList, queuedList } = collectActivity();
+    renderActivity(activeList, queuedList);
+    syncTicker(activeList.length > 0);
+    const activeByMetric = new Map();
+    for (const item of activeList) {
+      if (item.metric_id && !activeByMetric.has(item.metric_id)) activeByMetric.set(item.metric_id, item);
+    }
     const catalogued = new Map(snapshots);
     const grouped = new Map();
     for (const record of ready().flatMap(entry => entry.outputs)) {
@@ -332,7 +611,9 @@ export function evaluationShelf(api, base) {
     const ids = [...new Set([...catalogued.keys(), ...grouped.keys()])].sort((a, b) => a.localeCompare(b));
     const drawn = [];
     const items = ids.map(id => {
-      const {card, scalars} = renderCard(id, (grouped.get(id) || []).sort(byStep), catalogued.get(id));
+      const def = catalogued.get(id);
+      const evalKey = def?.evaluator_id || id;
+      const {card, scalars} = renderCard(id, (grouped.get(id) || []).sort(byStep), def, activeByMetric.get(evalKey) || activeByMetric.get(id));
       if (scalars.length && (card.stale || !card.chart)) drawn.push(card);
       return card.element;
     });
@@ -353,17 +634,36 @@ export function evaluationShelf(api, base) {
       card.stale = false;
     }
     document.getElementById('evaluations').hidden = items.length === 0
+      && activeList.length === 0
+      && queuedList.length === 0
       && !inventory.some(s => /^evaluation:(?:step-\d+-[A-Za-z0-9_.-]+|[0-9a-f]{32})$/.test(s.stream_id));
   }
   function update(catalog, currentRun) {
     definitions = catalog?.metrics || {};
     run = currentRun || {};
+    snapshotAt = Date.now();
     renderPanel();
   }
   let pending = false, again = false, runPath = null, inventoryPath = null, inventory = [];
   const catalogs = new Map();
+  const catalogPromises = new Map();
   const items = document.getElementById('evaluation-items');
   if (items) new ResizeObserver(() => { for (const card of cards.values()) card.chart?.resize(); }).observe(items);
+
+  async function fetchCatalog(path, revision) {
+    if (revision && catalogs.has(revision)) return catalogs.get(revision);
+    const key = `${path}::${revision || ''}`;
+    if (catalogPromises.has(key)) return catalogPromises.get(key);
+    const promise = api(`${path}/metrics/catalog?${new URLSearchParams({revision})}`, {signal: AbortSignal.timeout(15000)})
+      .then((res) => {
+        if (revision) catalogs.set(revision, res.data);
+        return res.data;
+      })
+      .finally(() => catalogPromises.delete(key));
+    catalogPromises.set(key, promise);
+    return promise;
+  }
+
   async function refresh(streams) {
     const path = base();
     if (inventoryPath !== path) { inventory = []; inventoryPath = path; }
@@ -384,36 +684,44 @@ export function evaluationShelf(api, base) {
         const path = base();
         if (runPath !== path) {
           for (const card of cards.values()) card.chart?.dispose();
-          cards.clear(); records.clear(); catalogs.clear();
+          cards.clear(); records.clear(); catalogs.clear(); catalogPromises.clear();
           document.getElementById('evaluation-items').replaceChildren(); runPath = path;
         }
         const selected = (inventory || []).filter(s => /^evaluation:(?:step-\d+-[A-Za-z0-9_.-]+|[0-9a-f]{32})$/.test(s.stream_id)).slice(0, 4096);
-        renderPanel();
+        const toFetch = [];
         for (const stream of selected) {
           let entry = records.get(stream.stream_id);
           if (entry && !entry.retry) continue;
-          if (!entry) { entry = {status: 'loading'}; records.set(stream.stream_id, entry); renderPanel(); }
+          if (!entry) { entry = {status: 'loading'}; records.set(stream.stream_id, entry); }
           entry.retry = false;
-          const eventsPath = `${path}/events?${new URLSearchParams({stream_id: stream.stream_id, limit: '2'})}`;
-          try {
-            if (stream.error) throw new Error(stream.error);
-            const response = await api(eventsPath, {signal: AbortSignal.timeout(15000)}), page = response.data;
-            if (page.has_more || page.partial_tail || page.events?.length !== 1 || JSON.stringify(page).length > 131072) throw new Error('Expected one bounded, complete evaluation document');
-            const event = page.events[0];
-            if (event.event !== 'evaluation' || event.stream_id !== stream.stream_id || event.stream_generation !== stream.stream_id.slice(11)) throw new Error('Evaluation source identity differs');
-            let catalog = catalogs.get(event.catalog);
-            if (!catalog) {
-              catalog = (await api(`${path}/metrics/catalog?${new URLSearchParams({revision: event.catalog})}`, {signal: AbortSignal.timeout(15000)})).data;
-              if (event.catalog) catalogs.set(event.catalog, catalog);
-            }
-            if (path !== base()) { again = true; break; }
-            Object.assign(entry, {status: 'ready', event, catalog, outputs: readResults(event, catalog, eventsPath)});
-            renderPanel();
-          } catch (error) {
-            Object.assign(entry, {status: 'error', retry: true, message: error.message});
-            renderPanel();
-          }
+          toFetch.push({ stream, entry });
         }
+        renderPanel();
+        if (!toFetch.length) continue;
+
+        let cursor = 0;
+        let runChanged = false;
+        const worker = async () => {
+          while (cursor < toFetch.length && !runChanged) {
+            const { stream, entry } = toFetch[cursor++];
+            const eventsPath = `${path}/events?${new URLSearchParams({stream_id: stream.stream_id, limit: '2'})}`;
+            try {
+              if (stream.error) throw new Error(stream.error);
+              const response = await api(eventsPath, {signal: AbortSignal.timeout(15000)}), page = response.data;
+              if (page.has_more || page.partial_tail || page.events?.length !== 1 || JSON.stringify(page).length > 131072) throw new Error('Expected one bounded, complete evaluation document');
+              const event = page.events[0];
+              if (event.event !== 'evaluation' || event.stream_id !== stream.stream_id || event.stream_generation !== stream.stream_id.slice(11)) throw new Error('Evaluation source identity differs');
+              const catalog = await fetchCatalog(path, event.catalog);
+              if (path !== base()) { runChanged = true; again = true; return; }
+              Object.assign(entry, {status: 'ready', event, catalog, outputs: readResults(event, catalog, eventsPath)});
+            } catch (error) {
+              Object.assign(entry, {status: 'error', retry: true, message: error.message});
+            }
+          }
+        };
+        const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, toFetch.length) }, () => worker());
+        await Promise.all(workers);
+        if (!runChanged) renderPanel();
       } while (again);
     } finally { pending = false; }
   }

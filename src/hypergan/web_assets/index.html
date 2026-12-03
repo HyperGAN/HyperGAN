@@ -56,6 +56,7 @@
             <span id="run-topology-pill" class="meta-pill" hidden></span>
             <span id="run-batch-pill" class="meta-pill" hidden></span>
             <span id="run-host-pill" class="meta-pill" hidden></span>
+            <a id="run-eval-pill" class="meta-pill eval-pill" href="#evaluations" hidden></a>
           </p>
           <p class="run-identity">
             <span>Run id</span><code id="run-id"></code
@@ -236,6 +237,7 @@
           </div>
         </div>
         <p id="evaluation-unscheduled" class="evaluation-unscheduled" role="status" hidden></p>
+        <div id="evaluation-activity" class="evaluation-activity" aria-live="polite" hidden></div>
         <ul id="evaluation-items" aria-label="Snapshot metrics"></ul>
       </section>
       <section id="artifacts" class="artifact-list full-section pixelated" aria-label="Samples and artifacts">

@@ -165,9 +165,19 @@ def test_manual_only_snapshot_metrics_warn_that_nothing_is_scheduled():
     ('cuda:0', 'cuda:1', False), ('cuda', 'cpu', False), ('cpu', 'cuda:1', False),
     ('cpu', 'cpu', False)])
 def test_interval_evaluation_warns_about_a_shared_training_device(training, evaluation, contends):
-    config = resolve_config({'training': {'device': training},
-                             'metrics': {'custom': {'fid': evaluation_metric(evaluation={'device': evaluation})}}})
-    notice = [w for w in config['warnings'] if 'contention' in w]
+    # Default auto mode and explicit pause mode pause training on a shared GPU,
+    # so there is no GPU contention warning.
+    auto_cfg = resolve_config({'training': {'device': training},
+                               'metrics': {'custom': {'fid': evaluation_metric(evaluation={'device': evaluation})}}})
+    assert not [w for w in auto_cfg['warnings'] if 'contention' in w]
+    pause_cfg = resolve_config({'training': {'device': training}, 'metrics': {'custom': {
+        'fid': evaluation_metric(execution_mode='pause', evaluation={'device': evaluation})}}})
+    assert not [w for w in pause_cfg['warnings'] if 'contention' in w]
+
+    # Explicit parallel mode shares the GPU with training when devices collide.
+    parallel_cfg = resolve_config({'training': {'device': training}, 'metrics': {'custom': {
+        'fid': evaluation_metric(execution_mode='parallel', evaluation={'device': evaluation})}}})
+    notice = [w for w in parallel_cfg['warnings'] if 'contention' in w]
     assert bool(notice) is contends
     if contends:
         assert 'fid' in notice[0] and training in notice[0]

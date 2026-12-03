@@ -3,6 +3,8 @@
 // configuration; per-layer tables appear when training (or `hypergan model
 // RUN --write`) recorded model.json. Run-owned strings only ever reach
 // textContent, so the page stays inside the viewer's strict CSP.
+import { renderInlineHndlViewer, resolveSourceAndSubgraph } from "./hndl_viewer.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 const node = (tag, text, className) => {
   const result = document.createElement(tag);
@@ -759,9 +761,15 @@ export function modelPanel(api, base, { catalog, onPlot }) {
   }
 
   function renderNetwork(entry) {
-    const card = node("article", undefined, "model-card model-network");
+    const resolved = resolveSourceAndSubgraph(entry);
+    const card = node("article", undefined, `model-card model-network${resolved ? " model-network-inline" : ""}`);
     card.id = `model-net-${entry.name}`;
     const displayName = entry.display_name || entry.name;
+    const graph = entry.graph || {};
+    const { input, output } = networkShapes(entry);
+    const bindings = Object.entries(entry.inputs || {});
+
+    const headRow = node("div", undefined, "model-net-head");
     const title = node("h3");
     title.append(document.createTextNode(displayName));
     if (entry.display_name && entry.display_name !== entry.name) {
@@ -774,13 +782,27 @@ export function modelPanel(api, base, { catalog, onPlot }) {
     if (entry.trainable === false || entry.freeze_parameters) {
       title.append(node("span", "frozen", "model-badge model-badge-warn"));
     }
-    card.append(title);
+    headRow.append(title);
 
-    const graph = entry.graph || {};
-    const { input, output } = networkShapes(entry);
+    if (resolved) {
+      const quickMeta = node("div", undefined, "model-net-head-meta");
+      if (bindings.length) {
+        for (const [k, v] of bindings) {
+          quickMeta.append(node("span", `${k} ← ${v}`, "model-net-meta-pill"));
+        }
+      }
+      if (entry.factory && entry.factory !== "hndl") {
+        quickMeta.append(node("span", shortFactory(entry.factory), "model-net-meta-pill"));
+      }
+      if (entry.optimizer_group) {
+        quickMeta.append(node("span", `${entry.optimizer_group} opt`, "model-net-meta-pill"));
+      }
+      if (quickMeta.childElementCount) headRow.append(quickMeta);
+    }
+    card.append(headRow);
 
-    // Prominent header metrics bar: I/O shape, Parameter bar, Source / optimizer
-    const metricsBar = node("div", undefined, "model-net-metrics");
+    // Prominent header metrics bar: I/O shape, Parameter bar, Source / optimizer (or compact bar for inline viewer)
+    const metricsBar = node("div", undefined, `model-net-metrics${resolved ? " is-compact" : ""}`);
     if (input !== undefined && output !== undefined) {
       const ioBlock = node("div", undefined, "model-net-metric");
       ioBlock.append(
@@ -794,26 +816,30 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       paramBlock.append(buildParamBar(graph.parameters));
       metricsBar.append(paramBlock);
     }
-    const sourceBlockMetric = node("div", undefined, "model-net-metric");
-    sourceBlockMetric.append(
-      node("span", "Source · Optimizer", "model-net-metric-label"),
-      node(
-        "span",
-        [
-          entry.source?.file || (entry.reuse_of ? `reuse(${entry.reuse_of})` : shortFactory(entry.factory)),
-          entry.optimizer_group ? `${entry.optimizer_group} group` : null,
-        ].filter(Boolean).join(" · "),
-        "model-net-source-label",
-      ),
-    );
-    metricsBar.append(sourceBlockMetric);
-    card.append(metricsBar);
+    if (!resolved) {
+      const sourceBlockMetric = node("div", undefined, "model-net-metric");
+      sourceBlockMetric.append(
+        node("span", "Source · Optimizer", "model-net-metric-label"),
+        node(
+          "span",
+          [
+            entry.source?.file || (entry.reuse_of ? `reuse(${entry.reuse_of})` : shortFactory(entry.factory)),
+            entry.optimizer_group ? `${entry.optimizer_group} group` : null,
+          ].filter(Boolean).join(" · "),
+          "model-net-source-label",
+        ),
+      );
+      metricsBar.append(sourceBlockMetric);
+    }
+    if (metricsBar.childElementCount) card.append(metricsBar);
 
-    // Architecture summary right on the card (before expanding Layers / HNDL source)
-    const comments = leadingSummaryComments(entry.source);
+    const inlineViewer = resolved ? renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humanizeKey, show }) : null;
+
+    // Architecture summary right on the card (skip duplicate comments/source-params when inline HNDL viewer shows them)
+    const comments = resolved ? [] : leadingSummaryComments(entry.source);
     const opSummary = summarizeOps(graph.subgraphs);
     const hasProviders = entry.pretrained_providers && Object.keys(entry.pretrained_providers).length > 0;
-    const hasSourceParams = entry.source?.parameters && Object.keys(entry.source.parameters).length > 0;
+    const hasSourceParams = !resolved && entry.source?.parameters && Object.keys(entry.source.parameters).length > 0;
     if (comments.length || opSummary.length || hasProviders || hasSourceParams) {
       const summaryBox = node("div", undefined, "model-net-summary");
       if (comments.length) {
@@ -821,16 +847,34 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       }
       if (opSummary.length) {
         const chips = node("div", undefined, "model-op-chips");
+        const chipButtons = [];
         const shown = opSummary.slice(0, 8);
         for (const item of shown) {
           const frozenSuffix = item.frozenCount === item.count && item.count > 0 ? " (frozen)" : "";
-          const chip = node(
-            "span",
-            `${item.count}× ${item.op}${frozenSuffix}`,
-            `model-op-chip model-op-${String(item.category || "other").replace(/[^a-z]/g, "")}`,
-          );
-          if (item.params > 0) chip.title = `${params(item.params)} parameters (${item.category})`;
-          chips.append(chip);
+          const labelText = `${item.count}× ${item.op}${frozenSuffix}`;
+          const catClass = `model-op-${String(item.category || "other").replace(/[^a-z]/g, "")}`;
+          if (inlineViewer && typeof inlineViewer.highlightOp === "function") {
+            const chip = node("button", labelText, `model-op-chip model-op-chip-btn ${catClass}`);
+            chip.type = "button";
+            chip.dataset.op = item.op;
+            chip.setAttribute("aria-pressed", "false");
+            const paramHint = item.params > 0 ? `${params(item.params)} params · ` : "";
+            chip.title = `${paramHint}Click to locate ${item.op} in HNDL`;
+            chip.addEventListener("click", () => {
+              const active = inlineViewer.highlightOp(item.op);
+              for (const b of chipButtons) {
+                const isAct = b.dataset.op === active;
+                b.classList.toggle("is-active", isAct);
+                b.setAttribute("aria-pressed", String(isAct));
+              }
+            });
+            chipButtons.push(chip);
+            chips.append(chip);
+          } else {
+            const chip = node("span", labelText, `model-op-chip ${catClass}`);
+            if (item.params > 0) chip.title = `${params(item.params)} parameters (${item.category})`;
+            chips.append(chip);
+          }
         }
         if (opSummary.length > shown.length) {
           chips.append(node("span", `+${opSummary.length - shown.length} more ops`, "model-op-chip model-op-chip-more"));
@@ -838,10 +882,23 @@ export function modelPanel(api, base, { catalog, onPlot }) {
         summaryBox.append(chips);
       }
       if (hasProviders) {
+        const formatProviderEntry = ([k, v]) => {
+          if (v && typeof v === "object" && !Array.isArray(v)) {
+            const bits = [k];
+            if (v.source_path) bits.push(String(v.source_path));
+            if (v.source_commit) bits.push(`@${String(v.source_commit).slice(0, 8)}`);
+            return bits.join(" · ");
+          }
+          return `${k}: ${show(v)}`;
+        };
         const provText = Array.isArray(entry.pretrained_providers)
           ? entry.pretrained_providers.map(show).join(", ")
-          : Object.entries(entry.pretrained_providers).map(([k, v]) => `${k}: ${show(v)}`).join(" · ");
-        summaryBox.append(node("p", `Pretrained providers: ${provText}`, "model-quiet"));
+          : Object.entries(entry.pretrained_providers).map(formatProviderEntry).join(" · ");
+        const provEl = node("p", `Pretrained providers: ${provText}`, "model-quiet");
+        if (!Array.isArray(entry.pretrained_providers)) {
+          provEl.title = Object.entries(entry.pretrained_providers).map(([k, v]) => `${k}: ${show(v)}`).join(" | ");
+        }
+        summaryBox.append(provEl);
       }
       if (hasSourceParams) {
         const spText = Object.entries(entry.source.parameters)
@@ -853,22 +910,33 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       card.append(summaryBox);
     }
 
-    const facts = [["Factory", entry.factory], ["Optimizer group", entry.optimizer_group]];
-    if (entry.reuse_of) facts.push(["Shares weights with", entry.reuse_of]);
-    if (entry.source?.file) facts.push(["Source file", entry.source.file]);
-    else if (entry.source?.text) facts.push(["Source", "inline HNDL (file name not recorded)"]);
-    if (entry.trainable === false) facts.push(["Trainable", false]);
-    const bindings = Object.entries(entry.inputs || {});
-    if (bindings.length) facts.push(["Inputs", bindings.map(([k, v]) => `${k} ← ${v}`).join(", ")]);
-    card.append(definitions(facts));
+    if (!resolved) {
+      const facts = [["Factory", entry.factory], ["Optimizer group", entry.optimizer_group]];
+      if (entry.reuse_of) facts.push(["Shares weights with", entry.reuse_of]);
+      if (entry.source?.file) facts.push(["Source file", entry.source.file]);
+      else if (entry.source?.text) facts.push(["Source", "inline HNDL (file name not recorded)"]);
+      if (entry.trainable === false) facts.push(["Trainable", false]);
+      if (bindings.length) facts.push(["Inputs", bindings.map(([k, v]) => `${k} ← ${v}`).join(", ")]);
+      card.append(definitions(facts));
+    }
 
     if (graph.status === "captured") card.append(unavailable(graph.reason, "Shapes unavailable"));
     else if (graph.status === "unavailable") card.append(unavailable(graph.reason, entry.reuse_of ? "Alias" : "Layer detail unavailable"));
-    for (const subgraph of graph.subgraphs || []) card.append(layerTable(entry, subgraph));
-    if (graph.status === "built-no-hndl") card.append(node("p", "Python module without an HNDL graph; only parameter totals are known.", "model-quiet"));
-    if (entry.source?.text !== undefined) card.append(sourceBlock(entry.source, "HNDL source"));
-    else if (entry.source?.status === "unavailable" && !entry.templates?.length) card.append(unavailable(entry.source.reason, "Source unavailable"));
-    for (const template of entry.templates || []) card.append(sourceBlock(template, `Template ${template.name}`));
+
+    if (inlineViewer) {
+      card.append(inlineViewer);
+      if (graph.status === "built-no-hndl") card.append(node("p", "Python module without an HNDL graph; only parameter totals are known.", "model-quiet"));
+      (entry.templates || []).forEach((template, index) => {
+        if (index !== resolved.consumedTemplateIndex) card.append(sourceBlock(template, `Template ${template.name}`));
+      });
+    } else {
+      for (const subgraph of graph.subgraphs || []) card.append(layerTable(entry, subgraph));
+      if (graph.status === "built-no-hndl") card.append(node("p", "Python module without an HNDL graph; only parameter totals are known.", "model-quiet"));
+      if (entry.source?.text !== undefined) card.append(sourceBlock(entry.source, "HNDL source"));
+      else if (entry.source?.status === "unavailable" && !entry.templates?.length) card.append(unavailable(entry.source.reason, "Source unavailable"));
+      for (const template of entry.templates || []) card.append(sourceBlock(template, `Template ${template.name}`));
+    }
+
     if (entry.args && Object.keys(entry.args).length) {
       const details = node("details", undefined, "model-source");
       details.append(

@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 source = os.environ.get('FOLDLITEDB_SOURCE', '').strip()
-requirement = source or 'foldlitedb>=0.5.0,<0.6'
+requirement = source or 'foldlitedb>=0.5.2,<0.6'
 try:
     subprocess.run([sys.executable, '-m', 'pip', 'install', requirement], check=True)
 except subprocess.CalledProcessError:

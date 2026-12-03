@@ -72,6 +72,23 @@ def schemas():
             ('definition_hash', 'kind', 'source'))}}, ('schema_version', 'metrics'))
     stream_frame = object_schema({'stream_id': {'type': 'string'}, 'cursor': CURSOR,
         'frame': {'oneOf': [ref('Event'), ref('ProjectionFrame')]}}, ('stream_id', 'cursor', 'frame'))
+    batch_frame = object_schema({
+        'projection_sequence': {'type': 'integer', 'minimum': 1},
+        'source': ref('SourceIdentity'),
+        'emissions': {'type': 'array', 'maxItems': 128, 'items': ref('Emission')},
+    }, ('projection_sequence', 'source', 'emissions'))
+    stream_frame_batch = object_schema({
+        'stream_id': {'type': 'string'},
+        'map_revision': HASH,
+        'run_id': {'type': 'string'},
+        'start_sequence': {'type': 'integer', 'minimum': 1},
+        'end_sequence': {'type': 'integer', 'minimum': 1},
+        'cursor': CURSOR,
+        'frames_count': {'type': 'integer', 'minimum': 1},
+        'latest_step': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'frames': {'type': 'array', 'items': batch_frame},
+        'cadence': {'type': 'object'},
+    }, ('stream_id', 'map_revision', 'run_id', 'start_sequence', 'end_sequence', 'cursor', 'frames_count', 'frames'))
     control = object_schema({'stream_id': {'type': 'string'}, 'run': ref('Run'), 'reason': {'type': 'string'},
                             'status': {'type': 'string'}, 'job_id': HASH})
     run = object_schema({'run_id': {'type': 'string'}, 'attempt_id': {'type': 'string'}, 'name': {'type': 'string'},
@@ -87,7 +104,32 @@ def schemas():
             'status': {'enum': ['running', 'complete', 'failed', 'skipped', 'cancelled', 'pending', 'disabled']},
             'source_step': SAFE_INTEGER, 'next_step': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
             'skipped_busy': SAFE_INTEGER, 'last_skipped_step': SAFE_INTEGER,
-            'reason': {'type': 'string'}, 'evaluation_id': {'type': 'string'}}, ('status',))},
+            'reason': {'type': 'string'}, 'evaluation_id': {'type': 'string'},
+            'execution_mode': {'enum': ['pause', 'parallel', 'external']},
+            'configured_execution_mode': {'enum': ['auto', 'pause', 'parallel']},
+            'training_paused': {'type': 'boolean'}, 'shared_gpu': {'type': 'boolean'},
+            'device': {'type': 'string'}, 'hostname': {'type': 'string'},
+            'phase': {'type': 'string'}, 'samples_done': SAFE_INTEGER, 'sample_count': SAFE_INTEGER,
+            'progress': {'type': 'number', 'minimum': 0, 'maximum': 1},
+            'samples_per_second': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'elapsed_seconds': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'eta_seconds': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'started_at': {'type': 'string'}, 'seconds': {'type': 'number', 'minimum': 0},
+            'queued': {'type': 'boolean'}, 'queued_step': SAFE_INTEGER}, ('status',))},
+        'active_evaluations': {'type': 'array', 'items': object_schema({
+            'evaluation_id': {'type': 'string'}, 'metric_id': {'type': 'string'},
+            'status': {'enum': ['running']}, 'source_step': SAFE_INTEGER,
+            'execution_mode': {'enum': ['pause', 'parallel', 'external']},
+            'configured_execution_mode': {'enum': ['auto', 'pause', 'parallel']},
+            'training_paused': {'type': 'boolean'}, 'shared_gpu': {'type': 'boolean'},
+            'device': {'type': 'string'}, 'hostname': {'type': 'string'},
+            'phase': {'type': 'string'}, 'samples_done': SAFE_INTEGER, 'sample_count': SAFE_INTEGER,
+            'progress': {'type': 'number', 'minimum': 0, 'maximum': 1},
+            'samples_per_second': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'elapsed_seconds': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'eta_seconds': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+            'started_at': {'type': 'string'}}, ('evaluation_id', 'metric_id', 'status'))},
+        'training_paused_for_evaluation': {'type': 'boolean'},
         'durable_event_boundary': object_schema({'schema_version': {'const': 1},
             'run_id': {'type': 'string'}, 'attempt_id': {'type': 'string'}, 'step': SAFE_INTEGER,
             'sequence': SAFE_INTEGER, 'offset': SAFE_INTEGER, 'sha256': HASH}),
@@ -128,7 +170,7 @@ def schemas():
         description='Local absolute paths are shown as …/basename.')
     return {'Histogram': histogram, 'SourceIdentity': source, 'Emission': emission, 'ProjectionFrame': frame, 'Event': event,
             'Point': point, 'EnvelopeState': envelope, 'Group': group, 'Bootstrap': bootstrap,
-            'Page': page, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamControl': control,
+            'Page': page, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamFrameBatch': stream_frame_batch, 'StreamControl': control,
             'Run': run, 'Model': model, 'Network': network, 'NetworkGraph': graph, 'LossTerm': loss_term,
             'Error': object_schema({'error': {'type': 'string'}}, ('error',)),
             'Pending': object_schema({'status': {'enum': ['indexing', 'reducing']},
@@ -156,10 +198,18 @@ def enrich(document):
         elif path.endswith('/catalog'):
             query = {'revision': HASH}
         elif path.endswith('/stream'):
-            query = {'stream_id': {'type': 'string', 'description': 'training, projection:<map revision>, evaluation:<id>, or *'}, 'cursor': CURSOR}
+            query = {
+                'stream_id': {'type': 'string', 'description': 'training, projection:<map revision>, evaluation:<id>, or *'},
+                'cursor': CURSOR,
+                'frames': {'type': 'string', 'enum': ['0', '1'], 'description': 'Set 0 for control-only notifications without frame delivery'},
+                'framing': {'type': 'string', 'enum': ['raw', 'adaptive'], 'description': 'Adaptive frame-rate batching for projection streams'},
+                'series': {'type': 'string', 'description': 'Optional comma-separated metric IDs to include in adaptive frame batches'},
+                'target_fps': {'type': 'number', 'minimum': 1.0, 'maximum': 10.0, 'description': 'Optional target adaptive stream frame rate (Hz)'},
+            }
             operation['responses']['200']['content'] = {'text/event-stream': {'schema': {'type': 'string'}}}
-            operation['x-sse-events'] = {'frame': ref('StreamFrame'), **{name: ref('StreamControl') for name in
+            operation['x-sse-events'] = {'frame': ref('StreamFrame'), 'frame_batch': ref('StreamFrameBatch'), **{name: ref('StreamControl') for name in
                 ('ready', 'heartbeat', 'stream_added', 'metadata', 'artifacts', 'bootstrap_ready', 'gap', 'reset_required', 'discovery_error')}}
         operation['parameters'].extend({'name': name, 'in': 'query', 'schema': schema,
-                                         'required': name == 'series'} for name, schema in query.items())
+                                         'required': name == 'series' and path.endswith('/bootstrap')}
+                                        for name, schema in query.items())
     return document

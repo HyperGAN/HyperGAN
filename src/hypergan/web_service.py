@@ -26,6 +26,16 @@ from .event_views import (
     read_projection_page,
 )
 from .run_events import read_event_page
+from .stream_cadence import (
+    AdaptiveStreamPacer,
+    DEFAULT_STREAM_TARGET_FPS,
+    MAX_BATCH_BYTES,
+    MAX_CATCHUP_LAG_FRAMES,
+    MAX_STREAM_FPS,
+    MIN_STREAM_FPS,
+    build_frame_batch,
+    validate_target_fps,
+)
 from .summary import is_fid_metric
 from .web_files import read_json, read_bytes, _open
 
@@ -428,6 +438,125 @@ def extract_fid_and_health(manifest: dict, summary: dict | None = None) -> dict:
 
 from foldlitedb.streaming import Subscriber, Stream, cursor_offset, sse, stream_events
 
+VALID_STREAM_FRAMING = ('raw', 'adaptive')
+_COALESCABLE_CONTROLS = frozenset({'heartbeat', 'artifacts'})
+
+
+def _cursor_sequence(cursor: str | None) -> int:
+    if cursor is None:
+        return 0
+    if not isinstance(cursor, str) or len(cursor) > 4096:
+        raise ValueError('Invalid stream cursor')
+    import base64
+    try:
+        data = json.loads(base64.b64decode(cursor.encode('ascii'), altchars=b'-_', validate=True))
+        seq = data.get('sequence', 0)
+        if type(seq) is not int or seq < 0:
+            raise ValueError('Invalid stream sequence')
+        return seq
+    except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        raise ValueError('Invalid stream cursor') from exc
+
+
+class _ControlSubscriber:
+    """Bounded control-channel subscriber for control-only and framed SSE streams.
+
+    Never accepts raw ``frame`` pushes from ``_tail()``; coalesces redundant
+    ``heartbeat``/``artifacts`` updates while preserving ordered critical events
+    (``metadata``, ``stream_added``, ``bootstrap_ready``, ``discovery_error``,
+    ``reset_required``).
+    """
+
+    def __init__(self, stream_id, *, max_bytes=MAX_QUEUE_BYTES, max_items=256):
+        self.stream_id = stream_id
+        self.queue = asyncio.Queue(maxsize=max_items)
+        self.size = 0
+        self.max_bytes = max_bytes
+        self._closed = False
+        self._wakeup = asyncio.Event()
+        self._coalesced: OrderedDict[str, bytes] = OrderedDict()
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @closed.setter
+    def closed(self, value):
+        self._closed = bool(value)
+        if self._closed:
+            self._coalesced.clear()
+            self._wakeup.set()
+
+    def close(self):
+        self.closed = True
+
+    def accepts(self, stream_id):
+        # Raw frame fanout never enters the control channel.
+        return False
+
+    def has_pending(self) -> bool:
+        return not self.queue.empty() or bool(self._coalesced)
+
+    def offer(self, event, data):
+        if self._closed or event == 'frame':
+            return
+        encoded = sse(event, data)
+        if event in _COALESCABLE_CONTROLS:
+            if len(encoded) > self.max_bytes:
+                return
+            self._coalesced[event] = encoded
+            self._coalesced.move_to_end(event)
+            self._wakeup.set()
+            return
+        if self.size + len(encoded) > self.max_bytes or self.queue.full():
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self._coalesced.clear()
+            overflow = sse('reset_required', {'reason': 'control_queue_exceeded'})
+            self.size = len(overflow)
+            self.queue.put_nowait(overflow)
+            self.closed = True
+            return
+        self.size += len(encoded)
+        self.queue.put_nowait(encoded)
+        self._wakeup.set()
+
+    def pop_nowait(self) -> bytes | None:
+        if not self.queue.empty():
+            result = self.queue.get_nowait()
+            self.size = max(0, self.size - len(result))
+            if not self.has_pending() and not self._closed:
+                self._wakeup.clear()
+            return result
+        if self._coalesced:
+            _, result = self._coalesced.popitem(last=False)
+            if not self.has_pending() and not self._closed:
+                self._wakeup.clear()
+            return result
+        return None
+
+    async def get(self):
+        while True:
+            item = self.pop_nowait()
+            if item is not None:
+                return item
+            if self._closed:
+                return None
+            self._wakeup.clear()
+            if self.has_pending() or self._closed:
+                continue
+            await self._wakeup.wait()
+
+    async def _poll(self, timeout):
+        while not self.has_pending():
+            if self._closed:
+                return None
+            self._wakeup.clear()
+            if self.has_pending() or self._closed:
+                break
+            await asyncio.wait_for(self._wakeup.wait(), timeout=timeout)
+        return self.pop_nowait()
+
 
 @dataclass
 class BootstrapJob:
@@ -453,6 +582,7 @@ class ObservationService:
         self.history_timeout = history_timeout
         self.streams = {}
         self._failed = {}
+        self._frame_waiters: dict[str, set[asyncio.Event]] = {}
         self.source_paths = {'training': 'events.jsonl'}
         self.subscribers = set()
         self.jobs = OrderedDict()
@@ -522,7 +652,7 @@ class ObservationService:
                   'total_steps', 'last_durable_step', 'seconds', 'metrics_catalog',
                   'observation_sha256', 'checkpoint_every', 'preview_every', 'stop_reason', 'possible_lost_steps',
                   'evaluation_schedule', 'training_seconds', 'steps_per_second', 'samples_seen',
-                  'global_batch_size', 'hostname', 'remote')
+                  'global_batch_size', 'hostname', 'remote', 'metric_cadence')
         result = {key: self.manifest[key] for key in fields if key in self.manifest}
         cfg = self.manifest.get('config') if isinstance(self.manifest.get('config'), dict) else {}
         result['name'] = (
@@ -892,6 +1022,9 @@ class ObservationService:
             subscriber.offer('reset_required', {'reason': reason})
             subscriber.closed = True
         self._closed = True
+        for waiters in self._frame_waiters.values():
+            for ev in list(waiters):
+                ev.set()
         tasks = [s.task for s in self.streams.values()] + [job.task for job in self.jobs.values()]
         if self._discovery:
             tasks.append(self._discovery)
@@ -901,6 +1034,9 @@ class ObservationService:
 
     async def close(self):
         self._closed = True
+        for waiters in self._frame_waiters.values():
+            for ev in list(waiters):
+                ev.set()
         tasks = [s.task for s in self.streams.values()] + [job.task for job in self.jobs.values()]
         if self._discovery:
             tasks.append(self._discovery)
@@ -1183,7 +1319,7 @@ class ObservationService:
             self.notify('bootstrap_ready', {'status': 'lineage_ready'})
 
     def _tail_catchup_page(self, stream_id, cursor, generation, projected_offset, sequence):
-        """Read and validate one large page off the event loop when no frame subscriber listens."""
+        """Read and validate one large page off the event loop when no raw frame subscriber listens."""
         is_source = stream_id in self.source_paths
         is_training = stream_id == 'training'
         is_projection = stream_id.startswith('projection:')
@@ -1224,14 +1360,20 @@ class ObservationService:
                 sequence = frame.get('projection_sequence', sequence + 1)
         return len(frames), lifecycle, generation, projected_offset, sequence, page['cursor'], page['has_more']
 
+    def _wake_frame_waiters(self, stream_id):
+        for ev in list(self._frame_waiters.get(stream_id, ())):
+            ev.set()
+
     async def _tail(self, stream):
         saved_seq = 0
+        last_saved_at = 0.0
         if stream.cursor is None and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:')):
             restored = await asyncio.to_thread(self._load_tail_checkpoint, stream.stream_id)
             if restored is not None:
                 stream.cursor = restored['cursor']
                 stream.sequence = restored['sequence']
                 saved_seq = stream.sequence
+                last_saved_at = time.monotonic()
                 if stream.stream_id == 'training':
                     stream.generation = restored.get('generation')
                     if restored.get('attempts'):
@@ -1278,9 +1420,11 @@ class ObservationService:
                     stream.sequence = sequence
                     stream.cursor = next_cursor
                     had_frames = count > 0
+                    if had_frames:
+                        self._wake_frame_waiters(stream.stream_id)
                 else:
                     frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
-                    for frame, cursor in zip(frames, cursors):
+                    for idx, (frame, cursor) in enumerate(zip(frames, cursors, strict=True), 1):
                         if stream.stream_id in self.source_paths:
                             generation = frame.get('stream_generation', frame['run_id'])
                             if stream.generation is not None and stream.generation != generation:
@@ -1301,9 +1445,14 @@ class ObservationService:
                         for subscriber in list(self.subscribers):
                             if getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id):
                                 subscriber.offer('frame', envelope)
+                        if idx % 32 == 0:
+                            self._wake_frame_waiters(stream.stream_id)
+                            await asyncio.sleep(0)
                     stream.cursor = page['cursor']
                     has_more = page['has_more']
                     had_frames = bool(frames)
+                    if had_frames:
+                        self._wake_frame_waiters(stream.stream_id)
                 was_caught_up = stream.caught_up
                 stream.caught_up = not has_more
                 if stream.caught_up and not was_caught_up:
@@ -1313,20 +1462,23 @@ class ObservationService:
                         and stream.sequence >= TAIL_CACHE_MIN_SEQUENCE
                         and stream.sequence > saved_seq
                         and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:'))):
-                    cp_payload = {
-                        'schema_version': 1,
-                        'run_id': self.run_id,
-                        'stream_id': stream.stream_id,
-                        'cursor': stream.cursor,
-                        'sequence': stream.sequence,
-                    }
-                    if stream.stream_id == 'training':
-                        cp_payload['generation'] = stream.generation
-                        cp_payload['attempts'] = dict(self.attempts)
-                    else:
-                        cp_payload['projected_offset'] = stream.projected_offset
-                    saved_seq = stream.sequence
-                    await asyncio.to_thread(self._save_tail_checkpoint, stream.stream_id, cp_payload)
+                    now = time.monotonic()
+                    if saved_seq == 0 or (stream.sequence - saved_seq) >= 256 or (now - last_saved_at) >= 5.0:
+                        cp_payload = {
+                            'schema_version': 1,
+                            'run_id': self.run_id,
+                            'stream_id': stream.stream_id,
+                            'cursor': stream.cursor,
+                            'sequence': stream.sequence,
+                        }
+                        if stream.stream_id == 'training':
+                            cp_payload['generation'] = stream.generation
+                            cp_payload['attempts'] = dict(self.attempts)
+                        else:
+                            cp_payload['projected_offset'] = stream.projected_offset
+                        saved_seq = stream.sequence
+                        last_saved_at = now
+                        await asyncio.to_thread(self._save_tail_checkpoint, stream.stream_id, cp_payload)
                 if had_frames and stream.stream_id == 'projection:' + MapSpec().revision:
                     self.notify('heartbeat', {'run': self.public_manifest()})
                 if not has_more:
@@ -1352,9 +1504,31 @@ class ObservationService:
                 if stream.stream_id == 'projection:' + MapSpec().revision:
                     self.notify('heartbeat', {'run': self.public_manifest()})
                 self.notify('reset_required', {'stream_id': stream.stream_id, 'reason': str(exc)})
+                self._wake_frame_waiters(stream.stream_id)
                 return
 
-    def check_subscription(self, stream_id):
+    @staticmethod
+    def validate_stream_options(stream_id, *, framing='raw', frames=True, series=None, target_fps=None):
+        """Validate optional framing/control/series query parameters before starting SSE."""
+        if framing not in VALID_STREAM_FRAMING:
+            raise ValueError(f'framing must be one of {", ".join(VALID_STREAM_FRAMING)}')
+        if type(frames) is not bool:
+            raise ValueError('frames must be a boolean')
+        resolved_fps = DEFAULT_STREAM_TARGET_FPS
+        if target_fps is not None:
+            resolved_fps = validate_target_fps(target_fps, 'target_fps', low=MIN_STREAM_FPS, high=MAX_STREAM_FPS)
+        series_set = None
+        if series is not None:
+            if not isinstance(series, (list, tuple, set, frozenset)) or not 1 <= len(series) <= 32:
+                raise ValueError('series must list 1..32 metric IDs')
+            if any(not isinstance(item, str) or not 1 <= len(item) <= 256 for item in series):
+                raise ValueError('Invalid metric ID in series filter')
+            series_set = frozenset(series)
+        if framing == 'adaptive' and frames and not stream_id.startswith('projection:'):
+            raise ValueError('Adaptive framing requires a projection stream selector')
+        return framing, frames, series_set, resolved_fps
+
+    def check_subscription(self, stream_id, *, framing='raw', frames=True, series=None, target_fps=None):
         """Raise ValueError unless `subscribe(stream_id)` would succeed now."""
         if len(self.subscribers) >= MAX_SUBSCRIBERS:
             raise ValueError(f'Viewer has reached its {MAX_SUBSCRIBERS}-consumer limit')
@@ -1362,6 +1536,7 @@ class ObservationService:
                 (stream_id.startswith('projection:') and _HEX.fullmatch(stream_id[11:])) or
                 (stream_id.startswith('evaluation:') and _EVAL_DIR_RE.fullmatch(stream_id[11:]))):
             raise ValueError('Invalid stream selector')
+        self.validate_stream_options(stream_id, framing=framing, frames=frames, series=series, target_fps=target_fps)
 
     def subscribe(self, stream_id, *, frames=True):
         self.check_subscription(stream_id)
@@ -1373,10 +1548,241 @@ class ObservationService:
         watermarks = {key: value.cursor for key, value in self.streams.items() if subscriber.accepts(key)}
         return subscriber, watermarks
 
-    async def events(self, stream_id, cursor=None, *, frames=True):
-        if not frames and cursor is not None:
-            cursor_offset(cursor)
-        subscriber, watermarks = self.subscribe(stream_id, frames=frames)
+    def _subscribe_control(self, stream_id, *, framing='raw', frames=True, series=None, target_fps=None):
+        self.check_subscription(stream_id, framing=framing, frames=frames, series=series, target_fps=target_fps)
+        subscriber = _ControlSubscriber(stream_id, max_bytes=MAX_QUEUE_BYTES)
+        self.subscribers.add(subscriber)
+        watermarks = {
+            key: value.cursor
+            for key, value in self.streams.items()
+            if stream_id == '*' or key == stream_id
+        }
+        return subscriber, watermarks
+
+    async def _control_events(self, stream_id, *, heartbeat_seconds=15.0):
+        subscriber, watermarks = self._subscribe_control(stream_id, frames=False)
+        try:
+            yield sse('ready', {'streams': watermarks, 'run': self.public_manifest()})
+            while True:
+                if subscriber.closed and not subscriber.has_pending():
+                    return
+                try:
+                    encoded = await subscriber._poll(heartbeat_seconds)
+                except asyncio.TimeoutError:
+                    if subscriber.closed and not subscriber.has_pending():
+                        return
+                    yield sse('heartbeat', {'run': self.public_manifest()})
+                    continue
+                if encoded is None:
+                    return
+                yield encoded
+                if subscriber.closed and not subscriber.has_pending():
+                    return
+        finally:
+            self.subscribers.discard(subscriber)
+
+    async def _framed_events(
+        self,
+        stream_id,
+        cursor=None,
+        *,
+        series=None,
+        target_fps=DEFAULT_STREAM_TARGET_FPS,
+        heartbeat_seconds=15.0,
+        max_batch_bytes=MAX_BATCH_BYTES,
+        max_catchup_lag_frames=MAX_CATCHUP_LAG_FRAMES,
+        pacer=None,
+    ):
+        """Cursor-driven adaptive frame-rate SSE generator for projection streams.
+
+        Reads from the durable projection log at the subscriber's own cursor and
+        adaptive frame rate rather than buffering raw frames in an in-memory
+        queue, so very fast bursts cannot trigger queue overflow or server-side
+        reduction. Control events retain strict priority on a dedicated channel.
+        """
+        _, _, series_set, resolved_fps = self.validate_stream_options(
+            stream_id, framing='adaptive', frames=True, series=series, target_fps=target_fps
+        )
+        subscriber, watermarks = self._subscribe_control(
+            stream_id, framing='adaptive', frames=True, series=series, target_fps=target_fps
+        )
+        frame_wakeup = asyncio.Event()
+        waiters = self._frame_waiters.setdefault(stream_id, set())
+        waiters.add(frame_wakeup)
+        pacer = pacer or AdaptiveStreamPacer(target_fps=resolved_fps, max_batch_bytes=max_batch_bytes)
+        try:
+            if cursor is not None:
+                if stream_id not in watermarks:
+                    raise ValueError('Cannot replay a missing stream')
+                await asyncio.to_thread(self.page, stream_id, cursor, limit=1)
+                client_cursor = cursor
+                client_offset = cursor_offset(cursor)
+                client_sequence = _cursor_sequence(cursor)
+            else:
+                stream_obj = self.streams.get(stream_id)
+                client_cursor = watermarks.get(stream_id)
+                client_offset = cursor_offset(client_cursor)
+                client_sequence = stream_obj.sequence if stream_obj is not None else 0
+
+            if subscriber.closed:
+                while (pending := subscriber.pop_nowait()) is not None:
+                    yield pending
+                return
+
+            yield sse('ready', {'streams': watermarks, 'run': self.public_manifest()})
+            last_activity = time.monotonic()
+
+            while True:
+                # 1. Always deliver queued critical/control events first.
+                drained_control = False
+                while (ctrl := subscriber.pop_nowait()) is not None:
+                    yield ctrl
+                    last_activity = time.monotonic()
+                    drained_control = True
+                    if subscriber.closed:
+                        return
+                if subscriber.closed:
+                    return
+
+                stream_obj = self.streams.get(stream_id)
+                head_cursor = stream_obj.cursor if stream_obj is not None else None
+                head_offset = cursor_offset(head_cursor)
+                head_sequence = stream_obj.sequence if stream_obj is not None else 0
+                has_new = stream_obj is not None and stream_obj.error is None and head_offset > client_offset
+                lag_frames = max(0, head_sequence - client_sequence) if has_new else 0
+
+                if has_new and lag_frames > max_catchup_lag_frames:
+                    yield sse('gap', {
+                        'reason': 'catchup_bootstrap_recommended',
+                        'recover': 'request_fresh_bootstrap',
+                        'lag_frames': lag_frames,
+                    })
+                    return
+
+                if has_new:
+                    wait = pacer.wait_seconds()
+                    if wait <= 0.0:
+                        limit = pacer.max_frames_for_tick(lag_frames)
+                        raw_frames, raw_cursors, _ = await asyncio.to_thread(
+                            self.page, stream_id, client_cursor, limit=limit
+                        )
+                        if raw_frames:
+                            cadence_info = pacer.metadata(frames_covered=len(raw_frames), emitted_frames=0)
+                            batch, consumed, last_cursor, end_seq = build_frame_batch(
+                                stream_id,
+                                raw_frames,
+                                raw_cursors,
+                                selected_series=series_set,
+                                max_bytes=max_batch_bytes,
+                                cadence=cadence_info,
+                            )
+                            batch['cadence'] = pacer.metadata(
+                                frames_covered=consumed,
+                                emitted_frames=len(batch['frames']),
+                            )
+                            encoded = sse('frame_batch', batch)
+                            send_started = time.monotonic()
+                            yield encoded
+                            send_seconds = time.monotonic() - send_started
+                            now_after = time.monotonic()
+                            last_activity = now_after
+                            client_cursor = last_cursor
+                            client_offset = cursor_offset(last_cursor)
+                            client_sequence = end_seq
+                            remaining_lag = max(0, (stream_obj.sequence if stream_obj is not None else end_seq) - end_seq)
+                            pacer.record_tick(
+                                frames_covered=consumed,
+                                payload_bytes=len(encoded),
+                                send_seconds=send_seconds,
+                                lag_frames=remaining_lag,
+                                now=now_after,
+                            )
+                            continue
+                    else:
+                        # Coalesce incoming frames for `wait` seconds while staying
+                        # immediately interruptible by control events.
+                        hb_remaining = max(0.0, heartbeat_seconds - (time.monotonic() - last_activity))
+                        sleep_for = min(wait, hb_remaining) if hb_remaining > 0.0 else wait
+                        if subscriber.has_pending() or subscriber.closed:
+                            continue
+                        subscriber._wakeup.clear()
+                        if subscriber.has_pending() or subscriber.closed:
+                            continue
+                        try:
+                            await asyncio.wait_for(subscriber._wakeup.wait(), timeout=sleep_for)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+
+                if drained_control:
+                    continue
+
+                # 2. Idle: wait for either a control event or new frames (or heartbeat).
+                hb_remaining = max(0.0, heartbeat_seconds - (time.monotonic() - last_activity))
+                if hb_remaining <= 0.0:
+                    yield sse('heartbeat', {'run': self.public_manifest()})
+                    last_activity = time.monotonic()
+                    continue
+
+                frame_wakeup.clear()
+                subscriber._wakeup.clear()
+                # Double-check after clearing to prevent any missed wakeup race.
+                stream_now = self.streams.get(stream_id)
+                if (
+                    subscriber.has_pending()
+                    or subscriber.closed
+                    or (stream_now is not None and stream_now.error is None and cursor_offset(stream_now.cursor) > client_offset)
+                ):
+                    continue
+
+                ctrl_task = asyncio.ensure_future(subscriber._wakeup.wait())
+                frame_task = asyncio.ensure_future(frame_wakeup.wait())
+                try:
+                    done, pending_tasks = await asyncio.wait(
+                        (ctrl_task, frame_task),
+                        timeout=hb_remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending_tasks:
+                        task.cancel()
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    if not done:
+                        yield sse('heartbeat', {'run': self.public_manifest()})
+                        last_activity = time.monotonic()
+                except BaseException:
+                    for task in (ctrl_task, frame_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(ctrl_task, frame_task, return_exceptions=True)
+                    raise
+        except (ValueError, OSError, KeyError) as exc:
+            yield sse('reset_required', {'reason': str(exc)})
+        finally:
+            self.subscribers.discard(subscriber)
+            waiters.discard(frame_wakeup)
+            if not waiters:
+                self._frame_waiters.pop(stream_id, None)
+
+    async def events(self, stream_id, cursor=None, *, framing='raw', frames=True, series=None, target_fps=None):
+        framing, frames, series_set, resolved_fps = self.validate_stream_options(
+            stream_id, framing=framing, frames=frames, series=series, target_fps=target_fps
+        )
+        if not frames:
+            if cursor is not None:
+                cursor_offset(cursor)
+            async for encoded in self._control_events(stream_id):
+                yield encoded
+            return
+        if framing == 'adaptive':
+            async for encoded in self._framed_events(
+                stream_id,
+                cursor=cursor,
+                series=series_set,
+                target_fps=resolved_fps,
+            ):
+                yield encoded
+            return
+        subscriber, watermarks = self.subscribe(stream_id)
         try:
             async for encoded in stream_events(self.page, subscriber, watermarks,
                     stream_id=stream_id, cursor=cursor if frames else None,

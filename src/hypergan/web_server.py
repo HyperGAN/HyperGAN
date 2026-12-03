@@ -1230,6 +1230,7 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
             'bind_host': session.bind_host,
             'public_origin': session.public_origin,
             'transports': ['sse'],
+            'streaming': {'framing': ['raw', 'adaptive'], 'control_only': True},
             'controls': list(CONTROL_ACTIONS) if session.controls_allowed else [],
             'reducer': _static_caps['reducer'],
             'limits': {
@@ -1492,19 +1493,46 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
 
         stream_id = request.query_params.get('stream_id', '*')
         cursor = request.query_params.get('cursor')
-        frames_raw = request.query_params.get('frames', '1').strip().lower()
-        if frames_raw in ('1', 'true', ''):
-            deliver_frames = True
-        elif frames_raw in ('0', 'false'):
-            deliver_frames = False
+        framing = request.query_params.get('framing', 'raw')
+        raw_frames = request.query_params.get('frames')
+        if raw_frames is None or raw_frames.strip().lower() in ('', '1', 'true'):
+            include_frames = True
+        elif raw_frames.strip().lower() in ('0', 'false'):
+            include_frames = False
         else:
             raise ValueError('frames must be 0 or 1')
+        raw_series = request.query_params.get('series')
+        series = [item for item in raw_series.split(',') if item] if raw_series else None
+        raw_fps = request.query_params.get('target_fps')
+        if raw_fps is not None:
+            try:
+                target_fps = float(raw_fps)
+            except ValueError as exc:
+                raise ValueError('target_fps must be a finite number') from exc
+        else:
+            target_fps = None
         # Refuse a bad selector, a full viewer or a malformed cursor as HTTP 400,
         # before the event stream starts.
-        svc.check_subscription(stream_id)
+        svc.check_subscription(
+            stream_id,
+            framing=framing,
+            frames=include_frames,
+            series=series,
+            target_fps=target_fps,
+        )
         cursor_offset(cursor)
-        return ClosingStream(svc.events(stream_id, cursor, frames=deliver_frames), media_type='text/event-stream',
-                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+        return ClosingStream(
+            svc.events(
+                stream_id,
+                cursor,
+                framing=framing,
+                frames=include_frames,
+                series=series,
+                target_fps=target_fps,
+            ),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+        )
 
     async def artifacts(request):
         svc = await registry.get(request.path_params['run_id'])

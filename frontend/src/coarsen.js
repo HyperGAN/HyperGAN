@@ -5,8 +5,21 @@ export const VIEW_GROUP_LIMIT = 2048;
 export const MAX_COARSENINGS = 4;
 const TARGET_BUCKETS = 180;
 
+// Snap initial bucket widths to powers of two so a running experiment stays on
+// one stable bucket size across 2x step growth, keeping server .fold view
+// caches warm across reloads while matching coarserBucket()'s 2x progression.
+const MAX_SAFE_POWER_OF_TWO = 4503599627370496; // 2 ** 52
+
+function nextPowerOfTwo(value) {
+  if (!Number.isFinite(value) || value <= 1) return 1;
+  let power = 1;
+  while (power < value && power < MAX_SAFE_POWER_OF_TWO) power *= 2;
+  return power;
+}
+
 export function initialBucket(steps) {
-  return Math.max(1, Math.ceil((steps || 1) / TARGET_BUCKETS));
+  const minBucket = Math.max(1, Math.ceil((steps || 1) / TARGET_BUCKETS));
+  return nextPowerOfTwo(minBucket);
 }
 
 // After a capacity error: at least double, and never finer than the run's

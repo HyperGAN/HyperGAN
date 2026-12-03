@@ -64,6 +64,7 @@ const state = {
   observedFid: null,
   urlSyncReady: false,
   pageHidden: false,
+  skipNextReadyRefresh: false,
 };
 let requestID = 0;
 /* host.js falls back to a portable SHA-256, so a missing Web Crypto API no longer
@@ -158,6 +159,7 @@ function stopStream() {
   if (state.stream) {
     state.stream.close();
     state.stream = null;
+    state.skipNextReadyRefresh = false;
   }
   clearTimeout(state.retry);
   state.retry = null;
@@ -1453,12 +1455,20 @@ function renderCatalog() {
   }
   updatePresetButtons();
 }
-async function metadata(expectedEpoch = state.epoch) {
-  const [run, catalog, views] = await Promise.all([
-    api(base()),
-    api(`${base()}/metrics/catalog`),
-    api(`${base()}/views`),
+async function fetchRunMetadata(runBase) {
+  const [runRes, catalogRes, viewsRes] = await Promise.allSettled([
+    api(runBase),
+    api(`${runBase}/metrics/catalog`),
+    api(`${runBase}/views`),
   ]);
+  if (runRes.status === "fulfilled") updateRun(runRes.value.data);
+  if (runRes.status === "rejected") throw runRes.reason;
+  if (catalogRes.status === "rejected") throw catalogRes.reason;
+  if (viewsRes.status === "rejected") throw viewsRes.reason;
+  return { run: runRes.value, catalog: catalogRes.value, views: viewsRes.value };
+}
+async function metadata(expectedEpoch = state.epoch, prefetched = null) {
+  const { run, catalog, views } = prefetched || (await fetchRunMetadata(base()));
   if (expectedEpoch !== state.epoch) return;
   updateRun(run.data);
   state.catalog = catalog.data;
@@ -1474,10 +1484,11 @@ async function metadata(expectedEpoch = state.epoch) {
     [...state.selected].filter((id) => isScalarTrainingMetric(metricDefinitions()[id])),
   );
   renderCatalog();
-  // Always populate the inline Model & configuration section eagerly.
+  // Populate Model & configuration and Samples/artifacts in parallel so chart
+  // bootstrap is never blocked waiting on artifact or model payloads.
   model.invalidate();
   model.load().catch((error) => notice(error.message));
-  await refreshArtifacts();
+  refreshArtifacts().catch((error) => notice(error.message));
 }
 function resolveRunId(fallbackRunId) {
   const match = location.pathname.match(/\/runs\/([^/]+)/);
@@ -1488,16 +1499,19 @@ function resolveRunId(fallbackRunId) {
 }
 async function connect() {
   connection("Connecting…");
-  const capability = await api("/capabilities");
-  const runId = resolveRunId(capability.data.run_id);
-  if (!runId) {
-    waitForRun();
-    return;
-  }
   const initialSearch = location.search;
-  const run = await api(`/runs/${encodeURIComponent(runId)}`);
-  updateRun(run.data);
-  await metadata();
+  let runId = resolveRunId(null);
+  if (!runId) {
+    const capability = await api("/capabilities");
+    runId = resolveRunId(capability.data.run_id);
+    if (!runId) {
+      waitForRun();
+      return;
+    }
+  }
+  const prefetched = await fetchRunMetadata(`/runs/${encodeURIComponent(runId)}`);
+  await metadata(state.epoch, prefetched);
+  state.skipNextReadyRefresh = !state.stream;
   const parsedView = parseViewQuery(initialSearch, metricDefinitions());
   state.selected = new Set(parsedView.selected);
   state.stepFrom = parsedView.stepFrom;
@@ -1669,10 +1683,11 @@ function parse(event) {
 function openStream(epoch) {
   if (epoch !== state.epoch) return;
   if (state.stream) state.stream.close();
+  const controlsOnly = viewSelection().length === 0;
   const query = new URLSearchParams({ stream_id: `projection:${state.map}` });
   if (state.cursor) query.set("cursor", state.cursor);
+  if (!state.ready || controlsOnly) query.set("frames", "0");
   const stream = new EventSource(`/api/v1${base()}/stream?${query}`);
-  const controlsOnly = viewSelection().length === 0;
   state.stream = stream;
   stream.onopen = () => {
     if (epoch === state.epoch && (state.ready || controlsOnly))
@@ -1690,14 +1705,16 @@ function openStream(epoch) {
         const data = parse(event);
         if (data.run) updateRun(data.run);
         if (name === "ready") {
-          api(`${base()}/views`)
-            .then((result) => evaluations.refresh(result.data.streams || []))
-            .then(() => syncEvaluationsJumpAndFid())
-            .catch((error) => notice(error.message));
-        }
-        if (name === "ready") {
           state.retries = 0;
-          refreshArtifacts().catch((error) => notice(error.message));
+          const skipRefresh = state.skipNextReadyRefresh;
+          state.skipNextReadyRefresh = false;
+          if (!skipRefresh) {
+            api(`${base()}/views`)
+              .then((result) => evaluations.refresh(result.data.streams || []))
+              .then(() => syncEvaluationsJumpAndFid())
+              .catch((error) => notice(error.message));
+            refreshArtifacts().catch((error) => notice(error.message));
+          }
         }
         if (state.ready || controlsOnly) connection("Live stream", "live");
         else if (name === "ready") loadBootstrap(epoch);

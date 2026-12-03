@@ -287,7 +287,6 @@ def test_execution_mode_resolution_single_gpu_multi_gpu_and_ddp():
 
 
 def test_model_file_lowers_execution_mode_and_alias():
-    base = load_config("gaussian-grid")
     model_raw = {
         "format": "hypergan-model/1",
         "name": "eval-mode-test",
@@ -434,6 +433,7 @@ def test_progress_writer_reports_phases_and_eta(tmp_path):
 def test_wait_while_paused_cancels_promptly_on_stop_request(tmp_path):
     """A pause-mode evaluation cancels immediately when stop_requested fires during the wait loop."""
     from types import SimpleNamespace
+
     from hypergan.cpu_worker_service import CPUServiceCancelled
 
     cfg = _eval_config(train_device="cuda:0", eval_device="cuda:0", execution_mode="pause")
@@ -486,4 +486,3 @@ def test_wait_while_paused_cancels_promptly_on_stop_request(tmp_path):
     assert manifest["evaluation_schedule"]["fid50k_train"]["status"] == "cancelled"
     assert manifest["evaluation_schedule"]["fid50k_train"]["training_paused"] is False
     assert any(ev == "evaluation_cancelled" for ev, _ in events)
-

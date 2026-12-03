@@ -490,14 +490,14 @@ class ObservationService:
         return loaded
 
     def _read_active_eval_entry(self, path, prev_entry=None, *, run_active=True):
-        """Read one uncompleted evaluation directory's receipt + progress if changed."""
+        """Inspect one uncompleted evaluation directory; return (keep_watching, sig, entry)."""
         if path.is_symlink() or not path.is_dir():
-            return None, None
+            return False, None, None
         stream_path = path / 'stream.json'
         try:
             if _stat.S_ISREG(stream_path.lstat().st_mode):
                 self._completed_eval_dirs.add(path.name)
-                return None, None
+                return False, None, None
         except OSError:
             pass
         receipt_path = path / 'receipt.json'
@@ -505,13 +505,20 @@ class ObservationService:
         try:
             r_st = receipt_path.lstat()
             if not _stat.S_ISREG(r_st.st_mode) or r_st.st_size > 65536:
-                return None, None
+                return True, None, None
             r_sig = (r_st.st_mtime_ns, r_st.st_size)
         except OSError:
-            return None, None
+            # Directory exists before receipt.json is published (snapshot persistence window);
+            # keep watching so writing receipt.json inside this subdir is never missed.
+            return True, None, None
+        p_st = None
         try:
-            p_st = progress_path.lstat()
-            p_sig = (p_st.st_mtime_ns, p_st.st_size) if (_stat.S_ISREG(p_st.st_mode) and p_st.st_size <= 16384) else None
+            cand_st = progress_path.lstat()
+            if _stat.S_ISREG(cand_st.st_mode) and cand_st.st_size <= 16384:
+                p_st = cand_st
+                p_sig = (cand_st.st_mtime_ns, cand_st.st_size)
+            else:
+                p_sig = None
         except OSError:
             p_sig = None
         owner_lock_path = path / '.owner.lock'
@@ -520,23 +527,21 @@ class ObservationService:
             has_owner_lock = _stat.S_ISREG(owner_lock_path.lstat().st_mode)
         except OSError:
             has_owner_lock = False
+        owner_alive = False
         if has_owner_lock:
             from .metric_evaluation import _owner_alive
-            if not _owner_alive(path):
-                return None, None
-        elif not run_active:
-            return None, None
-        sig = (r_sig, p_sig, has_owner_lock)
+            owner_alive = _owner_alive(path)
+        sig = (r_sig, p_sig, has_owner_lock, owner_alive, run_active)
         if prev_entry is not None and prev_entry[0] == sig:
-            return sig, prev_entry[1]
+            return True, sig, prev_entry[1]
         try:
             receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            return None, None
+            return True, None, None
         if not isinstance(receipt, dict) or receipt.get('status') != 'running':
-            return None, None
+            return True, sig, None
         if self.run_id is not None and receipt.get('run_id') != self.run_id:
-            return None, None
+            return False, None, None
         progress = {}
         if p_sig is not None:
             try:
@@ -545,6 +550,21 @@ class ObservationService:
                     progress = loaded_prog
             except (OSError, ValueError):
                 progress = {}
+        hostname = progress.get('hostname') or receipt.get('hostname')
+        if has_owner_lock and not owner_alive:
+            # Non-NFS remote sync (e.g. rsync/Colab) copies .owner.lock without holding
+            # a local flock: recognize active remote hosts while progress.json is fresh.
+            import socket
+            remote_fresh = (
+                isinstance(hostname, str)
+                and hostname != socket.gethostname()
+                and p_st is not None
+                and (time.time() - p_st.st_mtime) <= 120.0
+            )
+            if not remote_fresh:
+                return True, sig, None
+        elif not has_owner_lock and not run_active:
+            return True, sig, None
         training_paused = bool(receipt.get('training_paused', False))
         exec_mode = receipt.get('execution_mode')
         if not isinstance(exec_mode, str) or not exec_mode:
@@ -559,7 +579,7 @@ class ObservationService:
             'training_paused': training_paused,
             'shared_gpu': bool(receipt.get('shared_gpu', False)),
             'device': progress.get('device') or receipt.get('device'),
-            'hostname': progress.get('hostname') or receipt.get('hostname'),
+            'hostname': hostname,
             'started_at': progress.get('started_at') or receipt.get('started_at'),
             'phase': progress.get('phase') or 'initializing',
             'samples_done': progress.get('samples_done', 0),
@@ -569,7 +589,7 @@ class ObservationService:
             'elapsed_seconds': progress.get('elapsed_seconds'),
             'eta_seconds': progress.get('eta_seconds'),
         }
-        return sig, {k: v for k, v in entry.items() if v is not None}
+        return True, sig, {k: v for k, v in entry.items() if v is not None}
 
     def _scan_active_evaluations(self, *, run_active=True) -> list[dict]:
         """Cheap stat-cached scan of currently running evaluations (interval + external/multi-host)."""
@@ -585,22 +605,23 @@ class ObservationService:
             return []
 
         if self._active_eval_cache is not None:
-            cached_mtime, cached_active_map, cached_list, cached_run_active = self._active_eval_cache
+            cached_mtime, cached_watch_map, cached_list, cached_run_active = self._active_eval_cache
             if cached_mtime == dir_mtime and cached_run_active == run_active:
-                if not cached_active_map:
+                if not cached_watch_map:
                     return cached_list
                 updated_map = {}
                 updated_list = []
-                for name, prev in cached_active_map.items():
-                    sig, entry = self._read_active_eval_entry(eval_root / name, prev, run_active=run_active)
+                for name, prev in cached_watch_map.items():
+                    keep, sig, entry = self._read_active_eval_entry(eval_root / name, prev, run_active=run_active)
+                    if keep:
+                        updated_map[name] = (sig, entry) if sig is not None else None
                     if entry is not None:
-                        updated_map[name] = (sig, entry)
                         updated_list.append(entry)
                 self._active_eval_cache = (dir_mtime, updated_map, updated_list, run_active)
                 return updated_list
 
         prev_map = self._active_eval_cache[1] if self._active_eval_cache is not None else {}
-        active_map = {}
+        watch_map = {}
         active_list = []
         try:
             entries = sorted(islice(eval_root.iterdir(), MAX_STREAMS + 1), key=lambda p: p.name)
@@ -610,11 +631,12 @@ class ObservationService:
             name = path.name
             if name in self._completed_eval_dirs or not _EVAL_DIR_RE.fullmatch(name):
                 continue
-            sig, entry = self._read_active_eval_entry(path, prev_map.get(name), run_active=run_active)
+            keep, sig, entry = self._read_active_eval_entry(path, prev_map.get(name), run_active=run_active)
+            if keep:
+                watch_map[name] = (sig, entry) if sig is not None else None
             if entry is not None:
-                active_map[name] = (sig, entry)
                 active_list.append(entry)
-        self._active_eval_cache = (dir_mtime, active_map, active_list, run_active)
+        self._active_eval_cache = (dir_mtime, watch_map, active_list, run_active)
         return active_list
 
     def public_manifest(self):

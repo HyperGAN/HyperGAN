@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+
 from starlette.testclient import TestClient
 
 from hypergan.run_state import atomic_json
@@ -201,3 +202,107 @@ def test_completed_eval_dirs_cached_and_legacy_false_positive_filtered_by_api(tm
         data = client.get("/api/v1/runs/run").json()
         assert data["health_alerts"] == []
         assert data["active_evaluations"] == []
+
+
+def test_scan_detects_eval_created_between_mkdir_and_receipt_write(tmp_path):
+    """Regression: mkdir -> scan -> write receipt.json/progress.json must not hide the active eval."""
+    manifest = fixture_run(tmp_path)
+    manifest["status"] = "running"
+    atomic_json(tmp_path / "manifest.json", manifest)
+
+    svc = ObservationService(tmp_path)
+    svc.manifest = manifest
+    svc.run_id = manifest["run_id"]
+
+    eid = "step-00001000-fid50k_train-face1234"
+    edir = tmp_path / "metrics" / "evaluations" / eid
+    edir.mkdir(parents=True)
+
+    # Scan during snapshot-persistence window before receipt.json exists
+    assert svc._scan_active_evaluations(run_active=True) == []
+
+    # Writing receipt.json + progress.json inside subdir does NOT bump eval_root mtime,
+    # yet the next scan must immediately pick up the running evaluation.
+    atomic_json(edir / "receipt.json", {
+        "schema_version": 1,
+        "status": "running",
+        "run_id": manifest["run_id"],
+        "evaluation_id": eid,
+        "metric_id": "fid50k_train",
+        "source_step": 1000,
+        "execution_mode": "pause",
+        "training_paused": True,
+        "device": "cuda:1",
+        "hostname": "train-host-01",
+        "sample_count": 50000,
+    })
+    atomic_json(edir / "progress.json", {
+        "schema_version": 1,
+        "phase": "evaluating",
+        "samples_done": 10000,
+        "sample_count": 50000,
+        "progress": 0.2,
+        "elapsed_seconds": 15.0,
+        "eta_seconds": 60.0,
+        "device": "cuda:1",
+        "hostname": "train-host-01",
+    })
+    found = svc._scan_active_evaluations(run_active=True)
+    assert len(found) == 1
+    assert found[0]["evaluation_id"] == eid
+    assert found[0]["samples_done"] == 10000
+
+    # Once stream.json is written, the directory moves to _completed_eval_dirs and drops out of active list
+    atomic_json(edir / "stream.json", {
+        "schema_version": 1,
+        "stream_id": f"evaluation:{eid}",
+        "stream_generation": eid,
+        "run_id": manifest["run_id"],
+        "path": f"metrics/evaluations/{eid}/events.jsonl",
+    })
+    assert svc._scan_active_evaluations(run_active=True) == []
+    assert eid in svc._completed_eval_dirs
+
+
+def test_remote_synced_external_eval_visible_via_fresh_progress_without_local_flock(tmp_path):
+    """Non-NFS synced remote evals with .owner.lock and fresh progress.json remain visible."""
+    manifest = fixture_run(tmp_path)
+    manifest["status"] = "complete"
+    atomic_json(tmp_path / "manifest.json", manifest)
+
+    eid = "step-00002000-dinov2_fd-cafe5678"
+    edir = tmp_path / "metrics" / "evaluations" / eid
+    edir.mkdir(parents=True)
+    # Unlocked .owner.lock file (simulates rsync/Colab copy from another host)
+    (edir / ".owner.lock").write_text("", encoding="utf-8")
+    atomic_json(edir / "receipt.json", {
+        "schema_version": 1,
+        "status": "running",
+        "run_id": manifest["run_id"],
+        "evaluation_id": eid,
+        "metric_id": "dinov2_fd",
+        "source_step": 2000,
+        "execution_mode": "external",
+        "device": "cuda:0",
+        "hostname": "remote-colab-host-99",
+        "sample_count": 10000,
+    })
+    atomic_json(edir / "progress.json", {
+        "schema_version": 1,
+        "phase": "evaluating",
+        "samples_done": 4000,
+        "sample_count": 10000,
+        "progress": 0.4,
+        "elapsed_seconds": 12.0,
+        "eta_seconds": 18.0,
+        "device": "cuda:0",
+        "hostname": "remote-colab-host-99",
+    })
+
+    svc = ObservationService(tmp_path)
+    svc.manifest = manifest
+    svc.run_id = manifest["run_id"]
+    found = svc._scan_active_evaluations(run_active=False)
+    assert len(found) == 1
+    assert found[0]["hostname"] == "remote-colab-host-99"
+    assert found[0]["execution_mode"] == "external"

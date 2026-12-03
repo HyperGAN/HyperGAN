@@ -171,8 +171,8 @@ def test_axiom_checkpoint_resume_exact_continuation(tmp_path: Path):
 
 
 def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
-    """Explicit unified_v17 preset binds record, probe, thermal coordinator, and resumes bit-exact."""
-    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v17"))
+    """Default preset ('particlegan' -> unified_v17) binds record, probe, thermal coordinator, and resumes bit-exact."""
+    cfg = load_config(_axiom_2d_model(defaults="particlegan"))
     trainer = ReferenceTrainer(cfg)
     assert trainer.recipe.name == "unified_v17"
     assert trainer.recipe.optimizer_family == "unified_v17_equil"
@@ -187,7 +187,7 @@ def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
     assert torch.isfinite(torch.tensor(row["d_loss"]))
     assert torch.isfinite(torch.tensor(row["g_loss"]))
 
-    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v17")
+    raw_ns = _axiom_2d_model(defaults="particlegan")
     raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
     raw_ns["losses"] = [
         {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
@@ -199,6 +199,17 @@ def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
     assert trainer_ns.opt_g.probe_consumptions >= 1
     assert trainer_ns.opt_g.last_probe_consumed is True
     assert trainer_ns.opt_d.record._g_probe_cache is None
+
+    # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV17StepRecord.
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan")))
+    assert mc_trainer.thermal_coordinator.active is True
+    rec_primary = mc_trainer.critic_optimizers["discriminator"].record
+    rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
+    rec_primary._thermal_scale = 0.25
+    rec_aux._thermal_scale = 0.80
+    assert mc_trainer.thermal_coordinator.synchronize() == 0.80
+    assert rec_primary._thermal_scale == 0.80
+    assert rec_aux._thermal_scale == 0.80
 
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
@@ -220,8 +231,8 @@ def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
 
 
 def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
-    """Default preset ('particlegan' -> unified_v16) binds record, probe, thermal coordinator, and resumes."""
-    cfg = load_config(_axiom_2d_model(defaults="particlegan"))
+    """Explicit unified_v16 preset binds record, probe, thermal coordinator, and resumes."""
+    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v16"))
     trainer = ReferenceTrainer(cfg)
     assert trainer.recipe.name == "unified_v16"
     assert trainer.recipe.optimizer_family == "unified_v16_equil"
@@ -237,7 +248,7 @@ def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
     assert torch.isfinite(torch.tensor(row["g_loss"]))
 
     # Non-simplicial gaussian prior consumes the unified_v16 generator secant probe.
-    raw_ns = _axiom_2d_model(defaults="particlegan")
+    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v16")
     raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
     raw_ns["losses"] = [
         {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
@@ -251,7 +262,7 @@ def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
     assert trainer_ns.opt_d.record._g_probe_cache is None
 
     # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV16StepRecord.
-    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan")))
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan:unified_v16")))
     assert mc_trainer.thermal_coordinator.active is True
     rec_primary = mc_trainer.critic_optimizers["discriminator"].record
     rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
@@ -265,7 +276,7 @@ def test_unified_v16_default_record_binding_probe_and_resume(tmp_path: Path):
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan"))
+        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan:unified_v16"))
         full_dir = tmp_path / "v16_full"
         assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
         split_dir = tmp_path / "v16_split"

@@ -2222,9 +2222,9 @@ def test_foreground_sync_no_concurrent_ssh_and_unique_unpack_tmp_files(tmp_path,
 
 def test_edge_cases_particlegan_spec_bundle_collision_nan_re_and_sessions_parser(tmp_path, monkeypatch):
     """Cover edge cases: DEFAULT_PARTICLEGAN_SPEC, duplicate bundle IDs, tightened _NAN_LOG_RE, and session table headers."""
-    # 1. DEFAULT_PARTICLEGAN_SPEC updated for current develop (no stale 0.12.0 pin).
+    # 1. DEFAULT_PARTICLEGAN_SPEC pins latest released ParticleGAN 0.16.0 (no stale 0.12.0 pin).
     assert "0.12.0" not in cb.DEFAULT_PARTICLEGAN_SPEC
-    assert "ParticleGAN.git@develop" in cb.DEFAULT_PARTICLEGAN_SPEC or "0.13" in cb.DEFAULT_PARTICLEGAN_SPEC
+    assert "0.16.0" in cb.DEFAULT_PARTICLEGAN_SPEC
 
     # 2. Duplicate `--bundle` names in `run_bundle_evaluations` must upload to distinct remote filenames.
     dir_a = tmp_path / "exp_a" / "shared"

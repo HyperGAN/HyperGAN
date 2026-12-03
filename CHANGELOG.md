@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Upgrade ParticleGAN to `0.16.0` (`unified_v17` default) and fix `Foundation CI` tests (`pyproject.toml`, `.github/scripts/install_particlegan.py`, `.github/workflows/ci.yml`, `scripts/`, `README.md`, `llms.txt`, `docs/particlegan.md`, `docs/colab.md`, `site/`, `tests/`).**
+  - Replaced the `develop`-tracking PEP 508 direct URL with the bounded PyPI specifier `particlegan>=0.16.0,<0.17` across `pyproject.toml` (`train` and `all` extras), `.github/scripts/install_particlegan.py`, and Colab/Modal scripts, aligning documentation and default-preset tests (`test_released_recipe_config.py`, `test_audit_core_metrics_fixes.py`, `test_axiom_integration.py`, `test_replicated_recipe_parity.py`, `test_audit_web_ci_fixes.py`, `test_colab_bench.py`) with ParticleGAN `0.16.0`'s `unified_v17` default while retaining explicit `particlegan:unified_v16` regression coverage.
+  - Fixed cross-platform `Foundation CI` failures: POSIX-normalized interpreter assertions in `tests/foundation/test_cli.py`, systemd-unquoted `WorkingDirectory` / `ExecStart` validation in `tests/foundation/test_queue_stress.py`, installed `markdown-it-py` + `pygments` in the `reference` CI job so `test_markdown_renderer_blocks_javascript_and_unsafe_data_urls` runs in full, and aligned the 24-sample DINOv2 FD oracle tolerance in `tests/unit/test_image_metrics_dinov2_prdc.py` (`rel=1e-7`).
+
 - **ParticleGAN `unified_v17` runtime, pullback, BF16 & DDP compatibility (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `tests/`).**
   - Wired `formulation == "unified_v17"` into `ReferenceTrainer._bind_critic_record`, `_bind_generator_probe`, `objective_program.py` (`should_use_unified_v17_pullback` / `unified_v17_pullback_step`), `ReplicatedTrainer`, `aggregation.py` (`_v17_g_peak_ref*`), `execution_profiles.py`, and `schema_info.py` (`"particlegan:unified_v17"`), with CPU, 2-rank replicated, pullback, and bit-exact checkpoint/resume tests.
 

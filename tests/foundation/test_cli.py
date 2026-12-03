@@ -379,12 +379,12 @@ def test_check_reexec_schema_interpreter_and_worktree(tmp_path, monkeypatch):
 
     needs_pg08, py_pg08, srcs_pg08, _ = _check_reexec({"env": "pg08"}, synth_ws)
     assert needs_pg08 is True
-    assert "particlegan08-env/bin/python" in py_pg08
+    assert "particlegan08-env/bin/python" in Path(py_pg08).as_posix()
     assert srcs_pg08 == []
 
     needs_pg07, py_pg07, srcs_pg07, _ = _check_reexec({"env": "pg07"}, synth_ws)
     assert needs_pg07 is True
-    assert "particlegan07-env/bin/python" in py_pg07
+    assert "particlegan07-env/bin/python" in Path(py_pg07).as_posix()
     assert any("develop-pg07-lazy16" in s for s in srcs_pg07)
 
 

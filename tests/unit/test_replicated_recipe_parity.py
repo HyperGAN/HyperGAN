@@ -656,9 +656,9 @@ def _unified_v16_image_worker(rank, world_size, config_dict, full_batches, share
 
 
 def test_replicated_unified_v16_image_replica_agreement(tmp_path):
-    """2-rank unified_v16 (default preset) on 4D images maintains exact replica agreement."""
+    """2-rank explicit unified_v16 on 4D images maintains exact replica agreement."""
     config = {
-        "defaults": "particlegan",
+        "defaults": "particlegan:unified_v16",
         "training": {
             "steps": 3,
             "batch_size": 8,
@@ -755,9 +755,9 @@ def _unified_v17_image_worker(rank, world_size, config_dict, full_batches, share
 
 
 def test_replicated_unified_v17_image_replica_agreement(tmp_path):
-    """2-rank unified_v17 on 4D images maintains exact replica agreement."""
+    """2-rank unified_v17 (default preset) on 4D images maintains exact replica agreement."""
     config = {
-        "defaults": "particlegan:unified_v17",
+        "defaults": "particlegan",
         "training": {
             "steps": 3,
             "batch_size": 8,

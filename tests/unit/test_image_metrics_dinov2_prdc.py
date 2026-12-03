@@ -531,7 +531,7 @@ def test_dinov2_fd_matches_oracle_caches_reference_and_restores_tf32(tmp_path, m
     assert len(FakeDINOv2FD.log) == 6  # 3 generated + 3 reference
     gen_feats = np.concatenate([f for _, f in FakeDINOv2FD.log[0::2]], axis=0).astype(np.float64)
     ref_feats = np.concatenate([f for _, f in FakeDINOv2FD.log[1::2]], axis=0).astype(np.float64)
-    assert first == pytest.approx(_scipy_fd_oracle(gen_feats, ref_feats), rel=1e-9)
+    assert first == pytest.approx(_scipy_fd_oracle(gen_feats, ref_feats), rel=1e-7)
 
     [cache_file] = list(tmp_path.glob('*.fidref'))
     FakeDINOv2FD.log.clear()

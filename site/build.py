@@ -864,7 +864,7 @@ def build_site(
         page_title=f"HyperGAN v{meta['version']} — Train generative models. Follow their progress. Export the result.",
         page_description=(
             "HyperGAN trains generative models from declarative hypergan-model/1 TOML files "
-            "using HNDL networks, ParticleGAN (axiom), a real-time Web Observatory, and standalone export."
+            "using HNDL networks, ParticleGAN (unified_v17), a real-time Web Observatory, and standalone export."
         ),
         active_nav="home",
         extra={

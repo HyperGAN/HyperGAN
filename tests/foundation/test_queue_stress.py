@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -532,15 +533,18 @@ def test_systemd_install_service_syntax_and_validation(tmp_path):
         assert svc.get("RestartSec") == "10"
         assert "PYTHONUNBUFFERED=1" in svc.get("Environment", "")
 
-        working_dir = Path(svc.get("WorkingDirectory"))
+        raw_working_dir = svc.get("WorkingDirectory", "")
+        unquoted_wd = shlex.split(raw_working_dir, posix=True)[0].replace("%%", "%").replace("$$", "$")
+        working_dir = Path(unquoted_wd)
         assert working_dir.is_absolute()
         assert working_dir.exists()
 
-        exec_start = svc.get("ExecStart")
-        assert sys.executable in exec_start
-        assert "-m hypergan queue run" in exec_start
+        exec_start = svc.get("ExecStart", "")
+        exec_tokens = [tok.replace("%%", "%").replace("$$", "$") for tok in shlex.split(exec_start, posix=True)]
+        assert exec_tokens[0] == sys.executable
+        assert exec_tokens[1:5] == ["-m", "hypergan", "queue", "run"]
         if sc["devices"]:
-            assert f"--devices {sc['devices']}" in exec_start
+            assert ["--devices", sc["devices"]] == exec_tokens[5:7]
 
         # Validate with systemd-analyze verify if present
         if systemd_analyze_bin:

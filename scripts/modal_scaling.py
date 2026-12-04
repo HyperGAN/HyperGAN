@@ -36,7 +36,7 @@ if modal.is_local():
     )
     image = (modal.Image.debian_slim(python_version='3.12')
              .apt_install('git')
-             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.12.0,<1',
+             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.15.0,<1',
                           PARTICLEGAN_SOURCE, 'foldlitedb>=0.5.2,<0.6')
              .add_local_file(wheel, remote_path=f'/opt/wheels/{wheel.name}', copy=True)
              .run_commands(f'python -m pip install --no-deps /opt/wheels/{wheel.name}')

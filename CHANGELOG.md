@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Upgrade HNDL to `0.15.0` (`pyproject.toml`, `.github/workflows/pages.yml`, `scripts/`, `src/hypergan/hndl_networks.py`, `docs/`, `llms.txt`, `tests/reference/test_hndl_networks.py`).**
+  - Upgraded the HNDL dependency bound from `hndl>=0.12.0,<1` to `hndl>=0.15.0,<1` across `pyproject.toml` (`train` and `all` extras), GitHub Pages docs CI, Colab/Modal benchmark scripts, deployment/reference documentation, and `llms.txt`.
+  - Verified byte-exact `state_dict` key/shape/dtype and `semantic_digest` compatibility for existing architectures, updated `docs/hndl-reference.md` for HNDL `0.14.0`–`0.15.0` capabilities (`def` macro defaults & `name=` scoping, tuple-unpacking loops, bound loop counts, scalar arithmetic, `learned_scale(per_channel=True)`, `spatial_attention(scaled=True)`, `parameter_roles()` / `initialize_weights()`, and float32-QR half-precision `orthogonal` init), and added CPU integration tests in `tests/reference/test_hndl_networks.py`.
+
 - **Wire `unified_v17` scalar gain geometries (`collect_scalar_geometries`) for modern residual/attention critics (`training.py`, `tests/cuda/test_training_precision_cuda.py`).**
   - Populated `_scalar_geometries` on both generator and critic `UnifiedV17Optimizer` instances when available in ParticleGAN (`>=0.16.0` / `e604cd4db+`), pairing cleanly with ParticleGAN's exact attention `fwAD` and FP32 BF16 critic readout guard; added a CUDA BF16 regression test verifying zero secant fallback on HNDL `spatial_attention` + `learned_scale`.
 

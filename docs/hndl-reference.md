@@ -69,7 +69,7 @@ Tensor math and learned affine transformations.
 20. **`broadcast_mul(a, b)`**: Multiplication broadcasting singleton dimensions.
 21. **`clamp(min=None, max=None)`**: Clamps tensor values within $[min, max]$.
 22. **`constant(value, shape)`**: Emits a constant scalar or tensor literal.
-23. **`learned_scale(init=1.0)`**: Learnable scalar or channel-wise multiplier parameter.
+23. **`learned_scale(per_channel=False, init_value=0.0)`**: Multiply a tensor by a learned scalar or per-channel gain.
 24. **`matmul(a, b)`**: Matrix multiplication over final two dimensions.
 25. **`scale(factor)`**: Fixed scalar multiplication.
 
@@ -174,7 +174,7 @@ Spatial sampling, pooling, and coordinates.
 79. **`grid_sample(grid, mode='bilinear', padding_mode='zeros')`**: Samples 2D input at grid locations.
 80. **`max_pool(kernel_size=2, stride=2, padding=0)`**: Spatial 2D maximum pooling.
 81. **`pixel_shuffle(upscale_factor=2)`**: Sub-pixel convolution rearranging $(B, C \cdot r^2, H, W) \to (B, C, H \cdot r, W \cdot r)$.
-82. **`spatial_attention(kernel_size=7)`**: Inter-spatial attention feature modulation.
+82. **`spatial_attention(reduction=8, scaled=False)`**: SAGAN self-attention over every position of a $[B, C, H, W]$ feature map, with optional $1/\sqrt{C / \text{reduction}}$ dot-product scaling.
 83. **`upsample(scale_factor=2, mode='nearest')`**: Spatial upsampling (nearest, bilinear, bicubic).
 
 ### 2.12 Vision Architecture Blocks (2)
@@ -260,7 +260,7 @@ shape_literal   = "[" ( "'B'" | IDENTIFIER | INTEGER ) { "," ( IDENTIFIER | INTE
 list_literal    = "[" [ expr { "," expr } ] "]" ;
 ```
 
-Bounded loops (`for _ in range(N):`) are statically unrolled during AST compilation, suffixing operator node identifiers (`block_0`, `block_1`) to generate deterministic PyTorch module graphs.
+Bounded loops (`for _ in range(N):`, bound integer `for _ in range(n):`, and tuple-unpacking loops such as `for c, k in ((64, 3), (128, 3)):`), non-recursive `def` macros (with literal/constant defaults and `name=` scope prefixes), and allowlisted scalar arithmetic (`+`, `-`, `*`, `//`, `/`) are statically expanded and folded during AST compilation, suffixing operator node identifiers (`block_0`, `block_1`) to generate deterministic PyTorch module graphs. Compiled `GraphModule` instances also expose semantic parameter roles (`hndl.parameter_roles(model)` / `model.named_parameter_roles()`) and role-aware initialization (`model.initialize_weights(...)`, including float32-QR `orthogonal` support in `float16`/`bfloat16`).
 
 ### 4.2 Symbolic Dimension Tracking & Shape Propagation
 

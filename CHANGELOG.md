@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add `unified_v17` whitepaper benchmark suite configs (`benchmarks/whitepaper/`).**
+  - Added 7 reproducible `particlegan:unified_v17` benchmark configs pairing byte-identical HNDL graphs against the existing `unified_v12` and `Adam + R1` whitepaper baselines (`cifar10-dcgan-bn-v17.toml`, `cifar10-resnet-scratch-v17.toml`, `cifar10-transgan-scratch-v17.toml`, `ffhq64-resnet-v17.toml`) alongside the local zero-norm plain-ReLU DCGAN (`cifar10-dcgan-nonorm-relu-v17.toml`) and gauge-free ConvNeXt + SAGAN scaling pair (`cifar10-convnext-sagan-4m-v17.toml` at 4.5M params and `cifar10-convnext-sagan-36m-v17.toml` at 36.3M R3GAN Config E scale).
+
 - **Upgrade HNDL to `0.15.0` (`pyproject.toml`, `.github/workflows/pages.yml`, `scripts/`, `src/hypergan/hndl_networks.py`, `docs/`, `llms.txt`, `tests/reference/test_hndl_networks.py`).**
   - Upgraded the HNDL dependency bound from `hndl>=0.12.0,<1` to `hndl>=0.15.0,<1` across `pyproject.toml` (`train` and `all` extras), GitHub Pages docs CI, Colab/Modal benchmark scripts, deployment/reference documentation, and `llms.txt`.
   - Verified byte-exact `state_dict` key/shape/dtype and `semantic_digest` compatibility for existing architectures, updated `docs/hndl-reference.md` for HNDL `0.14.0`–`0.15.0` capabilities (`def` macro defaults & `name=` scoping, tuple-unpacking loops, bound loop counts, scalar arithmetic, `learned_scale(per_channel=True)`, `spatial_attention(scaled=True)`, `parameter_roles()` / `initialize_weights()`, and float32-QR half-precision `orthogonal` init), and added CPU integration tests in `tests/reference/test_hndl_networks.py`.

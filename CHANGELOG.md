@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Wire `unified_v17` scalar gain geometries (`collect_scalar_geometries`) for modern residual/attention critics (`training.py`, `tests/cuda/test_training_precision_cuda.py`).**
+  - Populated `_scalar_geometries` on both generator and critic `UnifiedV17Optimizer` instances when available in ParticleGAN (`>=0.16.0` / `e604cd4db+`), pairing cleanly with ParticleGAN's exact attention `fwAD` and FP32 BF16 critic readout guard; added a CUDA BF16 regression test verifying zero secant fallback on HNDL `spatial_attention` + `learned_scale`.
+
 - **Raise replicated worker identity/frame bounds for large HNDL graphs & ParticleGAN 0.16 (`replicated_worker.py`, `cpu_worker_service.py`, `bounded_observer.py`).**
   - Raised `replicated_worker.MAX_INFORMATION_BYTES` (`40 KiB -> 192 KiB`) and `cpu_worker_service.MAX_FRAME_BYTES` (`64 KiB -> 256 KiB`) while keeping `bounded_observer.MAX_EVENT_BYTES` explicitly capped at `64 KiB`, so multi-stage HNDL architectures (e.g., deep ConvNeXt-V2 + SAGAN) with ParticleGAN's 230-module `implementation_files()` digest table do not exceed the distributed startup identity frame limit.
 

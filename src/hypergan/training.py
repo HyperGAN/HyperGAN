@@ -515,13 +515,18 @@ class ReferenceTrainer:
             bind_thermal_source(record, loss, self.spread if primary else None)
         elif formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
             record_probe = None
+            collect_scalar_geometries = None
             if formulation == 'unified_v17':
                 import particlegan._unified_v17 as v17
                 bind = v17.bind_unified_v17_record
                 collect_conv_layouts = v17.collect_conv_layouts
+                collect_scalar_geometries = getattr(v17, 'collect_scalar_geometries', None)
                 record_probe = getattr(v17, 'record_unified_v17_generator_probe', None)
                 attrs = ('_unified_v17_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
-                v17._attach_unified_v17_critic_hook(getattr(optimizer, 'critic', None), record)
+                critic_mod = getattr(optimizer, 'critic', None)
+                v17._attach_unified_v17_critic_hook(critic_mod, record)
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
             elif formulation == 'unified_v16':
                 import particlegan._unified_v16 as v16
                 bind = v16.bind_unified_v16_record
@@ -564,6 +569,8 @@ class ReferenceTrainer:
             if primary and formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
                 if hasattr(self.opt_g, '_conv_layouts'):
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
+                if collect_scalar_geometries is not None and hasattr(self.opt_g, '_scalar_geometries'):
+                    self.opt_g._scalar_geometries.update(collect_scalar_geometries(self._generator_layout_modules))
                 self._bind_generator_probe(record, record_probe=record_probe)
         elif formulation == 'axiom':
             from particlegan.axiom import (

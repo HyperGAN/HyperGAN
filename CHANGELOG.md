@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add automatic `colab exec` fallback transport to Google Colab benchmark orchestrator (`scripts/colab_bench.py`, `tests/unit/test_colab_bench.py`).**
+  - Added `--transport {auto,ssh,exec}` (default `auto`) so `scripts/colab_bench.py` transparently falls back to official `colab exec` Jupyter kernel execution with exact subprocess exit-code propagation whenever Google Colab's `/colab/ssh` endpoint returns HTTP 403/404, preserving full streaming logs, detached training, periodic sync, and hard OS process-group timeouts.
+
 - **Add `unified_v17` whitepaper benchmark suite configs (`benchmarks/whitepaper/`).**
   - Added 7 reproducible `particlegan:unified_v17` benchmark configs pairing byte-identical HNDL graphs against the existing `unified_v12` and `Adam + R1` whitepaper baselines (`cifar10-dcgan-bn-v17.toml`, `cifar10-resnet-scratch-v17.toml`, `cifar10-transgan-scratch-v17.toml`, `ffhq64-resnet-v17.toml`) alongside the local zero-norm plain-ReLU DCGAN (`cifar10-dcgan-nonorm-relu-v17.toml`) and gauge-free ConvNeXt + SAGAN scaling pair (`cifar10-convnext-sagan-4m-v17.toml` at 4.5M params and `cifar10-convnext-sagan-36m-v17.toml` at 36.3M R3GAN Config E scale).
 

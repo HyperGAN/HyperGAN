@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import hashlib
 import json
 import math
@@ -213,6 +214,72 @@ _COLAB_DISCONNECT_MARKERS: tuple[str, ...] = (
     "unexpected eof",
     "kex_exchange_identification",
 )
+
+_EXEC_RC_MARKER = "__COLAB_EXEC_RC__:"
+
+
+def _is_ssh_forbidden(rc: int, output: str = "") -> bool:
+    """Return True when `colab ssh` is refused by Colab's runtime proxy (HTTP 403/404)."""
+    if rc == 0:
+        return False
+    low = (output or "").lower()
+    return (
+        "http 403" in low
+        or "forbidden (http 403)" in low
+        or "http 404" in low
+        or "does not expose the /colab/ssh endpoint" in low
+    )
+
+
+def _build_exec_wrapper_python(remote_argv: list[str]) -> str:
+    """Build a Jupyter-kernel Python wrapper that executes `remote_argv`, streams output, and emits its exit code."""
+    payload = base64.b64encode(json.dumps(remote_argv).encode("utf-8")).decode("ascii")
+    return (
+        "import base64, json, subprocess, sys\n"
+        f"_argv = json.loads(base64.b64decode({payload!r}).decode('utf-8'))\n"
+        "_proc = subprocess.Popen(\n"
+        "    _argv,\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.PIPE,\n"
+        "    stderr=subprocess.STDOUT,\n"
+        "    text=True,\n"
+        "    bufsize=1,\n"
+        "    errors='replace',\n"
+        ")\n"
+        "assert _proc.stdout is not None\n"
+        "for _line in _proc.stdout:\n"
+        "    sys.stdout.write(_line)\n"
+        "    sys.stdout.flush()\n"
+        "_rc = _proc.wait()\n"
+        f"sys.stdout.write(f'\\n{_EXEC_RC_MARKER}{{_rc}}\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+
+
+def _parse_exec_wrapper_output(exec_rc: int, raw_output: str) -> tuple[int, str]:
+    """Extract the remote subprocess exit code from `_build_exec_wrapper_python` output."""
+    lines = raw_output.splitlines()
+    found_rc: int | None = None
+    kept: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(_EXEC_RC_MARKER):
+            tail = stripped[len(_EXEC_RC_MARKER) :].strip()
+            try:
+                found_rc = int(tail)
+                continue
+            except ValueError:
+                pass
+        kept.append(line)
+    # Trim a single synthetic trailing blank line inserted before the marker when present.
+    if found_rc is not None and kept and kept[-1] == "":
+        kept.pop()
+    cleaned = "\n".join(kept) + ("\n" if raw_output.endswith("\n") and kept else "")
+    if exec_rc != 0:
+        return exec_rc, cleaned
+    if found_rc is None:
+        return 1, cleaned
+    return found_rc, cleaned
 
 
 def _is_colab_disconnect(rc: int, output: str = "") -> bool:
@@ -1654,6 +1721,7 @@ class ColabBenchWorker:
         foldlitedb_spec: str = DEFAULT_FOLDLITEDB_SPEC,
         safetensors_spec: str = DEFAULT_SAFETENSORS_SPEC,
         drive_dir: str | None = None,
+        transport: str = "auto",
         registry: ActiveSessionRegistry | None = None,
     ) -> None:
         self.worker_name = sanitize_name(worker_name, max_len=48)
@@ -1677,6 +1745,11 @@ class ColabBenchWorker:
         self.foldlitedb_spec = foldlitedb_spec
         self.safetensors_spec = safetensors_spec
         self.drive_dir = drive_dir
+        norm_transport = str(transport or "auto").strip().lower()
+        if norm_transport not in ("auto", "ssh", "exec"):
+            raise ValueError(f"Unsupported Colab command transport {transport!r}; choose from auto, ssh, exec")
+        self.transport = norm_transport
+        self._use_exec_transport = norm_transport == "exec"
         self.registry = registry or _GLOBAL_REGISTRY
         self.cfg = self.batch_dir / f"{self.worker_name}.colab.json"
         self.log = self.batch_dir / f"{self.worker_name}.log"
@@ -1695,6 +1768,27 @@ class ColabBenchWorker:
             fh.write(line)
         print(line, end="", flush=True)
 
+    def _run_remote_via_exec(
+        self,
+        remote_argv: list[str],
+        *,
+        timeout: float,
+        capture: bool = False,
+        allow_shutdown_cancel: bool = True,
+    ) -> tuple[int, str]:
+        cancel_ev = _SHUTDOWN_EVENT if allow_shutdown_cancel else None
+        wrapper_py = _build_exec_wrapper_python(remote_argv)
+        exec_rc, raw_out = run_with_hard_timeout(
+            [self.colab_bin, "--config", str(self.cfg), "exec", "-s", self.worker_name, "--timeout", "0"],
+            timeout_seconds=timeout,
+            stdin_text=wrapper_py,
+            log_file=self.log,
+            capture=True,
+            cancel_event=cancel_ev,
+        )
+        rc, cleaned = _parse_exec_wrapper_output(exec_rc, raw_out)
+        return rc, (cleaned if capture else "")
+
     def _colab(
         self,
         args: list[str],
@@ -1704,6 +1798,40 @@ class ColabBenchWorker:
         capture: bool = False,
         allow_shutdown_cancel: bool = True,
     ) -> tuple[int, str]:
+        if args and args[0] == "ssh" and "--" in args and stdin_text is None:
+            sep_idx = args.index("--")
+            remote_argv = args[sep_idx + 1 :]
+            if remote_argv:
+                if self._use_exec_transport:
+                    return self._run_remote_via_exec(
+                        remote_argv,
+                        timeout=timeout,
+                        capture=capture,
+                        allow_shutdown_cancel=allow_shutdown_cancel,
+                    )
+                if self.transport == "auto":
+                    cancel_ev = _SHUTDOWN_EVENT if allow_shutdown_cancel else None
+                    rc, out = run_with_hard_timeout(
+                        [self.colab_bin, "--config", str(self.cfg), *args],
+                        timeout_seconds=timeout,
+                        stdin_text=None,
+                        log_file=self.log,
+                        capture=True,
+                        cancel_event=cancel_ev,
+                    )
+                    if _is_ssh_forbidden(rc, out):
+                        self._log(
+                            "Colab SSH endpoint returned HTTP 403/404; switching worker transport "
+                            "to official `colab exec` kernel execution."
+                        )
+                        self._use_exec_transport = True
+                        return self._run_remote_via_exec(
+                            remote_argv,
+                            timeout=timeout,
+                            capture=capture,
+                            allow_shutdown_cancel=allow_shutdown_cancel,
+                        )
+                    return rc, (out if capture else "")
         cancel_ev = _SHUTDOWN_EVENT if (allow_shutdown_cancel and (not args or args[0] != "stop")) else None
         return run_with_hard_timeout(
             [self.colab_bin, "--config", str(self.cfg), *args],
@@ -3203,6 +3331,7 @@ def execute_benchmark_jobs(
     foldlitedb_spec: str = DEFAULT_FOLDLITEDB_SPEC,
     safetensors_spec: str = DEFAULT_SAFETENSORS_SPEC,
     drive_dir: str | None = None,
+    transport: str = "auto",
 ) -> dict[str, Any]:
     """Schedule and execute benchmark jobs across up to `max_workers` warm Colab GPU VMs."""
     validate_worker_count(workers, max_workers=max_workers, allow_over_cap=allow_over_cap)
@@ -3339,6 +3468,7 @@ def execute_benchmark_jobs(
                 foldlitedb_spec=foldlitedb_spec,
                 safetensors_spec=safetensors_spec,
                 drive_dir=drive_dir,
+                transport=transport,
             )
             need_reprovision = False
             try:
@@ -3574,6 +3704,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         foldlitedb_spec=args.foldlitedb_spec,
         safetensors_spec=args.safetensors_spec,
         drive_dir=args.drive_dir,
+        transport=args.transport,
     )
     print(json.dumps(summary, indent=2))
     if args.dry_run or summary.get("status") in ("complete", "already_completed"):
@@ -3630,6 +3761,7 @@ def execute_eval_bundles(
     torch_fidelity_spec: str = DEFAULT_TORCH_FIDELITY_SPEC,
     foldlitedb_spec: str = DEFAULT_FOLDLITEDB_SPEC,
     safetensors_spec: str = DEFAULT_SAFETENSORS_SPEC,
+    transport: str = "auto",
 ) -> dict[str, Any]:
     """Run one or more snapshot metric suites over local EMA bundles on a single Colab GPU VM."""
     repo_root = Path(repo_root).resolve()
@@ -3663,6 +3795,7 @@ def execute_eval_bundles(
         torch_fidelity_spec=torch_fidelity_spec,
         foldlitedb_spec=foldlitedb_spec,
         safetensors_spec=safetensors_spec,
+        transport=transport,
     )
     try:
         if _shutdown_requested():
@@ -3782,6 +3915,7 @@ def cmd_eval_bundles(args: argparse.Namespace) -> int:
         torch_fidelity_spec=args.torch_fidelity_spec,
         foldlitedb_spec=args.foldlitedb_spec,
         safetensors_spec=args.safetensors_spec,
+        transport=args.transport,
     )
     print(json.dumps(summary, indent=2))
     receipts = summary.get("receipts") or []
@@ -3996,6 +4130,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--torch-fidelity-spec", default=DEFAULT_TORCH_FIDELITY_SPEC)
         sp.add_argument("--foldlitedb-spec", default=DEFAULT_FOLDLITEDB_SPEC)
         sp.add_argument("--safetensors-spec", default=DEFAULT_SAFETENSORS_SPEC)
+        sp.add_argument(
+            "--transport",
+            choices=("auto", "ssh", "exec"),
+            default="auto",
+            help="Remote command transport: auto (try ssh, fall back to colab exec on HTTP 403/404), ssh, or exec",
+        )
 
     rn = sub.add_parser("run", help="Run one benchmark config or a JSON/TOML job manifest across warm Colab GPU VMs")
     rn.add_argument("--config", default=None, help="Single HyperGAN TOML model file or packaged model name")

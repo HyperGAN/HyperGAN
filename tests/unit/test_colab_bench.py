@@ -2334,3 +2334,93 @@ def test_edge_cases_particlegan_spec_bundle_collision_nan_re_and_sessions_parser
         ]
     )
     assert cb.parse_colab_sessions_output(table_out) == ["hg-l4-w1", "hg-a100-w2", "orphan-vm"]
+
+
+def test_exec_wrapper_roundtrip_and_exit_code_parsing():
+    """Verify `_build_exec_wrapper_python` executes commands cleanly and `_parse_exec_wrapper_output` preserves exit codes."""
+    import subprocess
+
+    ok_script = cb._build_exec_wrapper_python(["bash", "-lc", "echo line1; echo line2"])
+    proc_ok = subprocess.run([sys.executable, "-c", ok_script], capture_output=True, text=True, check=True)
+    rc_ok, out_ok = cb._parse_exec_wrapper_output(proc_ok.returncode, proc_ok.stdout)
+    assert rc_ok == 0
+    assert out_ok.strip().splitlines() == ["line1", "line2"]
+    assert cb._EXEC_RC_MARKER not in out_ok
+
+    fail_script = cb._build_exec_wrapper_python(["bash", "-lc", "echo boom >&2; exit 7"])
+    proc_fail = subprocess.run([sys.executable, "-c", fail_script], capture_output=True, text=True, check=True)
+    rc_fail, out_fail = cb._parse_exec_wrapper_output(proc_fail.returncode, proc_fail.stdout)
+    assert rc_fail == 7
+    assert "boom" in out_fail
+
+    rc_missing, _ = cb._parse_exec_wrapper_output(0, "no marker emitted\n")
+    assert rc_missing == 1
+    rc_transport_err, _ = cb._parse_exec_wrapper_output(124, "timed out\n")
+    assert rc_transport_err == 124
+
+
+def test_colab_worker_auto_transport_falls_back_to_exec_on_ssh_403(tmp_path, monkeypatch):
+    """When `colab ssh` returns HTTP 403/404 in `auto` mode, ColabBenchWorker switches permanently to `colab exec`."""
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_run(cmd, *, timeout_seconds, stdin_text=None, log_file=None, capture=False, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        calls.append((subcmd, stdin_text))
+        if subcmd == "ssh":
+            return 255, "[colab] Forbidden (HTTP 403): the server refused this request\n"
+        if subcmd == "exec":
+            return 0, f"HELLO_FROM_EXEC\n\n{cb._EXEC_RC_MARKER}0\n"
+        return 0, ""
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_run)
+    worker = cb.ColabBenchWorker(
+        worker_name="hg-test-w1",
+        gpu="A100",
+        batch_dir=tmp_path / "batch",
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        repo_url=cb.DEFAULT_REPO_URL,
+        source_sync={"mode": "git", "ref": "develop", "sha": "abc123"},
+        transport="auto",
+    )
+
+    rc1, out1 = worker._colab(["ssh", "-s", "hg-test-w1", "--", "bash", "-lc", "echo hi"], timeout=30, capture=True)
+    assert rc1 == 0
+    assert out1.strip() == "HELLO_FROM_EXEC"
+    assert worker._use_exec_transport is True
+    assert [c[0] for c in calls] == ["ssh", "exec"]
+
+    # Subsequent calls skip SSH entirely and go straight to `colab exec`.
+    rc2, out2 = worker._colab(["ssh", "-s", "hg-test-w1", "--", "bash", "-lc", "echo hi2"], timeout=30, capture=True)
+    assert rc2 == 0
+    assert out2.strip() == "HELLO_FROM_EXEC"
+    assert [c[0] for c in calls] == ["ssh", "exec", "exec"]
+
+
+def test_colab_worker_explicit_exec_transport_skips_ssh(tmp_path, monkeypatch):
+    """`transport='exec'` routes remote commands directly through `colab exec` without probing `colab ssh`."""
+    calls: list[str] = []
+
+    def fake_run(cmd, *, timeout_seconds, stdin_text=None, log_file=None, capture=False, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        calls.append(subcmd)
+        assert subcmd == "exec"
+        assert stdin_text is not None and "_EXEC_RC_MARKER" not in stdin_text
+        assert cb._EXEC_RC_MARKER in stdin_text
+        return 0, f"DETACHED_RUNNING\n\n{cb._EXEC_RC_MARKER}0\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_run)
+    worker = cb.ColabBenchWorker(
+        worker_name="hg-test-exec",
+        gpu="A100",
+        batch_dir=tmp_path / "batch",
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        repo_url=cb.DEFAULT_REPO_URL,
+        source_sync={"mode": "git", "ref": "develop", "sha": "abc123"},
+        transport="exec",
+    )
+    rc, out = worker._colab(["ssh", "-s", "hg-test-exec", "--", "bash", "-lc", "echo ok"], timeout=30, capture=True)
+    assert rc == 0
+    assert out.strip() == "DETACHED_RUNNING"
+    assert calls == ["exec"]

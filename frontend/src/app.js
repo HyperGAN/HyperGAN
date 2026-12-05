@@ -313,6 +313,11 @@ const fmt = (value) =>
     : Number(value).toLocaleString(undefined, { maximumSignificantDigits: 6 });
 const fmtInt = (value) =>
   !Number.isFinite(value) ? "—" : Math.trunc(value).toLocaleString();
+function formatFlops(value) {
+  const units = ["FLOPs", "kFLOPs", "MFLOPs", "GFLOPs", "TFLOPs", "PFLOPs", "EFLOPs", "ZFLOPs", "YFLOPs"];
+  const index = value > 0 ? Math.min(units.length - 1, Math.floor(Math.log10(value) / 3)) : 0;
+  return `${Number((value / 1000 ** index).toPrecision(3))} ${units[index]}`;
+}
 // Headline counters stay a fixed width: exact below 100k, compact above it.
 const count = (value) =>
   !Number.isFinite(value)
@@ -585,6 +590,13 @@ function updateRun(run) {
 
   // 6. Time training
   $("training-time").textContent = duration(run.training_seconds);
+
+  const flops = run.estimated_training_flops;
+  const hasFlops = Number.isInteger(flops) && flops >= 0;
+  $("training-flops").textContent = hasFlops ? formatFlops(flops) : "—";
+  $("training-flops").title = hasFlops
+    ? "Across all ranks and attempts, including replayed updates. Samples supported PyTorch operations on the first two updates and every 257 updates thereafter."
+    : "No estimate recorded";
 
   // 7. Durable checkpoint + FoldliteDB metric projection consistency
   const durable = Number.isFinite(run.last_durable_step)

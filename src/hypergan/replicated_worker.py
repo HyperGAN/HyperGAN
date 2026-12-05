@@ -25,6 +25,7 @@ from .config import resolve_config
 from .distributed_checkpoints import (distributed_checkpoint_identity, distributed_runtime_info,
     prepare_distributed_checkpoint, restore_distributed_checkpoint)
 from .distributed_training import ReplicatedTrainer
+from .training_flops import TrainingFlopEstimate
 from .training import _recovery_contract, source_info
 from .replicated_execution import MAX_SAMPLE_COUNT
 
@@ -90,7 +91,7 @@ def create_worker(rank, world_size, config, execution, context):
     if execution.get('nodes', 1) > 1:
         context = _node_0_context(trainer, context)
     state = {'rank': rank, 'trainer': trainer, 'batch': None, 'context': context, 'execution': execution,
-             'follower': execution.get('node_rank', 0) > 0}
+             'follower': execution.get('node_rank', 0) > 0, 'flops': TrainingFlopEstimate()}
     _maybe_record_model(state)
     return state
 
@@ -166,8 +167,8 @@ def handle_command(state, operation, payload):
         ranks_per_node = getattr(trainer, 'ranks_per_node', trainer.world_size)
         return {**_ready(state), 'identity_sha256': digest, **({'information': info} if trainer.rank % ranks_per_node == 0 else {})}
     if operation == 'update':
-        metrics, state['batch'] = trainer.update()
-        return {**_ready(state), 'metrics': metrics}
+        metrics, state['batch'] = state['flops'].update(trainer)
+        return {**_ready(state), 'metrics': metrics, 'estimated_flops': state['flops'].per_update}
     if operation == 'restore':
         path, info, state['batch'], restore_warnings = restore_distributed_checkpoint(
             context['run_dir'],

@@ -30,7 +30,16 @@ EXPECTED_PAIRS = [
     ("cifar10-transgan-scratch-v12.toml", "cifar10-transgan-scratch-adam.toml"),
     ("ffhq64-resnet-v12.toml", "ffhq64-resnet-adam.toml"),
 ]
-ALL_EXPECTED_FILES = sorted(name for pair in EXPECTED_PAIRS for name in pair)
+PAIRED_FILES = sorted(name for pair in EXPECTED_PAIRS for name in pair)
+V17_FILES = [
+    "cifar10-convnext-sagan-36m-v17.toml",
+    "cifar10-convnext-sagan-4m-v17.toml",
+    "cifar10-dcgan-bn-v17.toml",
+    "cifar10-dcgan-nonorm-relu-v17.toml",
+    "cifar10-resnet-scratch-v17.toml",
+    "cifar10-transgan-scratch-v17.toml",
+    "ffhq64-resnet-v17.toml",
+]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
     "lr",
@@ -72,10 +81,10 @@ def _load_prep_module():
 
 def test_expected_whitepaper_config_inventory():
     actual = sorted(p.name for p in BENCH_DIR.glob("*.toml"))
-    assert actual == ALL_EXPECTED_FILES
+    assert actual == sorted(PAIRED_FILES + V17_FILES)
 
 
-@pytest.mark.parametrize("filename", ALL_EXPECTED_FILES)
+@pytest.mark.parametrize("filename", PAIRED_FILES)
 def test_whitepaper_config_validates_and_uses_pure_hndl(filename: str):
     path = BENCH_DIR / filename
     resolved = load_config(path)

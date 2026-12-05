@@ -806,7 +806,7 @@ class ObservationService:
                   'total_steps', 'last_durable_step', 'seconds', 'metrics_catalog',
                   'observation_sha256', 'checkpoint_every', 'preview_every', 'stop_reason', 'possible_lost_steps',
                   'evaluation_schedule', 'training_seconds', 'steps_per_second', 'samples_seen',
-                  'global_batch_size', 'hostname', 'remote', 'metric_cadence')
+                  'global_batch_size', 'hostname', 'remote', 'metric_cadence', 'estimated_training_flops')
         result = {key: self.manifest[key] for key in fields if key in self.manifest}
         cfg = self.manifest.get('config') if isinstance(self.manifest.get('config'), dict) else {}
         result['name'] = (

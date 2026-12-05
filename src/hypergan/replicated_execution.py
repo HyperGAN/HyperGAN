@@ -376,7 +376,7 @@ class ReplicatedExecution:
             validate_update_scalars(metrics, len(self.config['objectives']))
             self.step += 1
             self._inference_available = results[0]['inference_available']
-            return CompletedUpdate(step=self.step, metrics=metrics)
+            return CompletedUpdate(step=self.step, metrics=metrics, estimated_flops=results[0].get('estimated_flops'))
         except BaseException as error:
             self._fail(error)
 

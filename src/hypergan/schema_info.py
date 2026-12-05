@@ -28,7 +28,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
         "defaults": {
             "type": "string",
             "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
-            "choices": ["particlegan", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
+            "choices": ["particlegan", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
             "default": "hypergan",
         },
         "extends": {

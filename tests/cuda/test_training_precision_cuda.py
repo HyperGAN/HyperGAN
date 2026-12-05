@@ -569,17 +569,24 @@ def test_bf16_detached_real_score_preserves_axiom_transport_capture():
     assert len(transport_32) == 2, f"expected 2 32x32 AxiomTransportLoss calls, got {len(transport_32)}"
 
 
-def test_unified_v17_bf16_attention_uses_exact_fwad_fp32_readout_and_scalar_geometries():
-    """Verify HyperGAN wires unified_v17 scalar geometries, FP32 readout guard, and exact fwAD on SpatialAttention."""
-    import particlegan._unified_v17 as v17
+@pytest.mark.parametrize("preset", ["particlegan:unified_v17", "particlegan:unified_v18"])
+def test_unified_v17_bf16_attention_uses_exact_fwad_fp32_readout_and_scalar_geometries(preset):
+    """Verify HyperGAN wires unified_v17/v18 scalar geometries, FP32 readout guard, ETC, and exact fwAD on SpatialAttention."""
+    import importlib
 
-    if not hasattr(v17, "collect_scalar_geometries"):
-        pytest.skip("ParticleGAN build does not expose collect_scalar_geometries / attention fwAD")
+    suffix = preset.split(":", 1)[1]
+    try:
+        mod = importlib.import_module(f"particlegan._{suffix}")
+    except ImportError:
+        pytest.skip(f"ParticleGAN build does not expose {suffix}")
+
+    if not hasattr(mod, "collect_scalar_geometries"):
+        pytest.skip(f"ParticleGAN build does not expose collect_scalar_geometries / attention fwAD for {suffix}")
 
     raw = {
         "format": "hypergan-model/1",
-        "name": "bf16-sagan-fwad-test",
-        "defaults": "particlegan:unified_v17",
+        "name": f"bf16-sagan-fwad-{suffix}-test",
+        "defaults": preset,
         "data": {"factory": f"{__name__}:_SyntheticImages", "args": {"channels": 3, "size": 16}},
         "prior": {"kind": "particles", "z_dim": 16, "num_particles": 64},
         "networks": {
@@ -662,8 +669,12 @@ out = linear(h, 1, name="d_score")
 
     reg._eval_fwad_debiased_sq = _spy_fwad
     reg._eval_secant_debiased_sq = _spy_secant
+    phase_before = float(getattr(trainer.opt_d.record, "etc_phase", 0.0))
     for _ in range(3):
         row, _ = trainer.update()
         assert all(math.isfinite(row[k]) for k in ("d_loss", "g_loss", "gradient_penalty"))
     assert fwad_calls > 0 and secant_calls == 0
     assert not getattr(reg, "_fwad_unsupported", set())
+    if suffix == "unified_v18":
+        assert float(trainer.opt_d.record.etc_phase) != phase_before
+        assert trainer.opt_d.record._etc_active is False

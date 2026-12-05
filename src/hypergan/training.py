@@ -513,10 +513,21 @@ class ReferenceTrainer:
         if formulation == 'bispf':
             from particlegan.bispf import bind_thermal_source
             bind_thermal_source(record, loss, self.spread if primary else None)
-        elif formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
+        elif formulation in ('unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
             record_probe = None
             collect_scalar_geometries = None
-            if formulation == 'unified_v17':
+            if formulation == 'unified_v18':
+                import particlegan._unified_v18 as v18
+                bind = v18.bind_unified_v18_record
+                collect_conv_layouts = v18.collect_conv_layouts
+                collect_scalar_geometries = getattr(v18, 'collect_scalar_geometries', None)
+                record_probe = getattr(v18, 'record_unified_v18_generator_probe', None)
+                attrs = ('_unified_v18_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
+                critic_mod = getattr(optimizer, 'critic', None)
+                v18._attach_unified_v18_critic_hook(critic_mod, record)
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
+            elif formulation == 'unified_v17':
                 import particlegan._unified_v17 as v17
                 bind = v17.bind_unified_v17_record
                 collect_conv_layouts = v17.collect_conv_layouts
@@ -566,7 +577,7 @@ class ReferenceTrainer:
                     setattr(self.opt_g, attr, record)
                     if attr != '_t2_record':
                         setattr(self.prior, attr, record)
-            if primary and formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
+            if primary and formulation in ('unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
                 if hasattr(self.opt_g, '_conv_layouts'):
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
                 if collect_scalar_geometries is not None and hasattr(self.opt_g, '_scalar_geometries'):
@@ -614,6 +625,8 @@ class ReferenceTrainer:
             isinstance(m, (torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.dropout._DropoutNd))
             for m in probe_module.modules()
         )
+        probe_module._unified_v18_record = record
+        probe_module._unified_v18_gen_has_bn = has_bn
         probe_module._unified_v17_record = record
         probe_module._unified_v17_gen_has_bn = has_bn
         probe_module._unified_v16_record = record

@@ -1,0 +1,321 @@
+# CIFAR-10 32x32 Scaled Deep ConvNeXt + SAGAN (~36.3M params — R3GAN Config E scale, 1:1 G/D balance)
+# Generator (~18.3M): 4 stages [640, 448, 256, 96], [2, 3, 2, 2] ConvNeXt blocks + SAGAN (8x8, 16x16) + bilinear upsample + 3x3 conv.
+# Discriminator (~18.0M, ZERO spectral norm): 4 stages [96, 256, 448, 640] (with 32x32 high-res stage), [1, 2, 3, 3] ConvNeXt blocks + SAGAN (8x8) + GAP -> LN(affine=False) -> linear(1).
+# Runs on ParticleGAN unified_v18 (3e981891d+, Law 2.4 ETC + Law 4.1 spatial critic capacity control): BF16 + channels_last, exact fwAD through SpatialAttention (0 secant fallback), FP32 critic readout guard, ZERO LR annealing, horizon-free EMA=0.995.
+format = "hypergan-model/1"
+name = "whitepaper/cifar10-convnext-sagan-36m-v18"
+description = "R3GAN-scale (~36.3M, 1:1 G/D) gauge-free Deep ConvNeXt + SAGAN on CIFAR-10 with unified_v18 BF16 exact-fwAD attention, FP32 readout guard, zero spectral norm, zero LR annealing, horizon-free EMA=0.995."
+defaults = "particlegan:unified_v18"
+
+[data]
+builtin = "cifar10"
+args = { root = "~/.hypergan/cache/cifar10", split = "train", sampling = "random", horizontal_flip = true }
+
+[prior]
+kind = "particles"
+z_dim = 128
+num_particles = 16384
+initialization_seed = 2
+
+[networks.generator]
+role = "generator"
+inputs = { z = "latent" }
+input_shape = ["B", 128]
+output_shape = ["B", 3, 32, 32]
+source = """
+# Stem: z(128) -> 640 x 4 x 4
+h = linear(x, 10240, name="g_stem_fc")
+h = reshape(h, 640, 4, 4)
+h = group_norm(h, 1, affine=False, name="g_stem_ln")
+
+# Stage 1 (4x4, C=640): 2x ConvNeXt blocks
+b = conv(h, 640, kernel_size=7, padding=3, groups=640, name="g_s1_b0_dw")
+b = group_norm(b, 1, affine=False, name="g_s1_b0_ln")
+b = conv(b, 2560, kernel_size=1, name="g_s1_b0_pw1")
+b = gelu(b)
+b = conv(b, 640, kernel_size=1, name="g_s1_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 640, kernel_size=7, padding=3, groups=640, name="g_s1_b1_dw")
+b = group_norm(b, 1, affine=False, name="g_s1_b1_ln")
+b = conv(b, 2560, kernel_size=1, name="g_s1_b1_pw1")
+b = gelu(b)
+b = conv(b, 640, kernel_size=1, name="g_s1_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Upsample 4x4 -> 8x8 (640 -> 448) via explicit bilinear + 3x3 conv
+h = upsample(h, 2, mode="bilinear")
+h = conv(h, 448, kernel_size=3, padding=1, name="g_up1_conv")
+
+# Stage 2 (8x8, C=448): ConvNeXt -> SAGAN -> 2x ConvNeXt (core semantic stage)
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="g_s2_b0_dw")
+b = group_norm(b, 1, affine=False, name="g_s2_b0_ln")
+b = conv(b, 1792, kernel_size=1, name="g_s2_b0_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="g_s2_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+h = spatial_attention(h, reduction=4, init={"gamma": 0.35}, trainable={"gamma": False}, name="g_sagan_8")
+
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="g_s2_b1_dw")
+b = group_norm(b, 1, affine=False, name="g_s2_b1_ln")
+b = conv(b, 1792, kernel_size=1, name="g_s2_b1_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="g_s2_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="g_s2_b2_dw")
+b = group_norm(b, 1, affine=False, name="g_s2_b2_ln")
+b = conv(b, 1792, kernel_size=1, name="g_s2_b2_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="g_s2_b2_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Upsample 8x8 -> 16x16 (448 -> 256)
+h = upsample(h, 2, mode="bilinear")
+h = conv(h, 256, kernel_size=3, padding=1, name="g_up2_conv")
+
+# Stage 3 (16x16, C=256): ConvNeXt -> SAGAN -> ConvNeXt
+b = conv(h, 256, kernel_size=7, padding=3, groups=256, name="g_s3_b0_dw")
+b = group_norm(b, 1, affine=False, name="g_s3_b0_ln")
+b = conv(b, 1024, kernel_size=1, name="g_s3_b0_pw1")
+b = gelu(b)
+b = conv(b, 256, kernel_size=1, name="g_s3_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+h = spatial_attention(h, reduction=4, init={"gamma": 0.35}, trainable={"gamma": False}, name="g_sagan_16")
+
+b = conv(h, 256, kernel_size=7, padding=3, groups=256, name="g_s3_b1_dw")
+b = group_norm(b, 1, affine=False, name="g_s3_b1_ln")
+b = conv(b, 1024, kernel_size=1, name="g_s3_b1_pw1")
+b = gelu(b)
+b = conv(b, 256, kernel_size=1, name="g_s3_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Upsample 16x16 -> 32x32 (256 -> 96)
+h = upsample(h, 2, mode="bilinear")
+h = conv(h, 96, kernel_size=3, padding=1, name="g_up3_conv")
+
+# Stage 4 (32x32, C=96): 2x ConvNeXt -> RGB
+b = conv(h, 96, kernel_size=7, padding=3, groups=96, name="g_s4_b0_dw")
+b = group_norm(b, 1, affine=False, name="g_s4_b0_ln")
+b = conv(b, 384, kernel_size=1, name="g_s4_b0_pw1")
+b = gelu(b)
+b = conv(b, 96, kernel_size=1, name="g_s4_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 96, kernel_size=7, padding=3, groups=96, name="g_s4_b1_dw")
+b = group_norm(b, 1, affine=False, name="g_s4_b1_ln")
+b = conv(b, 384, kernel_size=1, name="g_s4_b1_pw1")
+b = gelu(b)
+b = conv(b, 96, kernel_size=1, name="g_s4_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+h = group_norm(h, 1, affine=False, name="g_head_ln")
+h = conv(h, 3, kernel_size=3, padding=1, name="g_rgb")
+out = tanh(h)
+"""
+
+[networks.discriminator]
+role = "critic"
+inputs = { x = "candidate" }
+input_shape = ["B", 3, 32, 32]
+output_shape = ["B", 1]
+source = """
+# High-res 32x32 stem (3 -> 96, ZERO spectral norm)
+h = conv(x, 96, kernel_size=3, padding=1, name="d_stem_conv")
+h = group_norm(h, 1, affine=False, name="d_stem_ln")
+
+# Stage 0 (32x32, C=96): 1x ConvNeXt block for fine pixel texture critique
+b = conv(h, 96, kernel_size=7, padding=3, groups=96, name="d_s0_b0_dw")
+b = group_norm(b, 1, affine=False, name="d_s0_b0_ln")
+b = conv(b, 384, kernel_size=1, name="d_s0_b0_pw1")
+b = gelu(b)
+b = conv(b, 96, kernel_size=1, name="d_s0_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Patch-merging downsample 32x32 -> 16x16 (96 -> 256)
+h = group_norm(h, 1, affine=False, name="d_dn0_ln")
+h = conv(h, 256, kernel_size=2, stride=2, name="d_dn0_conv")
+
+# Stage 1 (16x16, C=256): 2x ConvNeXt blocks
+b = conv(h, 256, kernel_size=7, padding=3, groups=256, name="d_s1_b0_dw")
+b = group_norm(b, 1, affine=False, name="d_s1_b0_ln")
+b = conv(b, 1024, kernel_size=1, name="d_s1_b0_pw1")
+b = gelu(b)
+b = conv(b, 256, kernel_size=1, name="d_s1_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 256, kernel_size=7, padding=3, groups=256, name="d_s1_b1_dw")
+b = group_norm(b, 1, affine=False, name="d_s1_b1_ln")
+b = conv(b, 1024, kernel_size=1, name="d_s1_b1_pw1")
+b = gelu(b)
+b = conv(b, 256, kernel_size=1, name="d_s1_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Patch-merging downsample 16x16 -> 8x8 (256 -> 448)
+h = group_norm(h, 1, affine=False, name="d_dn1_ln")
+h = conv(h, 448, kernel_size=2, stride=2, name="d_dn1_conv")
+
+# Stage 2 (8x8, C=448): ConvNeXt -> SAGAN -> 2x ConvNeXt
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="d_s2_b0_dw")
+b = group_norm(b, 1, affine=False, name="d_s2_b0_ln")
+b = conv(b, 1792, kernel_size=1, name="d_s2_b0_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="d_s2_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+h = spatial_attention(h, reduction=4, init={"gamma": 0.35}, trainable={"gamma": False}, name="d_sagan_8")
+
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="d_s2_b1_dw")
+b = group_norm(b, 1, affine=False, name="d_s2_b1_ln")
+b = conv(b, 1792, kernel_size=1, name="d_s2_b1_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="d_s2_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 448, kernel_size=7, padding=3, groups=448, name="d_s2_b2_dw")
+b = group_norm(b, 1, affine=False, name="d_s2_b2_ln")
+b = conv(b, 1792, kernel_size=1, name="d_s2_b2_pw1")
+b = gelu(b)
+b = conv(b, 448, kernel_size=1, name="d_s2_b2_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+# Patch-merging downsample 8x8 -> 4x4 (448 -> 640)
+h = group_norm(h, 1, affine=False, name="d_dn2_ln")
+h = conv(h, 640, kernel_size=2, stride=2, name="d_dn2_conv")
+
+# Stage 3 (4x4, C=640): 3x ConvNeXt -> GAP -> gauge-free LN -> FP32-guarded scalar score
+b = conv(h, 640, kernel_size=7, padding=3, groups=640, name="d_s3_b0_dw")
+b = group_norm(b, 1, affine=False, name="d_s3_b0_ln")
+b = conv(b, 2560, kernel_size=1, name="d_s3_b0_pw1")
+b = gelu(b)
+b = conv(b, 640, kernel_size=1, name="d_s3_b0_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 640, kernel_size=7, padding=3, groups=640, name="d_s3_b1_dw")
+b = group_norm(b, 1, affine=False, name="d_s3_b1_ln")
+b = conv(b, 2560, kernel_size=1, name="d_s3_b1_pw1")
+b = gelu(b)
+b = conv(b, 640, kernel_size=1, name="d_s3_b1_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+b = conv(h, 640, kernel_size=7, padding=3, groups=640, name="d_s3_b2_dw")
+b = group_norm(b, 1, affine=False, name="d_s3_b2_ln")
+b = conv(b, 2560, kernel_size=1, name="d_s3_b2_pw1")
+b = gelu(b)
+b = conv(b, 640, kernel_size=1, name="d_s3_b2_pw2")
+b = scale(b, 0.33)
+h = add(h, b)
+
+h = global_avg_pool(h)
+h = layer_norm(h, affine=False, name="d_head_ln")
+out = linear(h, 1, name="d_score")
+"""
+
+[[losses]]
+type = "adversarial"
+critic = "discriminator"
+weight = 1.0
+penalty = 1.0
+
+[[losses]]
+type = "prior"
+
+[train]
+steps = 100000
+batch_size = 128
+seed = 0
+device = "cuda"
+precision = "bf16_channels_last"
+initialization = "constructor"
+ema = 0.995
+phase_draws = "independent"
+data_rng_device = "execution"
+data_seed_offset = 2
+prior_seed_offset = 3
+
+[train.backend]
+deterministic_algorithms = false
+cudnn_deterministic = false
+cudnn_benchmark = true
+matmul_allow_tf32 = true
+cudnn_allow_tf32 = true
+
+[run]
+checkpoint_every = 5000
+preview_every = 500
+progress_every = 100
+
+[checkpoints]
+keep_last = 3
+keep_every = 10000
+keep_best = { metric = "fid50k_train", mode = "min", count = 2 }
+export_bundle = "on_eval"
+
+[sampling]
+count = 64
+seed = 123
+
+[metrics]
+preset = "standard"
+every_steps = 10
+
+[evaluations.fid50k_train]
+factory = "hypergan.image_metrics:InceptionFID"
+inputs = { generated = "generated", reference = "reference" }
+every = 5000
+timeout = 3600
+on_error = "fail"
+on_busy = "skip"
+device = "cuda"
+samples = 50000
+batch_size = 128
+seed = 34002
+
+[evaluations.fid50k_train.args]
+weights_path = "https://github.com/toshas/torch-fidelity/releases/download/v0.2.0/weights-inception-2015-12-05-6726825d.pth"
+weights_sha256 = "6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2"
+
+[evaluations.fid50k_train.data]
+builtin = "cifar10"
+args = { root = "~/.hypergan/cache/cifar10", split = "train", sampling = "sequential", horizontal_flip = false }
+
+[evaluations.inception_suite]
+factory = "hypergan.image_metrics:InceptionSuite"
+inputs = { generated = "generated", reference = "reference" }
+timeout = 3600
+on_error = "fail"
+device = "cuda"
+samples = 50000
+batch_size = 128
+seed = 34002
+data = "train"
+
+[evaluations.dinov2_suite]
+factory = "hypergan.image_metrics:DINOv2Suite"
+inputs = { generated = "generated", reference = "reference" }
+timeout = 3600
+on_error = "fail"
+device = "cuda"
+samples = 50000
+batch_size = 128
+seed = 34002
+data = "train"

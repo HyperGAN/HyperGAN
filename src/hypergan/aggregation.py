@@ -888,7 +888,12 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         rec.ema_grad_sq = max(1e-8, float(s_vals[15]))
 
     phase_meta = torch.tensor(
-        [float(rec.t1c_chord_phase), float(rec.revival_phase), float(int(rec.revivals))],
+        [
+            float(rec.t1c_chord_phase),
+            float(rec.revival_phase),
+            float(int(rec.revivals)),
+            float(getattr(rec, "etc_phase", 0.0)),
+        ],
         dtype=torch.float64,
         device=comm_device,
     )
@@ -897,6 +902,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
     rec.t1c_chord_phase = float(p_vals[0]) % 1.0
     rec.revival_phase = float(p_vals[1]) % 1.0
     rec.revivals = max(0, int(round(p_vals[2])))
+    if hasattr(rec, "etc_phase"):
+        rec.etc_phase = float(p_vals[3]) % 1.0
 
     if chart_flag:
         has_local = bool(
@@ -1021,6 +1028,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         ("_v15_g_peak_ref", "particlegan._unified_v15"),
         ("_v16_g_peak_ref", "particlegan._unified_v16"),
         ("_v17_g_peak_ref", "particlegan._unified_v17"),
+        ("_v18_g_peak_ref", "particlegan._unified_v18"),
     ):
         t_attr = f"{prefix}_t"
         if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):

@@ -321,6 +321,10 @@ h3 {
   margin-top: 3px;
   color: var(--muted);
 }
+.stats .training-compute b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
 .section-nav {
   position: sticky;
   top: 0;

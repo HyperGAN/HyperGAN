@@ -481,7 +481,7 @@ def test_headline_stats_report_throughput_training_time_and_samples(viewer):
     control['run_extra'] = {'estimated_training_flops': 1_234_567_890_123_456_789}
     login(page)
     assert page.locator('#training-flops').inner_text() == '1.23 EFLOPs'
-    assert page.locator('#training-flops-note').inner_text() == 'All ranks · all attempts'
+    assert 'Across all ranks and attempts' in page.locator('#training-flops').get_attribute('title')
     control['run_extra'] = {}
 
     assert page.locator('#steps-per-second').inner_text()=='12.5'

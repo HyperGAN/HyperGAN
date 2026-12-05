@@ -594,10 +594,9 @@ function updateRun(run) {
   const flops = run.estimated_training_flops;
   const hasFlops = Number.isInteger(flops) && flops >= 0;
   $("training-flops").textContent = hasFlops ? formatFlops(flops) : "—";
-  $("training-flops-note").textContent = hasFlops ? "All ranks · all attempts" : "No estimate recorded";
   $("training-flops").title = hasFlops
-    ? "Counts supported PyTorch operations on the first two updates of each attempt and every 257 updates thereafter. Includes replayed training updates."
-    : "";
+    ? "Across all ranks and attempts, including replayed updates. Samples supported PyTorch operations on the first two updates and every 257 updates thereafter."
+    : "No estimate recorded";
 
   // 7. Durable checkpoint + FoldliteDB metric projection consistency
   const durable = Number.isFinite(run.last_durable_step)

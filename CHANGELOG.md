@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Publish `unified_v17` whitepaper benchmark report, 50k `InceptionSuite` + `DINOv2Suite` receipts, charts, and CPU sample grids (`docs/benchmarks.md`, `docs/assets/`).**
+  - Updated `docs/benchmarks.md` with verified 50,000-sample `InceptionSuite` and `DINOv2Suite` results across `unified_v17` scratch-critic and pretrained-critic runs (`4.5M` ConvNeXt+SAGAN `FID 22.70 / FD_DINOv2 1054.21`, byte-identical `13.5M` Scratch ResNet-GAN `59.27 @ 25k -> 37.27 @ 50k` / `FD_DINOv2 1291.74`, Zero-Norm ReLU DCGAN `64.16`, Radford BN-DCGAN `87.75 @ 85k`, `36.3M` ConvNeXt+SAGAN `65.14 @ 40k`, and pretrained ResNet-18 `cifar10-tiny-transformer` `31.57 / FD_DINOv2 1103.34`), added two publication comparison/diagnostic figures (`benchmarks-v17-fid-trajectories.png`, `benchmarks-v17-pareto-diagnostics.png`) and five uncurated 8×8 CPU sample grids, and documented two root causes guiding `unified_v18` (finite-sample critic memorization at `36.3M` and the wide-fan-in normalized scalar readout bang-bang period-2 cycle on TransGAN).
+
 - The run summary shows estimated cumulative training FLOPs for new runs. HyperGAN counts supported PyTorch operations on the first two updates of each attempt and every 257 updates thereafter, sums across ranks, and accumulates the latest estimate for each completed update, including replay after a resume.
 
 - **Add automatic `colab exec` fallback transport to Google Colab benchmark orchestrator (`scripts/colab_bench.py`, `tests/unit/test_colab_bench.py`).**

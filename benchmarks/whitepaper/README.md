@@ -1,9 +1,9 @@
 # HyperGAN Whitepaper Reproducible Benchmark Suite
 
-This directory contains **17 self-contained, pure declarative `hypergan-model/1` + native HNDL** benchmark configurations covering:
+This directory contains **18 self-contained, pure declarative `hypergan-model/1` + native HNDL** benchmark configurations covering:
 - The **8 original paired `unified_v12` vs `Adam + R1`** configs across 4 architectures (Radford BN-DCGAN, Scratch ResNet-GAN, Scratch Pure-Transformer TransGAN, and FFHQ-64 ResNet-GAN),
 - The **7 `unified_v17` (`ParticleGAN >= 0.16.0` / `e604cd4db+`) configs**, pairing byte-identical G & D HNDL graphs against `unified_v12` and `Adam + R1`, plus our zero-normalization plain-ReLU DCGAN and scaled gauge-free ConvNeXt + SAGAN architectures (`4.5M` and `36.3M` R3GAN Config E scale), and
-- The **2 `unified_v18` (`ParticleGAN @ 3e981891d+`, Law 2.4 ETC + Law 4.1 spatial critic capacity control) configs** (`cifar10-dcgan-bn-v18.toml` and `cifar10-convnext-sagan-36m-v18.toml`), byte-identical to their `v17` counterparts with zero overrides.
+- The **3 `unified_v18` (`ParticleGAN @ 3e981891d+`, Law 2.4 ETC + Law 4.1 spatial critic capacity control) configs** (`cifar10-dcgan-bn-v18.toml`, `cifar10-dcgan-nonorm-relu-v18.toml`, and `cifar10-convnext-sagan-36m-v18.toml`), byte-identical to their `v17` counterparts with zero overrides.
 
 All generators and discriminators are pure declarative HNDL graphs (`factory = "hndl"`) with **no custom PyTorch `nn.Module` shortcuts, no pretrained backbones, no ADA, no spectral normalization, and no learning-rate annealing** (`lr_floor = 1.0`, `network_lr_floor = 1.0`). (Note: all three paired TransGAN configs include identical fixed, non-adaptive in-graph `diff_augment(transforms="translation,cutout,color")` in the discriminator.)
 
@@ -18,6 +18,7 @@ All generators and discriminators are pure declarative HNDL graphs (`factory = "
 | 3 | [`cifar10-dcgan-bn-v18.toml`](cifar10-dcgan-bn-v18.toml) | CIFAR-10 | 32×32 | Radford (2015) BN-DCGAN | ParticleGAN `unified_v18` (zero overrides, Law 2.4 ETC + Law 4.1, `ema=0.995`) | 1,183,619 | 663,361 | 1,846,980 |
 | 4 | [`cifar10-dcgan-bn-adam.toml`](cifar10-dcgan-bn-adam.toml) | CIFAR-10 | 32×32 | Radford (2015) BN-DCGAN | Non-saturating + R1 (`γ=1.0`) + Adam (`2e-4`, `β=(0.5, 0.999)`) | 1,183,619 | 663,361 | 1,846,980 |
 | 5 | [`cifar10-dcgan-nonorm-relu-v17.toml`](cifar10-dcgan-nonorm-relu-v17.toml) | CIFAR-10 | 32×32 | Zero-Norm Plain-ReLU DCGAN | ParticleGAN `unified_v17` (zero overrides, `ema=0.0`) | 1,187,011 | 662,977 | 1,849,988 |
+| 6 | [`cifar10-dcgan-nonorm-relu-v18.toml`](cifar10-dcgan-nonorm-relu-v18.toml) | CIFAR-10 | 32×32 | Zero-Norm Plain-ReLU DCGAN | ParticleGAN `unified_v18` (zero overrides, Law 2.4 ETC + Law 4.1, `ema=0.0`) | 1,187,011 | 662,977 | 1,849,988 |
 | 6 | [`cifar10-resnet-scratch-v12.toml`](cifar10-resnet-scratch-v12.toml) | CIFAR-10 | 32×32 | Scratch ResNet-GAN (GN+SiLU G / unnorm SiLU+AvgPool D) | ParticleGAN `unified_v12` (zero overrides) | 6,028,675 | 7,428,993 | 13,457,668 |
 | 7 | [`cifar10-resnet-scratch-v17.toml`](cifar10-resnet-scratch-v17.toml) | CIFAR-10 | 32×32 | Scratch ResNet-GAN (identical G & D) | ParticleGAN `unified_v17` (zero overrides, `ema=0.995`) | 6,028,675 | 7,428,993 | 13,457,668 |
 | 8 | [`cifar10-resnet-scratch-adam.toml`](cifar10-resnet-scratch-adam.toml) | CIFAR-10 | 32×32 | Scratch ResNet-GAN (identical G & D) | Non-saturating + R1 (`γ=1.0`) + Adam (`2e-4`, `β=(0.0, 0.999)`) | 6,028,675 | 7,428,993 | 13,457,668 |

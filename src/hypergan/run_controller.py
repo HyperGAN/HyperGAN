@@ -81,6 +81,7 @@ class Restored:
 class CompletedUpdate:
     step: int
     metrics: dict
+    estimated_flops: int | None = None
 
 
 @dataclass(frozen=True)
@@ -424,7 +425,7 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                     'run_dir': str(run_dir), 'config': config_values(config), 'config_sha256': fingerprint(config),
                     'runtime': environment['runtime'], 'source': environment['source'], 'qualification': qualification,
                     'warnings': list(config['warnings']), 'steps': 0, 'total_steps': config['training']['steps'],
-                    'global_batch_size': config['training']['batch_size'],
+                    'global_batch_size': config['training']['batch_size'], 'estimated_training_flops': 0,
                     'training_precision': config['training']['precision'], 'resume_supported': False,
                     'last_durable_step': None, 'checkpoint_path': None, 'next_sample_sequence': 1,
                     'preview_every': preview_every, 'preview_keep': preview_keep,
@@ -1199,6 +1200,12 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             step_seconds = time.monotonic() - update_started
             row = completed.metrics
             attempt_steps += 1
+            # Count work performed, including replay after an older checkpoint.
+            # A missing attempt estimate leaves the lifetime total unknown.
+            if completed.estimated_flops is None:
+                manifest.pop('estimated_training_flops', None)
+            elif 'estimated_training_flops' in manifest:
+                manifest['estimated_training_flops'] += completed.estimated_flops
             manifest['steps'] = completed.step
             durable = manifest['last_durable_step']
             manifest['possible_lost_steps'] = manifest['steps'] - durable if durable is not None else manifest['steps']

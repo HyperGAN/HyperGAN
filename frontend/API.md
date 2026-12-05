@@ -14,6 +14,13 @@ The token never enters a URL, storage, telemetry, or browser logs.
   × `global_batch_size`) and `steps_per_second` (a trailing average of the
   current attempt's recent updates, absent until one is measurable). The same
   three values appear on every `train` event.
+  The optional `estimated_training_flops` run field accumulates training work
+  across all ranks and attempts, including completed updates replayed after a
+  rollback. The estimate uses PyTorch's operator formulas for actual forward and
+  backward operations on the first two updates of each attempt, then refreshes
+  every 257 updates. Intervening updates use the latest sample. A multiply-add
+  counts as two operations. Operators without a formula, previews, and evaluations
+  are excluded. Runs with incomplete FLOP accounting omit the field.
   Optional `evaluation_schedule` maps configured metric IDs to scheduler status,
   `source_step`, `next_step`, and optional `evaluation_id`, `reason`, `skipped_busy`
   and `last_skipped_step`. Ready/heartbeat run payloads carry the same state.

@@ -108,6 +108,7 @@ def recover_public_job(tmp_path, device='cpu'):
                          '--preview-every', 1, '--preview-keep', 2, '--progress-json', *common)[0],
                      progress=True)
     assert stopped['status'] == 'stopped' and stopped['steps'] == stopped['last_durable_step'] == 2
+    assert stopped['estimated_training_flops'] > 0
     old_bundle, old_sample, first_sequence = _base._base._artifacts(stopped)
     stop_states = _base._base._states(split)
     # Profile is persisted, not re-read from the initial filename on resume.
@@ -116,6 +117,7 @@ def recover_public_job(tmp_path, device='cpu'):
                          '--no-server', '--command-timeout', 55, '--total-timeout', 300)[0])
     assert expected['status'] == resumed['status'] == 'complete'
     assert resumed['steps'] == resumed['last_durable_step'] == 4
+    assert resumed['estimated_training_flops'] > stopped['estimated_training_flops']
     assert resumed['execution'] == stopped['execution']
     assert resumed['execution']['accumulation_steps'] == 2
     assert resumed['service_policy']['command_timeout'] == 55
@@ -130,10 +132,12 @@ def recover_public_job(tmp_path, device='cpu'):
     replay = result(cli(tmp_path, tmp_path / 'replay-pids', 'resume', split, '--no-server',
                         '--checkpoint', stopped['checkpoint_path'], '--max-seconds', '1e-9')[0])
     assert replay['status'] == 'stopped' and replay['steps'] == replay['last_durable_step'] == 2
+    assert replay['estimated_training_flops'] == resumed['estimated_training_flops']
     for actual, saved in zip(_base._base._states(split), stop_states):
         _base._base._same(actual, saved)
     again = result(cli(tmp_path, tmp_path / 'again-pids', 'resume', split, '--no-server')[0])
     assert again['status'] == 'complete' and again['attempt_index'] == 4
+    assert again['estimated_training_flops'] > resumed['estimated_training_flops']
     same_runs(full, split)
     for run in (full, split):
         with run_lock(run):

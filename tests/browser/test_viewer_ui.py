@@ -477,7 +477,13 @@ def test_sample_slider_keeps_a_picture_on_screen_while_the_next_loads(viewer):
 
 
 def test_headline_stats_report_throughput_training_time_and_samples(viewer):
-    page,control,condition,errors=viewer;login(page)
+    page,control,condition,errors=viewer
+    control['run_extra'] = {'estimated_training_flops': 1_234_567_890_123_456_789}
+    login(page)
+    assert page.locator('#training-flops').inner_text() == '1.23 EFLOPs'
+    assert page.locator('#training-flops-note').inner_text() == 'All ranks · all attempts'
+    control['run_extra'] = {}
+
     assert page.locator('#steps-per-second').inner_text()=='12.5'
     assert page.locator('#training-time').inner_text()=='1h 23m'
     assert page.locator('#samples-seen').inner_text()=='64'
@@ -487,7 +493,7 @@ def test_headline_stats_report_throughput_training_time_and_samples(viewer):
     page.reload()
     page.locator('#stream-position[data-projection="2"]').wait_for()
     assert [page.locator(f'#{tile}').inner_text() for tile in
-            ('steps-per-second','training-time','samples-seen')]==['—','—','—']
+            ('steps-per-second','training-time','samples-seen','training-flops')]==['—','—','—','—']
     assert page.locator('#samples-batch').inner_text()=='Updates × global batch'
     assert not errors
 

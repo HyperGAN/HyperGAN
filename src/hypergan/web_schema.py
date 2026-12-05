@@ -99,6 +99,9 @@ def schemas():
         'steps_per_second': {'type': 'number', 'minimum': 0,
                              'description': 'Trailing average over the last completed updates of the current attempt.'},
         'samples_seen': {**SAFE_INTEGER, 'description': 'Completed updates times the global batch size.'},
+        'estimated_training_flops': {'type': 'integer', 'minimum': 0,
+            'description': 'Estimated floating-point operations across completed updates on all ranks and attempts. '
+                           'Uses PyTorch operator formulas on sampled training updates.'},
         'global_batch_size': SAFE_INTEGER,
         'evaluation_schedule': {'type': 'object', 'additionalProperties': object_schema({
             'status': {'enum': ['running', 'complete', 'failed', 'skipped', 'cancelled', 'pending', 'disabled']},

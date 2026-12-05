@@ -24,6 +24,7 @@ from .config import config_values, fingerprint, resume_compatible
 from .metrics import validate_update_scalars
 from .main_guard import require_main_guard
 from .run_controller import ArtifactResult, CompletedUpdate, ExecutionInfo, FatalExecutionError, PreviewResult, Restored
+from .training_flops import TrainingFlopEstimate
 from .training import ReferenceTrainer, _implementation, _recovery_contract, apply_backend_policy, runtime_info, source_info
 from .recipes import execution_device
 
@@ -37,6 +38,7 @@ class SingleProcessExecution:
         self._device = execution_device(config['training']['device'])
         self._trainer = None
         self._last_batch = None
+        self._flops = TrainingFlopEstimate()
         self._previous_threads = None
         self._previous_device = None
         self._ready = False
@@ -201,10 +203,10 @@ class SingleProcessExecution:
     def update(self):
         self._boundary()
         self._ready = False
-        row, self._last_batch = self._trainer.update()
+        row, self._last_batch = self._flops.update(self._trainer)
         validate_update_scalars(row, len(self._config["objectives"]))
         self._ready = True
-        return CompletedUpdate(step=self._trainer.step, metrics=row)
+        return CompletedUpdate(step=self._trainer.step, metrics=row, estimated_flops=self._flops.per_update)
 
     def checkpoint(self, run_dir, metadata):
         self._boundary()

@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- The run summary shows estimated cumulative training FLOPs for new runs. HyperGAN counts supported PyTorch operations on the first two updates of each attempt and every 257 updates thereafter, sums across ranks, and accumulates the latest estimate for each completed update, including replay after a resume.
+
 - **Add automatic `colab exec` fallback transport to Google Colab benchmark orchestrator (`scripts/colab_bench.py`, `tests/unit/test_colab_bench.py`).**
   - Added `--transport {auto,ssh,exec}` (default `auto`) so `scripts/colab_bench.py` transparently falls back to official `colab exec` Jupyter kernel execution with exact subprocess exit-code propagation whenever Google Colab's `/colab/ssh` endpoint returns HTTP 403/404, preserving full streaming logs, detached training, periodic sync, and hard OS process-group timeouts.
 

@@ -298,7 +298,7 @@ def test_killed_pending_preview_is_cleaned_without_touching_unmanaged_files(tmp_
     config = write_default(tmp_path / 'config', device="cpu", defaults='hypergan')
     stopped = train(config, tmp_path / 'run', stop_after_steps=1)
     root = tmp_path / 'run/previews'
-    root.mkdir()
+    assert [item['step'] for item in stopped['previews']] == [0]
     pending = root / ('.pending-000000000001-' + stopped['attempt_id'] + '-step00000001-' + 'a' * 32)
     pending.mkdir()
     (pending / 'preview.json').write_text('partial')

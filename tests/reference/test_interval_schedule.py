@@ -53,8 +53,8 @@ def simulate(tmp_path, monkeypatch, duration, steps=50000, drain=0):
     # Drain steps fall before the next due point, so they only flush deferred work.
     for step in range(1, steps + drain + 1):
         manifest['steps'] = step
-        scheduler.queue_due()
-        scheduler.submit_pending()
+        if scheduler.queue_due():
+            scheduler.submit_pending()
     ran = Counter(values['metric_id'] for event, values in events if event == 'evaluation_scheduled')
     return ran, manifest['evaluation_schedule'], scheduler
 

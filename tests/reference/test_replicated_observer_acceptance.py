@@ -182,6 +182,7 @@ def _index(run):
 def test_observation_preserves_full_state_and_resume_preview_identity(tmp_path):
     driver, config = _setup(tmp_path)
     _run(driver, config, tmp_path / 'plain', tmp_path / 'plain-pids', 'plain')
+    assert [row['step'] for row in _index(tmp_path / 'plain')] == [0]
     full = _run(driver, config, tmp_path / 'observed', tmp_path / 'observed-pids', 'observed')
     assert not full['observation_errors']
     assert full['progress_observation']['accepted'] == full['progress_observation']['completed']

@@ -1,6 +1,6 @@
 # Observe a run and request a checkpoint
 
-Event reads and control requests work from a base installation without importing PyTorch or loading model weights. Native CUDA and local replicated runs share these records. Periodic previews are opt-in; the [optional local viewer](local-web.md) can start with training or reconnect independently.
+Event reads and control requests work from a base installation without importing PyTorch or loading model weights. Native CUDA and local replicated runs share these records. The [optional local viewer](local-web.md) can start with training or reconnect independently.
 
 ```sh
 hypergan train demo --run-dir runs/demo --preview-every 10
@@ -68,8 +68,9 @@ Sampling uses a copied EMA graph and prior, copied conditioning inputs, evaluati
 
 Periodic preview rendering and artifact publication run in an isolated CPU process
 with no visible CUDA devices. Training captures one immutable snapshot at a
-completed update boundary, then continues without waiting for rendering. At most
-one snapshot is in flight; scheduled previews while it is busy are skipped before
+training boundary. Only one preview can be in flight. At an evaluation
+boundary the controller waits for the preview and pending scalar metrics to
+publish. On other steps a busy worker skips the scheduled preview before
 copying state or reserving a sample sequence. `preview_skipped` events and
 `skipped_previews_busy` in the run manifest expose these omissions. Completed
 preview events retain the snapshot's original step. Terminal cleanup drains the
@@ -80,7 +81,7 @@ that already finished remains an immutable artifact. CPU worker thread counts
 are limited to one and POSIX workers lower their scheduling priority. Snapshot copying and the durable sequence reservation still pause the training
 boundary; replicated file handoff also serializes at that boundary. Asynchronous
 rendering does not remove those capture costs.
-Python scripts that enable periodic previews must use the usual
+Python scripts that start training must use the usual
 `if __name__ == '__main__':` guard for process creation and importable component
 factories; the CLI already supplies that guard.
 

@@ -104,6 +104,67 @@ def test_interval_worker_allows_updates_while_busy_and_preserves_complete_state(
 
 
 @pytest.mark.heavy
+@pytest.mark.parametrize('mode', ['pause', 'parallel'])
+def test_coincident_observations_are_published_before_snapshot(tmp_path, monkeypatch, mode):
+    from hypergan.single_execution import SingleProcessExecution
+
+    path = config(tmp_path, monkeypatch, interval=2)
+    path.write_text(path.read_text().replace('trigger = "interval"', f'trigger = "interval"\nexecution_mode = "{mode}"')
+                    + """
+[metrics.custom.ratio]
+factory = "hypergan.metric_examples:ScalarRatio"
+inputs = {numerator="update.g_loss", denominator="update.d_loss"}
+every_steps = 2
+timeout = 30
+""")
+    original_snapshot = SingleProcessExecution.evaluation_snapshot
+    observed = []
+
+    def snapshot(execution, run_dir, identity):
+        step = identity['source_step']
+        rows = [json.loads(line) for line in (run_dir / 'events.jsonl').read_text().splitlines()]
+        observed.extend(row for row in rows if row['step'] == step)
+        return original_snapshot(execution, run_dir, identity)
+
+    monkeypatch.setattr(SingleProcessExecution, 'evaluation_snapshot', snapshot)
+    result = train(path, tmp_path / 'run', steps=2, preview_every=2)
+    assert result['evaluation_schedule']['distance']['status'] == 'complete'
+    assert [record['step'] for record in result['previews']] == [0, 2]
+    assert any(row['event'] == 'preview' for row in observed)
+    assert any(row['event'] == 'train' and row['metrics'] for row in observed)
+    assert any(row.get('source') == 'preview' and row['metrics'] for row in observed)
+    assert any('ratio' in row.get('metrics', {}) for row in observed)
+
+
+@pytest.mark.heavy
+def test_evaluation_can_start_while_an_earlier_preview_renders(tmp_path, monkeypatch):
+    from threading import Event
+    from hypergan import preview_worker
+    from hypergan.single_execution import SingleProcessExecution
+
+    release = Event()
+    render = preview_worker.render_snapshot
+    capture = SingleProcessExecution.evaluation_snapshot
+
+    def delayed_render(*args, **kwargs):
+        assert release.wait(10), 'Evaluation waited for a preview from an earlier step'
+        return render(*args, **kwargs)
+
+    def snapshot(execution, run_dir, identity):
+        assert execution.preview_busy
+        release.set()
+        return capture(execution, run_dir, identity)
+
+    monkeypatch.setattr(preview_worker, 'render_snapshot', delayed_render)
+    monkeypatch.setattr(SingleProcessExecution, 'evaluation_snapshot', snapshot)
+    path = config(tmp_path, monkeypatch, interval=2)
+    result = train(path, tmp_path / 'run', steps=2, preview_every=0)
+    assert result['evaluation_schedule']['distance']['status'] == 'complete'
+    assert [record['step'] for record in result['previews']] == [0]
+    assert not result['observation_errors']
+
+
+@pytest.mark.heavy
 def test_interval_resume_and_older_snapshot_recovery_keep_attempt_positions(tmp_path, monkeypatch):
     path = config(tmp_path, monkeypatch, interval=2)
     stopped = train(path, tmp_path / 'run', checkpoint_every=1, stop_after_steps=2)

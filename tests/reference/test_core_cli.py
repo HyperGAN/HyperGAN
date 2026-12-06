@@ -66,9 +66,9 @@ def test_cli_stop_resume_and_json_progress(tmp_path):
     assert before["steps_per_second"] > 0
     previews = json.loads((run / "previews" / "index.json").read_text())
     first_steps = [record["step"] for record in previews["previews"]]
-    assert first_steps == sorted(set(first_steps)) and first_steps[0] == 1
-    assert set(first_steps) <= {1, 2}
-    assert len(first_steps) + before.get("skipped_previews_busy", 0) == 2
+    assert first_steps == sorted(set(first_steps)) and first_steps[0] == 0
+    assert set(first_steps) <= {0, 1, 2}
+    assert sum(row["event"] == "preview" for row in rows) + before.get("skipped_previews_busy", 0) == 3
     assert not before["observation_errors"]
     assert all(record["identity"]["attempt_id"] == before["attempt_id"] for record in previews["previews"])
     old_sample = Path(before["sample_path"])

@@ -23,6 +23,7 @@ from .stream_cadence import (
     AdaptiveMetricCadence,
     DEFAULT_METRIC_TARGET_FPS,
     DEFAULT_SUMMARY_MIN_INTERVAL,
+    PreviewCadence,
     resolve_metric_cadence_mode,
 )
 from .previews import DEFAULT_KEEP, DEFAULT_NAME, KEEP_ALL, sample_name
@@ -137,8 +138,8 @@ def resolve_preview_keep(manifest, preview_keep=None, preview_keep_source=None):
 
 def _controls(checkpoint_every, max_seconds, stop_after_steps, preview_every=0,
               preview_keep=DEFAULT_KEEP, preview_name=DEFAULT_NAME):
-    if type(preview_every) is not int or preview_every < 0:
-        raise ValueError("preview_every must be a nonnegative integer; zero disables previews")
+    if preview_every != 'auto' and (type(preview_every) is not int or preview_every < 0):
+        raise ValueError("preview_every must be 'auto' or a nonnegative integer (zero disables periodic previews)")
     if type(preview_keep) is not int or preview_keep < KEEP_ALL:
         raise ValueError("preview_keep must be a positive integer, "
                          f"or {KEEP_ALL} to keep every preview")
@@ -369,7 +370,7 @@ def _record_launch(run_dir, attempt, config, config_path):
 
 
 def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
-          stop_after_steps=None, on_event=None, preview_every=0, preview_keep=None,
+          stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
           preview_keep_source=None, preview_name=DEFAULT_NAME, execution_factory=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     if execution_factory is None:
@@ -465,7 +466,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
         if 'execution' in manifest and not isinstance(manifest['execution'], dict):
             raise ValueError('Run manifest execution identity must be a dictionary')
         checkpoint_every = manifest.get('checkpoint_every', 1000) if checkpoint_every is None else checkpoint_every
-        preview_every = manifest.get('preview_every', 0) if preview_every is None else preview_every
+        preview_every = manifest.get('preview_every', 'auto') if preview_every is None else preview_every
         preview_keep, preview_keep_source = resolve_preview_keep(manifest, preview_keep, preview_keep_source)
         preview_name = manifest.get('preview_name') if preview_name is None else preview_name
         preview_name = sample_name(preview_name)
@@ -633,6 +634,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             else DEFAULT_METRIC_TARGET_FPS
         ),
     )
+    preview_cadence = PreviewCadence(manifest['preview_every'])
     throughput = Throughput()
     global_batch_size = config['training']['batch_size']
     # Cumulative training time continues across attempts; only the wall clock
@@ -1156,6 +1158,23 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 if stop_err:
                     observer_error('manual_stop', stop_err)
 
+        def wait_for_observations(*, preview, metrics=()):
+            def pending():
+                return ((preview and getattr(execution, 'preview_busy', False))
+                        or custom_metrics.has_pending(metrics))
+
+            # Keep stop requests responsive while this boundary's observations finish.
+            while pending():
+                if is_stopping() or (max_seconds is not None and time.monotonic() - started >= max_seconds):
+                    return False
+                if collect_preview() is not None and getattr(execution, 'preview_busy', False):
+                    execution.abort_previews()
+                collect_custom()
+                poll_requests()
+                if pending():
+                    time.sleep(.01)
+            return not is_stopping()
+
         publish()  # A start/resume observer can immediately submit an attempt-bound request.
         parent = manifest.get('recovery_parent')
         emit('resume' if parent else 'start', config_sha256=fingerprint(config),
@@ -1173,6 +1192,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             # would only write an identical copy.
             checkpoint_now()
         publish()
+        if manifest['steps'] == 0 and not any(p['step'] == 0 for p in manifest.get('previews', [])):
+            preview_now()
         poll_requests(force=True)
         custom_metrics.start()
         write_summary_json(run_dir, manifest)
@@ -1293,7 +1314,19 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 checkpoint_now()
             poll_requests(force=periodic_checkpoint)
             if not is_stopping():
-                evaluations.schedule()
+                evaluation_ready = evaluations.queue_due()
+                preview_due = preview_cadence.due(completed.step, step_seconds)
+                if preview_due and (not evaluation_ready or wait_for_observations(preview=True)):
+                    preview_now()
+                if evaluation_ready:
+                    queued = [name for name, status in custom_statuses.items() if status['status'] == 'queued']
+                    if wait_for_observations(preview=preview_due, metrics=queued):
+                        if pending_summary_metrics is not None:
+                            write_summary_json(run_dir, manifest, metrics=pending_summary_metrics)
+                            pending_summary_metrics = None
+                            last_summary_write = time.monotonic()
+                        publish()
+                        evaluations.submit_pending()
                 if evaluations.training_paused:
                     publish()
                     def _pause_tick(*, progress_changed=False):
@@ -1304,8 +1337,6 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                         on_tick=_pause_tick,
                     )
                     publish(wait=False)
-            if not is_stopping() and manifest['preview_every'] and manifest['steps'] % manifest['preview_every'] == 0:
-                preview_now()
             publish(wait=False)
         evaluations.close(stop_requested=is_stopping)
         collect_custom(final=True)

@@ -242,8 +242,8 @@ def handle_command(state, operation, payload):
                     or not path.parent.name.startswith('.preview-') or not path.parent.is_dir()
                     or path.parent.is_symlink() or path.exists() or path.is_symlink()):
                 raise ValueError('Preview snapshot destination or identity differs from the current attempt')
-            if state['batch'] is None:
-                raise ValueError('Preview capture requires a completed batch')
+            if state['batch'] is None and trainer.step != 0:
+                raise ValueError('Preview capture requires a completed batch after step zero')
 
         def capture():
             if state.get('follower') or state['rank']:

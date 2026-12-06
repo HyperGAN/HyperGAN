@@ -171,7 +171,7 @@ def test_preview_write_failure_is_observer_only_and_sequence_not_reused(tmp_path
     monkeypatch.setattr(worker, 'render_snapshot', disk_full)
     result = train(config, tmp_path / 'observed', preview_every=1)
     assert result['status'] == 'complete'
-    assert 1 <= len(result['observation_errors']) <= 5
+    assert 1 <= len(result['observation_errors']) <= 6
     assert result['next_sample_sequence'] == len(result['observation_errors']) + 2
     assert all(error['source'] == 'preview' for error in result['observation_errors'])
     assert not (tmp_path / 'observed/previews').exists()
@@ -298,7 +298,7 @@ def test_killed_pending_preview_is_cleaned_without_touching_unmanaged_files(tmp_
     config = write_default(tmp_path / 'config', device="cpu", defaults='hypergan')
     stopped = train(config, tmp_path / 'run', stop_after_steps=1)
     root = tmp_path / 'run/previews'
-    root.mkdir()
+    assert [item['step'] for item in stopped['previews']] == [0]
     pending = root / ('.pending-000000000001-' + stopped['attempt_id'] + '-step00000001-' + 'a' * 32)
     pending.mkdir()
     (pending / 'preview.json').write_text('partial')

@@ -40,6 +40,11 @@ V17_FILES = [
     "cifar10-transgan-scratch-v17.toml",
     "ffhq64-resnet-v17.toml",
 ]
+V18_FILES = [
+    "cifar10-convnext-sagan-36m-v18.toml",
+    "cifar10-dcgan-bn-v18.toml",
+    "cifar10-dcgan-nonorm-relu-v18.toml",
+]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
     "lr",
@@ -81,7 +86,7 @@ def _load_prep_module():
 
 def test_expected_whitepaper_config_inventory():
     actual = sorted(p.name for p in BENCH_DIR.glob("*.toml"))
-    assert actual == sorted(PAIRED_FILES + V17_FILES)
+    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES)
 
 
 @pytest.mark.parametrize("filename", PAIRED_FILES)

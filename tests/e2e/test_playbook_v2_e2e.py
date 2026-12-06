@@ -935,8 +935,8 @@ class TestTier2Boundaries:
         rc_st, out_st, err_st = run_cli("status", "--json")
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
-        samples_dir = run_dir / "samples"
-        assert not samples_dir.exists() or list(samples_dir.glob("*")) == []
+        index = json.loads((run_dir / "previews" / "index.json").read_text())
+        assert [record["step"] for record in index["previews"]] == [0]
 
     def test_tier2_invalid_resolution_rejected(self, isolated_env, tmp_path):
         """Unsupported odd resolution (e.g. 33px) is rejected by template generator."""

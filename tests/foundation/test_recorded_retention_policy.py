@@ -201,7 +201,7 @@ def test_publications_after_the_last_checkpoint_do_not_rewrite_it(tmp_path):
     factory = lambda config: CheckpointingExecution(config, previews=True)
     result = run_train({'training': {'steps': 2}, 'checkpoints': {'keep_last': 9}}, root,
                        checkpoint_every=2, preview_every=2, execution_factory=factory)
-    assert result['status'] == 'complete' and result['preview_count'] == 1
+    assert result['status'] == 'complete' and result['preview_count'] == 2
     steps = sorted(json.loads((path / 'manifest.json').read_text())['step']
                    for path in (root / 'checkpoints').iterdir() if path.is_dir())
     assert steps == [0, 2]

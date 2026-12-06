@@ -447,7 +447,7 @@ def metric_catalog(config):
                             'Zero generated spread means identical outputs; ratio one matches real spread. '
                             'Not image quality or semantic coverage: noise can score highly and varying '
                             'conditions can hide ignored latent inputs. Published at preview cadence, '
-                            'independent of metrics.every_steps; no value when previews are disabled.')
+                            'including step 0, independently of metrics.every_steps.')
         if name == 'throughput/steps_per_second':
             definition.update(window=THROUGHPUT_WINDOW, direction='maximize',
                               description=f'Trailing average over the last {THROUGHPUT_WINDOW} complete updates. '

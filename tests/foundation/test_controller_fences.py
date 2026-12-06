@@ -79,7 +79,9 @@ class FencedExecution:
         return path
 
     def preview(self, *args, **kwargs):
-        failure = FatalExecutionError if self.options.get('preview_failure') == 'fatal' else OSError
+        if 'preview_failure' not in self.options:
+            return None
+        failure = FatalExecutionError if self.options['preview_failure'] == 'fatal' else OSError
         raise failure('Preview worker or renderer failed')
 
     @property

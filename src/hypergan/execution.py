@@ -653,7 +653,7 @@ class PreparedExecution:
             raise ValueError('Prepared numerical configuration or execution identity changed')
         if self.repeat_train and not _same(config_values(current.config), config_values(self.config)):
             raise ValueError('Prepared training configuration changed')
-        if self.controls.get('preview_every') or enabled_custom(current.config):
+        if self.operation == 'train' or self.controls.get('preview_every') or enabled_custom(current.config):
             # Fail before step 0 rather than at the first preview or metric job.
             require_main_guard('Previews and custom metrics')
         if _execution(self.profile) is None:
@@ -755,7 +755,7 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
     if checkpoint_every is None:
         checkpoint_every = run_cfg.get('checkpoint_every', 1000)
     if preview_every is None:
-        preview_every = run_cfg.get('preview_every', 0)
+        preview_every = run_cfg.get('preview_every', 'auto')
     preview_keep, preview_keep_source = resolve_preview_keep({}, preview_keep, preview_keep_source)
     preview_name = sample_name(preview_name)
     _controls(checkpoint_every, max_seconds, stop_after_steps, preview_every, preview_keep, preview_name)
@@ -908,7 +908,7 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
     if checkpoint_every is None:
         checkpoint_every = manifest.get('checkpoint_every', run_cfg.get('checkpoint_every', 1000))
     if preview_every is None:
-        preview_every = manifest.get('preview_every', run_cfg.get('preview_every', 0))
+        preview_every = manifest.get('preview_every', run_cfg.get('preview_every', 'auto'))
     preview_keep, preview_keep_source = resolve_preview_keep(manifest, preview_keep, preview_keep_source)
     preview_name = sample_name(manifest.get('preview_name') if preview_name is None else preview_name)
     _controls(checkpoint_every, max_seconds, stop_after_steps, preview_every, preview_keep, preview_name)

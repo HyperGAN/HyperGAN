@@ -137,6 +137,34 @@ timeout = 30
 
 
 @pytest.mark.heavy
+def test_evaluation_can_start_while_an_earlier_preview_renders(tmp_path, monkeypatch):
+    from threading import Event
+    from hypergan import preview_worker
+    from hypergan.single_execution import SingleProcessExecution
+
+    release = Event()
+    render = preview_worker.render_snapshot
+    capture = SingleProcessExecution.evaluation_snapshot
+
+    def delayed_render(*args, **kwargs):
+        assert release.wait(10), 'Evaluation waited for a preview from an earlier step'
+        return render(*args, **kwargs)
+
+    def snapshot(execution, run_dir, identity):
+        assert execution.preview_busy
+        release.set()
+        return capture(execution, run_dir, identity)
+
+    monkeypatch.setattr(preview_worker, 'render_snapshot', delayed_render)
+    monkeypatch.setattr(SingleProcessExecution, 'evaluation_snapshot', snapshot)
+    path = config(tmp_path, monkeypatch, interval=2)
+    result = train(path, tmp_path / 'run', steps=2, preview_every=0)
+    assert result['evaluation_schedule']['distance']['status'] == 'complete'
+    assert [record['step'] for record in result['previews']] == [0]
+    assert not result['observation_errors']
+
+
+@pytest.mark.heavy
 def test_interval_resume_and_older_snapshot_recovery_keep_attempt_positions(tmp_path, monkeypatch):
     path = config(tmp_path, monkeypatch, interval=2)
     stopped = train(path, tmp_path / 'run', checkpoint_every=1, stop_after_steps=2)

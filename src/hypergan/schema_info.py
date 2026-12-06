@@ -416,7 +416,8 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer or string",
+                    "type": ["integer", "string"],
+                    "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
                     "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
                     "default": "auto",
                 },
@@ -506,7 +507,8 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer or string",
+                    "type": ["integer", "string"],
+                    "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
                     "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
                     "default": "auto",
                 },

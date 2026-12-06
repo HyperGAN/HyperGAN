@@ -1158,16 +1158,20 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 if stop_err:
                     observer_error('manual_stop', stop_err)
 
-        def wait_for_observations():
-            # Keep stop requests responsive while workers finish before an evaluation.
-            while getattr(execution, 'preview_busy', False) or custom_metrics.pending:
+        def wait_for_observations(*, preview, metrics=()):
+            def pending():
+                return ((preview and getattr(execution, 'preview_busy', False))
+                        or custom_metrics.has_pending(metrics))
+
+            # Keep stop requests responsive while this boundary's observations finish.
+            while pending():
                 if is_stopping() or (max_seconds is not None and time.monotonic() - started >= max_seconds):
                     return False
                 if collect_preview() is not None and getattr(execution, 'preview_busy', False):
                     execution.abort_previews()
                 collect_custom()
                 poll_requests()
-                if getattr(execution, 'preview_busy', False) or custom_metrics.pending:
+                if pending():
                     time.sleep(.01)
             return not is_stopping()
 
@@ -1312,17 +1316,17 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             if not is_stopping():
                 evaluation_ready = evaluations.queue_due()
                 preview_due = preview_cadence.due(completed.step, step_seconds)
-                if preview_due:
-                    worker_busy = getattr(execution, 'preview_busy', False)
-                    if not (evaluation_ready and worker_busy) or wait_for_observations():
-                        preview_now()
-                if evaluation_ready and wait_for_observations():
-                    if pending_summary_metrics is not None:
-                        write_summary_json(run_dir, manifest, metrics=pending_summary_metrics)
-                        pending_summary_metrics = None
-                        last_summary_write = time.monotonic()
-                    publish()
-                    evaluations.submit_pending()
+                if preview_due and (not evaluation_ready or wait_for_observations(preview=True)):
+                    preview_now()
+                if evaluation_ready:
+                    queued = [name for name, status in custom_statuses.items() if status['status'] == 'queued']
+                    if wait_for_observations(preview=preview_due, metrics=queued):
+                        if pending_summary_metrics is not None:
+                            write_summary_json(run_dir, manifest, metrics=pending_summary_metrics)
+                            pending_summary_metrics = None
+                            last_summary_write = time.monotonic()
+                        publish()
+                        evaluations.submit_pending()
                 if evaluations.training_paused:
                     publish()
                     def _pause_tick(*, progress_changed=False):

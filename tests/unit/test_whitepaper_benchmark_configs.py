@@ -41,6 +41,7 @@ V17_FILES = [
     "ffhq64-resnet-v17.toml",
 ]
 V18_FILES = [
+    "cifar10-convnext-sagan-36m-nonorm-v18.toml",
     "cifar10-convnext-sagan-36m-v18.toml",
     "cifar10-dcgan-bn-v18.toml",
     "cifar10-dcgan-nonorm-relu-v18.toml",

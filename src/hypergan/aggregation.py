@@ -858,6 +858,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
             float(getattr(rec, "ema_push_res", 1.0)),
             float(getattr(rec, "_g_func_gain", 1.0)),
             float(getattr(rec, "ema_grad_sq", 1.0)),
+            float(getattr(rec, "ema_rt", 0.0)),
+            float(getattr(rec, "p_mem", 0.0)),
         ],
         dtype=torch.float64,
         device=comm_device,
@@ -886,6 +888,10 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         rec._g_func_gain = max(1e-6, min(1.0, float(s_vals[14])))
     if hasattr(rec, "ema_grad_sq"):
         rec.ema_grad_sq = max(1e-8, float(s_vals[15]))
+    if hasattr(rec, "ema_rt"):
+        rec.ema_rt = max(-1.0, min(1.0, float(s_vals[16])))
+    if hasattr(rec, "p_mem"):
+        rec.p_mem = max(0.0, min(1.0, float(s_vals[17])))
 
     phase_meta = torch.tensor(
         [

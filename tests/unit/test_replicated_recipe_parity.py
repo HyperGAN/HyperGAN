@@ -836,6 +836,10 @@ def _unified_v18_image_worker(rank, world_size, config_dict, full_batches, share
     rec.ema_grad_sq = 1.0 if rank == 0 else 3.0
     rec._v18_g_peak_ref = 0.2 if rank == 0 else 0.6
     rec.etc_phase = 0.25 if rank == 0 else 0.75
+    if hasattr(rec, "ema_rt"):
+        rec.ema_rt = -0.2 if rank == 0 else 0.6
+    if hasattr(rec, "p_mem"):
+        rec.p_mem = 0.1 if rank == 0 else 0.5
     replicated.opt_g._ema_ref_data_scale = 1.0 if rank == 0 else 2.0
     replicated.opt_g._ds_drop = 0.6 if rank == 0 else 0.8
     _synchronize_optimizers(replicated, None, world_size)
@@ -849,6 +853,8 @@ def _unified_v18_image_worker(rank, world_size, config_dict, full_batches, share
             "thermal_scale": rec._thermal_scale,
             "v18_g_peak_ref": rec._v18_g_peak_ref,
             "etc_phase": rec.etc_phase,
+            "ema_rt": getattr(rec, "ema_rt", None),
+            "p_mem": getattr(rec, "p_mem", None),
             "opt_g_ema_ref_data_scale": replicated.opt_g._ema_ref_data_scale,
             "opt_g_ds_drop": replicated.opt_g._ds_drop,
         },
@@ -917,3 +923,7 @@ def test_replicated_unified_v18_image_replica_agreement(tmp_path):
     assert abs(r0["ema_grad_sq"] - 2.0) < 1e-6
     assert abs(r0["v18_g_peak_ref"] - 0.4) < 1e-6
     assert abs(r0["etc_phase"] - 0.25) < 1e-6
+    if r0["ema_rt"] is not None:
+        assert abs(r0["ema_rt"] - 0.2) < 1e-6
+    if r0["p_mem"] is not None:
+        assert abs(r0["p_mem"] - 0.3) < 1e-6

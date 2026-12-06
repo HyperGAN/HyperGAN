@@ -1,0 +1,214 @@
+# Pure Zero-Norm Scalable Transformer-Only CIFAR-10 32x32 Generator + Pretrained-D (ParticleGAN)
+# Generator (~2.39M): ZERO convolutions, ZERO deconvs, ZERO upsample interpolation, ZERO LayerNorm, ZERO layer-scale.
+#   Scalable multi-scale pixel_shuffle Transformer pyramid:
+#     Stage 1 (8x8 = 64 tokens, D=256): 2 norm-free Transformer blocks (global composition)
+#     pixel_shuffle(2) -> Stage 2 (16x16 = 256 tokens, D=128): 2 norm-free Transformer blocks (fine detail + seam stitching)
+#     linear(12) + pixel_shuffle(2) -> 32x32x3 RGB (2x2 linear unpatchify)
+# Critic: Frozen SHA256-pinned ImageNet ResNet-18 at 64px (layer1/2/3 + fixed context) with 3 ZERO-GroupNorm trainable feature heads.
+# External dataset archive and pretrained weights are SHA-256 verified and cached in ~/.hypergan/cache/
+format = "hypergan-model/1"
+name = "cifar10-pure-transformer-nonorm"
+defaults = "particlegan"
+
+[data]
+builtin = "cifar10"
+args = { root = "~/.hypergan/cache/cifar10", split = "train", sampling = "random", horizontal_flip = true }
+
+[networks.generator]
+role = "generator"
+inputs = { z = "latent" }
+input_shape = ["B", 64]
+output_shape = ["B", 3, 32, 32]
+source = """
+# Stage 1 (8x8 = 64 tokens, D=256): 2 ZERO-LayerNorm Transformer blocks.
+# Each position has its own projection weights; pixel_shuffle(2) preserves unique per-position embeddings into 16x16.
+h = linear(x, 16384, name="input_projection")
+h = reshape(h, 64, 256)
+
+branch = attention(h, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="s8_b0_attention")
+h = add(h, branch)
+branch = feed_forward(h, 512, activation="gelu", dropout=0.0, name="s8_b0_ffn")
+h = add(h, branch)
+
+branch = attention(h, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="s8_b1_attention")
+h = add(h, branch)
+branch = feed_forward(h, 512, activation="gelu", dropout=0.0, name="s8_b1_ffn")
+h = add(h, branch)
+
+# Scalable bijective token split: 8x8 (D=256) -> 16x16 (D=64 -> 128), zero convs / zero interpolation.
+h = permute(h, 2, 1)
+h = reshape(h, 256, 8, 8)
+h = pixel_shuffle(h, 2, name="up_8_to_16")
+h = reshape(h, 64, 256)
+h = permute(h, 2, 1)
+h = linear(h, 128, name="s16_proj")
+
+# Stage 2 (16x16 = 256 tokens, D=128): 2 ZERO-LayerNorm Transformer blocks for high-res refinement & boundary stitching.
+branch = attention(h, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="s16_b0_attention")
+h = add(h, branch)
+branch = feed_forward(h, 256, activation="gelu", dropout=0.0, name="s16_b0_ffn")
+h = add(h, branch)
+
+branch = attention(h, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="s16_b1_attention")
+h = add(h, branch)
+branch = feed_forward(h, 256, activation="gelu", dropout=0.0, name="s16_b1_ffn")
+h = add(h, branch)
+
+# Pure linear 2x2 unpatchify: 16x16 (D=128 -> 12) -> 32x32x3 RGB (ZERO convs).
+h = linear(h, 12, name="rgb_unpatch")
+h = permute(h, 2, 1)
+h = reshape(h, 12, 16, 16)
+h = pixel_shuffle(h, 2, name="up_16_to_32")
+out = tanh(h)
+"""
+
+[networks.discriminator]
+role = "critic"
+inputs = { x = "candidate" }
+input_shape = ["B", 3, 32, 32]
+output_shape = ["B", 1]
+source = """
+# CIFAR feature-only critic: frozen ResNet18 at 64px, three ZERO-GroupNorm trainable heads.
+# Preserve CIFAR preprocessing, fixed context, and layer1/2/3 feature heads.
+# No pixel discriminator. Normalize the three remaining scores by sqrt(3).
+context = constant(x, 3, 32, 32)
+
+# Join along batch before normalization: raw zero context is midgray RGB.
+# ResNet preprocessing: (RGB * 0.5 + 0.5 - ImageNet mean) / std.
+feature_batch = concat(x, context, axis=0, name="feature_batch")
+resized = upsample(feature_batch, 2, mode="bilinear", align_corners=False)
+scaled = scale(resized, 0.5)
+half = constant(feature_batch, 3, 1, 1, value=0.5)
+normalized = broadcast_add(scaled, half)
+red, green_blue = split(normalized, 1)
+green, blue = split(green_blue, 1)
+red_bias = constant(red, 1, 1, 1, value=-0.485)
+red = broadcast_add(red, red_bias)
+red = scale(red, 4.3668122270742355)
+green_bias = constant(green, 1, 1, 1, value=-0.456)
+green = broadcast_add(green, green_bias)
+green = scale(green, 4.464285714285714)
+blue_bias = constant(blue, 1, 1, 1, value=-0.406)
+blue = broadcast_add(blue, blue_bias)
+blue = scale(blue, 4.444444444444445)
+normalized = concat(red, green, blue, name="normalized")
+
+# One frozen backbone, one pass at batch 2*B, native 16px / 8px / 4px maps.
+# Frozen BatchNorm uses checkpoint statistics; examples remain independent.
+feature1, feature2, feature3 = pretrained(normalized, ${weights_path},
+    provider="torchvision_resnet18", sha256=${weights_sha256},
+    layers=("layer1", "layer2", "layer3"), trainable=False, name="resnet")
+
+# Candidate + fixed-context feature head 1, native 16px map (zero group_norm).
+candidate1, context1 = chunk(feature1, 2, dim=0, name="feature1_split")
+head1 = concat(candidate1, context1, name="feature1_join")
+head1 = conv(head1, 64, kernel_size=1, name="feature1_project")
+head1 = leaky_relu(head1, 0.2)
+head1 = conv(head1, 64, kernel_size=3, padding=1, name="feature1_conv")
+head1 = leaky_relu(head1, 0.2)
+head1 = adaptive_avg_pool(head1, 4)
+head1 = flatten(head1)
+score1 = linear(head1, 1, name="feature1_score")
+
+# Candidate + fixed-context feature head 2, native 8px map (zero group_norm).
+candidate2, context2 = chunk(feature2, 2, dim=0, name="feature2_split")
+head2 = concat(candidate2, context2, name="feature2_join")
+head2 = conv(head2, 64, kernel_size=1, name="feature2_project")
+head2 = leaky_relu(head2, 0.2)
+head2 = conv(head2, 64, kernel_size=3, padding=1, name="feature2_conv")
+head2 = leaky_relu(head2, 0.2)
+head2 = adaptive_avg_pool(head2, 4)
+head2 = flatten(head2)
+score2 = linear(head2, 1, name="feature2_score")
+
+# Candidate + fixed-context feature head 3, native 4px map (zero group_norm).
+candidate3, context3 = chunk(feature3, 2, dim=0, name="feature3_split")
+head3 = concat(candidate3, context3, name="feature3_join")
+head3 = conv(head3, 64, kernel_size=1, name="feature3_project")
+head3 = leaky_relu(head3, 0.2)
+head3 = conv(head3, 64, kernel_size=3, padding=1, name="feature3_conv")
+head3 = leaky_relu(head3, 0.2)
+head3 = adaptive_avg_pool(head3, 4)
+head3 = flatten(head3)
+score3 = linear(head3, 1, name="feature3_score")
+
+feature_score = concat(score1, score2, score3)
+feature_score = sum(feature_score, 1, keepdim=True)
+out = scale(feature_score, 0.5773502691896258)
+"""
+
+[networks.discriminator.args.parameters]
+weights_path = "https://download.pytorch.org/models/resnet18-f37072fd.pth"
+weights_sha256 = "f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec"
+
+[prior]
+kind = "mog"
+initialization_device = "cpu"
+initialization_seed = 24003
+fixed_sigma = 0.212616428732872
+num_particles = 16384
+z_dim = 64
+sigma_rel = 0.025
+
+[train]
+steps = 50000
+batch_size = 256
+seed = 24002
+device = "cuda"
+initialization = "deterministic_orthogonal"
+ema = 0.0
+phase_draws = "independent"
+data_rng_device = "execution"
+data_seed_offset = 2
+prior_seed_offset = 3
+
+[train.backend]
+deterministic_algorithms = false
+cudnn_deterministic = false
+cudnn_benchmark = true
+matmul_allow_tf32 = true
+cudnn_allow_tf32 = true
+
+[run]
+checkpoint_every = 2500
+progress_every = 100
+
+[checkpoints]
+keep_last = 3
+keep_every = 25000
+keep_best = { metric = "fid50k_train", mode = "min", count = 2 }
+export_bundle = "on_eval"
+
+[metrics]
+preset = "standard"
+every_steps = 10
+
+[evaluations.fid50k_train]
+factory = "hypergan.image_metrics:InceptionFID"
+inputs = { generated = "generated", reference = "reference" }
+every = 2500
+timeout = 3600
+on_error = "fail"
+on_busy = "skip"
+device = "cuda"
+samples = 50000
+batch_size = 128
+seed = 34002
+
+[evaluations.fid50k_train.args]
+weights_path = "https://github.com/toshas/torch-fidelity/releases/download/v0.2.0/weights-inception-2015-12-05-6726825d.pth"
+weights_sha256 = "6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2"
+
+[evaluations.fid50k_train.data]
+builtin = "cifar10"
+args = { root = "~/.hypergan/cache/cifar10", split = "train", sampling = "sequential", horizontal_flip = false }
+
+[[losses]]
+type = "adversarial"
+critic = "discriminator"
+weight = 1.0
+penalty = 1.0
+
+[[losses]]
+type = "prior"
+rows = "full"

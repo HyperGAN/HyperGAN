@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 
 DEFAULT_METRIC_TARGET_FPS = 2.0
+DEFAULT_PREVIEW_TARGET_FPS = 0.2
 MIN_TARGET_FPS = 0.1
 MAX_TARGET_FPS = 30.0
 DEFAULT_WARMUP_STEPS = 10
@@ -59,6 +60,23 @@ def resolve_metric_cadence_mode(metrics_spec: dict, *, default_every_steps: int 
     if type(every_steps) is int and every_steps != default_every_steps:
         return 'fixed'
     return 'adaptive'
+
+
+class PreviewCadence:
+    """Accumulate measured update time so evaluation pauses never advance the preview clock."""
+
+    def __init__(self, every):
+        self.every = every
+        self.elapsed = 0.0
+
+    def due(self, step, step_seconds):
+        if self.every != 'auto':
+            return self.every > 0 and step % self.every == 0
+        self.elapsed += step_seconds
+        if self.elapsed < 1.0 / DEFAULT_PREVIEW_TARGET_FPS:
+            return False
+        self.elapsed = 0.0
+        return True
 
 
 @dataclass(frozen=True)

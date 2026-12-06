@@ -333,6 +333,10 @@ class ScalarMetrics:
                 name='hypergan-scalar-metrics', daemon=True)
             self._thread.start()
 
+    @property
+    def pending(self):
+        return bool(self._pending)
+
     def _dispatch(self):
         from .cpu_worker_service import CPUServiceCancelled
         while True:

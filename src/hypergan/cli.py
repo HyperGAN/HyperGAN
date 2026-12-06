@@ -36,6 +36,10 @@ def _non_negative_int(value):
     return number
 
 
+def _preview_every(value):
+    return 'auto' if value == 'auto' else _positive_int(value)
+
+
 def _preview_keep(value):
     """Bound the retained preview history; 'all' keeps every published sample."""
     from .previews import KEEP_ALL
@@ -103,10 +107,10 @@ def _run_options(parser):
     parser.add_argument("--progress-json", action="store_true",
                         help="stream cadence-filtered JSONL progress, lifecycle events and a final result to stdout")
     previews = parser.add_mutually_exclusive_group()
-    previews.add_argument("--preview-every", type=_positive_int,
-                          help="publish an isolated EMA preview every N complete updates")
+    previews.add_argument("--preview-every", type=_preview_every, metavar="auto|N",
+                          help="sample at step 0, then about every 5 seconds of training (auto) or every N updates")
     previews.add_argument("--no-previews", dest="preview_every", action="store_const", const=0,
-                          help="disable periodic previews for this attempt")
+                          help="disable periodic previews after the step-0 sample")
     parser.set_defaults(preview_every=None)
     parser.add_argument("--preview-keep", type=_preview_keep, metavar="N",
                         help="retain at most N periodic previews; when the run outgrows N "

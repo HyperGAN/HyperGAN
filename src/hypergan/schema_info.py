@@ -416,9 +416,9 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer",
-                    "description": "Default step interval between preview grid renders (0 disables).",
-                    "default": 0,
+                    "type": "integer or string",
+                    "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
+                    "default": "auto",
                 },
                 "progress_every": {
                     "type": "integer",
@@ -506,9 +506,9 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer",
-                    "description": "Step interval between preview PNG image tile generations.",
-                    "default": 0,
+                    "type": "integer or string",
+                    "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
+                    "default": "auto",
                 },
                 "progress_every": {
                     "type": "integer",

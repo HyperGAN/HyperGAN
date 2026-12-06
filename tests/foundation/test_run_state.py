@@ -595,7 +595,7 @@ class _SampleExecution:
     def preview(self, target_dir, identity, *, keep):
         from hypergan.previews import publish_preview_payload
         from hypergan.run_controller import PreviewResult
-        if identity['sample_sequence'] == 1:
+        if self.step in (0, 1):
             payload = {'schema_version': 1, 'kind': 'ema-preview', 'identity': identity,
                        'name': identity['name'], 'step': self.step, 'count': 1,
                        'shape': [1, 1], 'samples': [[0.5]]}
@@ -647,9 +647,9 @@ def test_sample_request_is_rejected_when_its_own_preview_does_not_publish(tmp_pa
     # The earlier preview must not be reported as this request's sample.
     assert second['status'] == 'rejected'
     assert second['preview_path'] is None and second['step'] is None
-    expected = 'renderer crashed' if outcome == 'renderer-fails' else 'sample sequence 2 was not published'
+    expected = 'renderer crashed' if outcome == 'renderer-fails' else 'sample sequence 3 was not published'
     assert expected in second['error']
-    assert result['preview_count'] == 1
+    assert [record['step'] for record in result['previews']] == [0, 1]
 
 
 def test_remote_cluster_run_attachment_and_file_backed_stop(tmp_path, monkeypatch):

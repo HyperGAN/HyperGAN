@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Training captures an initial EMA sample at step 0, including with `--no-previews`. Periodic samples default to about one per five seconds of training. Set `--preview-every N` for a fixed step interval or `--preview-every auto` to restore automatic sampling. When a sample or scalar metric coincides with an interval evaluation, its result is published before the evaluation takes its snapshot.
+
 - **Add first-class ParticleGAN `unified_v18` integration (Law 2.4 ETC + Law 4.1 spatial critic capacity control) (`training.py`, `objective_program.py`, `distributed_training.py`, `aggregation.py`, `execution_profiles.py`, `schema_info.py`, `benchmarks/whitepaper/`, `tests/`).**
   - Wired `particlegan:unified_v18` across single-GPU and multi-GPU DDP training: record binding (`bind_unified_v18_record`, `_attach_unified_v18_critic_hook`, `collect_conv_layouts`, `collect_scalar_geometries`, generator secant probes), D-step-only Law 2.4 Empirical-Tangent Gaussian Convolution (`prepare_step_etc` / `clear_step_etc` cleanly scoped to the critic scoring phase in `_bound_scores`), `unified_v18` pullback support, DDP `etc_phase`, `ema_rt`, `p_mem`, and `_v18_g_peak_ref` synchronization, schema choices, and opt-in whitepaper configs (`cifar10-dcgan-bn-v18.toml`, `cifar10-dcgan-nonorm-relu-v18.toml`, `cifar10-convnext-sagan-36m-v18.toml`). Added CPU integration, 2-rank DDP replica-parity, and CUDA BF16 exact-`fwAD` regression tests.
 

@@ -122,6 +122,20 @@ def preview_budget(trainer, batch, inputs):
     return count, per_sample, budget, image_only
 
 
+def _initial_preview_batch(config):
+    """Draw real examples and conditioning without touching the training loader."""
+    import torch
+    from .recipes import construct
+    data = construct(config['data'])
+    try:
+        count = min(MAX_COUNT, config['sampling']['count'], config['training']['batch_size'])
+        return data(count, generator=torch.Generator().manual_seed(config['sampling']['seed']))
+    finally:
+        close = getattr(data, 'close', None)
+        if callable(close):
+            close()
+
+
 def render_preview(trainer, batch, identity):
     """Copy EMA state before eval: custom forwards cannot mutate live buffers."""
     import copy
@@ -136,6 +150,10 @@ def render_preview(trainer, batch, identity):
         torch.manual_seed(seed)
         random.seed(seed)
         np.random.seed(seed % (2 ** 32))
+        conditioning = 'last-completed-batch-cycled'
+        if batch is None and trainer.step == 0:
+            batch = _initial_preview_batch(trainer.config)
+            conditioning = 'initial-preview-batch-cycled'
         inputs = _inputs(trainer, batch)
         real = batch['real']
         count, per_sample, budget, image_only = preview_budget(trainer, batch, inputs)
@@ -173,7 +191,7 @@ def render_preview(trainer, batch, identity):
                 'inputs': {key: {'shape': list(value.shape), 'representation': 'png'}
                            if image_only and _image(value) else value.tolist()
                            for key, value in recorded_inputs.items()},
-                'conditioning': ('last-completed-batch-cycled' if _conditioned(
+                'conditioning': (conditioning if _conditioned(
                     trainer.config['sampling'].get('generated', 'generated'), trainer.config['components']) else 'unconditional'),
                 'resume_supported': False}
         if ids is not None:
@@ -241,7 +259,7 @@ def render_preview(trainer, batch, identity):
                     raise ValueError('Additional preview views must be bounded image batches')
                 encoded, grid = tensor_grid(value, dict(provenance, name=name,
                     particle_ids=None, source=trainer.config['sampling']['views'][name],
-                    conditioning=('last-completed-batch-cycled' if _conditioned(
+                    conditioning=(conditioning if _conditioned(
                         trainer.config['sampling']['views'][name], trainer.config['components']) else 'unconditional')))
                 payload[f'extra_image_grid_{index}'] = dict(grid, name=name,
                     source=trainer.config['sampling']['views'][name],

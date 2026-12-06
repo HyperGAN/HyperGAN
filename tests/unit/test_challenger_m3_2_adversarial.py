@@ -67,6 +67,7 @@ class TestCadenceWireThrough:
         # Verify previews
         preview_index = json.loads((run_dir / "previews" / "index.json").read_text())
         preview_steps = [p.get("step") for p in preview_index.get("previews", [])]
+        assert 0 in preview_steps, f"Step 0 preview missing: {preview_steps}"
         assert 2 in preview_steps, f"Step 2 preview missing: {preview_steps}"
         assert 4 in preview_steps, f"Step 4 preview missing: {preview_steps}"
         assert 6 in preview_steps, f"Step 6 preview missing: {preview_steps}"

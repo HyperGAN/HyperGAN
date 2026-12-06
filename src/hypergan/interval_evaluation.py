@@ -320,7 +320,7 @@ class IntervalEvaluations:
             return
         self._complete(key, source, receipt)
 
-    def _submit_pending(self):
+    def submit_pending(self):
         step = self.manifest['steps']
         keys = list(self.specs)
         while self.pending and not self.worker.busy:
@@ -393,6 +393,9 @@ class IntervalEvaluations:
             self._event(key, 'scheduled', step, evaluation_id=identity['evaluation_id'],
                         execution_mode=mode_info['mode'], training_paused=is_paused,
                         device=mode_info['eval_device'])
+        self._mark_queued()
+
+    def _mark_queued(self):
         for key, due_step in self.pending.items():
             record = self.manifest['evaluation_schedule'][key]
             if record['status'] != 'running':
@@ -402,8 +405,8 @@ class IntervalEvaluations:
             record['training_paused'] = False
             record['reason'] = 'worker_busy'
 
-    def schedule(self):
-        """Queue due metrics and submit the one that has waited longest.
+    def queue_due(self):
+        """Queue due metrics and report whether a snapshot can start at this boundary.
 
         A due metric that finds the evaluator busy stays pending and runs on the
         first boundary after the evaluator frees up, so a short cadence cannot
@@ -413,7 +416,7 @@ class IntervalEvaluations:
         step = self.manifest['steps']
         keys = list(self.specs)
         if not keys:
-            return
+            return False
         self.poll()
         for key in keys:
             spec = self.specs[key]
@@ -427,7 +430,9 @@ class IntervalEvaluations:
                 self._event(key, 'skipped', step, reason='worker_busy')
             else:
                 self.pending[key] = step
-        self._submit_pending()
+        if self.worker.busy:
+            self._mark_queued()
+        return bool(self.pending and not self.worker.busy)
 
     def _abort_active_for_stop(self):
         source = self.worker.source
@@ -454,7 +459,7 @@ class IntervalEvaluations:
             if self.worker.future is not None and self.worker.future.done():
                 self.poll()
                 if not self.worker.busy and self.pending:
-                    self._submit_pending()
+                    self.submit_pending()
                 continue
             if stop_requested():
                 self._abort_active_for_stop()
@@ -462,7 +467,7 @@ class IntervalEvaluations:
             self.poll()
             if not self.worker.busy:
                 if self.pending:
-                    self._submit_pending()
+                    self.submit_pending()
                 continue
             changed = self.sync_progress()
             if on_tick is not None:

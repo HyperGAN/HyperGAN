@@ -89,7 +89,6 @@ cudnn_allow_tf32 = true
 
 [run]
 checkpoint_every = 5000
-preview_every = 5000
 progress_every = 100
 
 [checkpoints]
@@ -97,10 +96,6 @@ keep_last = 3
 keep_every = 25000
 keep_best = { metric = "fid50k_train", mode = "min", count = 2 }
 export_bundle = "on_eval"
-
-[sampling]
-count = 64
-seed = 123
 
 [metrics]
 preset = "standard"

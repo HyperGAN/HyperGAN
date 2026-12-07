@@ -109,7 +109,7 @@ class IntrospectTests(unittest.TestCase):
 
     def test_cli_introspects_commands_subcommands_and_global_flags(self):
         cli = self.data["cli"]
-        self.assertEqual(cli["total"], 52)
+        self.assertEqual(cli["total"], 53)
         self.assertEqual(len(cli["groups"]), 6)
 
         global_flag_strs = " ".join(f["flags"] for f in cli["global_flags"])
@@ -128,7 +128,8 @@ class IntrospectTests(unittest.TestCase):
                     self.assertNotIn("--quiet", opt["flags"])
                     self.assertNotIn("--experimental", opt["flags"])
 
-        self.assertEqual(len(top_by_name), 42)
+        self.assertEqual(len(top_by_name), 43)
+        self.assertIn("join", top_by_name)
         self.assertEqual(nested_count, 10)
 
         # Alias deduplication
@@ -143,10 +144,10 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_19_sections_and_142_fields(self):
+    def test_schema_introspects_19_sections_and_166_fields(self):
         schema = self.data["schema"]
         self.assertEqual(schema["total_sections"], 19)
-        self.assertEqual(schema["total_fields"], 142)
+        self.assertEqual(schema["total_fields"], 166)
         self.assertEqual(len(schema["top_level"]), 5)
         self.assertEqual(len(schema["sections"]), 14)
 
@@ -155,7 +156,7 @@ class IntrospectTests(unittest.TestCase):
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
         self.assertEqual(len(sec_map["losses"]["fields"]), 13)
-        self.assertEqual(len(sec_map["federated"]["fields"]), 29)
+        self.assertEqual(len(sec_map["federated"]["fields"]), 53)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")
         self.assertEqual(sec_map["federated"]["toml_header"], "[federated]")

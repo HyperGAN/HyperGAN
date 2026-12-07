@@ -50,10 +50,13 @@ def test_constants_match_contract():
     assert ROLES == ("master", "worker", "local")
     assert MERGE_RULES == ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco")
     assert STALENESS_MODES == ("constant", "polynomial", "hinge")
-    assert OPT_SYNC_MODES == ("merge", "master", "local")
+    assert OPT_SYNC_MODES == ("merge", "moments_only", "master", "local")
     assert EMA_MODES == ("master", "merge")
     assert WIRE_DTYPES == ("float32", "bfloat16", "float16")
     assert STOP_ON_MODES == ("effective_steps", "master_steps")
+    assert fed_config.STEP_SCALE_MODES == ("auto", "linear", "sqrt", "none")
+    assert fed_config.QUORUM_AGGREGATORS == ("mean", "trimmed_mean")
+    assert fed_config.TLS_MODES == ("off", "auto", "cert")
     assert FEDERATED_LAUNCH_KEYS == (
         "role",
         "bind",
@@ -65,6 +68,19 @@ def test_constants_match_contract():
         "sync_timeout",
         "max_payload_bytes",
         "fail_on_worker_error",
+        "heartbeat_interval",
+        "worker_lease_seconds",
+        "reconnect_max_seconds",
+        "reconnect_max_backoff",
+        "preemption_flush_timeout",
+        "min_flush_steps",
+        "max_snapshot_lag",
+        "max_connections",
+        "label",
+        "tls",
+        "tls_cert",
+        "tls_key",
+        "tls_pin",
     )
     assert set(FEDERATED_LAUNCH_KEYS) < set(FEDERATED_FIELDS)
 

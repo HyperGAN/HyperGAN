@@ -4,6 +4,11 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add idempotence-safe `--init-from` structural weight transfer across CLI, Python API, single-process, and replicated execution (`weight_transfer.py`, `single_execution.py`, `replicated_worker.py`, `replicated_execution.py`, `run_controller.py`, `training.py`, `execution.py`, `api.py`, `cli.py`, `bounded_cli_output.py`, `tests/unit/test_init_from.py`).**
+  - Added `--init-from` (supporting run dirs, slugs, names, `TARGET:STEP`/`TARGET:best`/`TARGET:latest`, explicit single-process/distributed checkpoints, and exported EMA `model.pt` bundles), `--init-checkpoint`, `--init-optimizers {auto,matched,unchanged,none}`, `--init-ema {checkpoint,live}`, and `--init-strict-ambiguous` to `hypergan train` and `hg.prepare` / `hg.train` / `hg.launch`.
+  - Uses torch-free HNDL source plan re-resolution (with symbolic `shape_fn` support for pretrained providers and graceful Tier-4 fallback) paired with `hndl.torch.load_matched_state_dict` to transfer weights across architecture changes (parallel branches, grown `for` loops, inserted layers), syncing EMA weights (`ema == live` for newly added parameters), priors, and sparse remapped optimizer states (including `UnifiedV18`/`UnifiedV17` critic architecture-sensitive resets and shared-record seeding in `unchanged` mode).
+  - Enforces repeat-`train` idempotence via canonical `manifest.json["init_from"]` provenance and durable `<run_dir>/init_transfer.json` audit receipts (resuming cleanly on repeat with matching `--init-from` and rejecting mismatched `--init-from` with `ConfigError`), preserves strict same-architecture `hypergan resume` with actionable `--init-from` hints on `components.*` diffs, verifies cross-rank `_shared_digest` agreement in replicated workers, and prints a concise launch transfer summary before step 0.
+
 - The sample history slider keeps its focus and responds to an ongoing drag or arrow-key navigation when new samples arrive.
 
 - **Add frozen DINOv3 ViT-S/16 + zero-norm 2D-RoPE Transformer critic example (`examples/cifar10-pure-transformer-dinov3-nonorm.toml`).**

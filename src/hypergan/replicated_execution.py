@@ -202,11 +202,11 @@ def _policy(profile, values):
 
 
 class ReplicatedExecutionFactory:
-    def __init__(self, profile, *, service_policy=None):
-        self.profile, self.service_policy = profile, service_policy
+    def __init__(self, profile, *, service_policy=None, init_spec=None):
+        self.profile, self.service_policy, self.init_spec = profile, service_policy, init_spec
 
     def __call__(self, config):
-        return ReplicatedExecution(config, self.profile, service_policy=self.service_policy)
+        return ReplicatedExecution(config, self.profile, service_policy=self.service_policy, init_spec=self.init_spec)
 
 
 class ReplicatedExecution:
@@ -219,8 +219,9 @@ class ReplicatedExecution:
         return {'runtime': {'device': 'cuda' if cuda else 'cpu', 'backend': 'nccl' if cuda else 'gloo', 'runtime_checked': False},
                 'source': {'runtime_checked': False}}
 
-    def __init__(self, config, profile, *, service_policy=None):
+    def __init__(self, config, profile, *, service_policy=None, init_spec=None):
         self.config = config
+        self.init_spec = dict(init_spec) if init_spec is not None else None
         if config['sampling']['count'] > MAX_SAMPLE_COUNT:
             raise ValueError(f'Replicated final inference sample count exceeds {MAX_SAMPLE_COUNT}; no samples were truncated')
         self.profile = _profile(profile, config)
@@ -325,8 +326,42 @@ class ReplicatedExecution:
     def start(self):
         self._open()
         info = self.information
+        init_receipt = None
+        if self.init_spec is not None:
+            attempt_dir = Path(self.context['attempt_dir']).resolve()
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.init-transfer-', dir=attempt_dir) as tmp:
+                receipt_path = Path(tmp) / 'receipt.json'
+                payload = {
+                    'checkpoint_path': self.init_spec['checkpoint_path'],
+                    'optimizer_mode': self.init_spec['optimizer_mode'],
+                    'ema_mode': self.init_spec['ema_mode'],
+                    'min_similarity': self.init_spec.get('min_similarity', 0.45),
+                    'strict_ambiguous': bool(self.init_spec.get('strict_ambiguous', False)),
+                    'receipt_path': str(receipt_path),
+                }
+                results = self._results(self._command('init-transfer', payload), expected_step=0)
+                try:
+                    shared_sha = results[0].get('shared_sha256')
+                    receipt_sha = results[0].get('receipt_sha256')
+                    if not isinstance(shared_sha, str) or not isinstance(receipt_sha, str):
+                        raise ValueError('Invalid init-transfer result digests from workers')
+                    if any(
+                        item.get('shared_sha256') != shared_sha or item.get('receipt_sha256') != receipt_sha
+                        for item in results
+                    ):
+                        raise ValueError('Ranks disagree on shared state or receipt after --init-from weight transfer')
+                    self.service.assert_healthy()
+                    if not receipt_path.is_file():
+                        raise ValueError('Rank 0 did not write init-transfer receipt')
+                    init_receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+                    if hashlib.sha256(_encoded(init_receipt)).hexdigest() != receipt_sha:
+                        raise ValueError('Init-transfer receipt digest mismatch')
+                except BaseException as error:
+                    self._fail(error)
         return ExecutionInfo(step=self.step, data_identity=info['data_identity'],
-            recovery_reasons=info['recovery_reasons'], checkpoint_metadata={}, environment=info['environment'])
+            recovery_reasons=info['recovery_reasons'], checkpoint_metadata={}, environment=info['environment'],
+            init_transfer=init_receipt)
 
     def restore(self, run_dir, checkpoint, run_id, config_sha256, *, allow_dependency_change=False):
         if str(Path(run_dir).resolve()) != self.context['run_dir'] or run_id != self.context['run_id']:
@@ -636,7 +671,7 @@ class ReplicatedExecution:
 def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
               checkpoint_every=1000, max_seconds=None, stop_after_steps=None,
               on_event=None, preview_every='auto', preview_keep=None, preview_keep_source=None,
-              preview_name=None):
+              preview_name=None, init_spec=None):
     """Internal shared-controller training; numerical imports remain in workers."""
     config = _normalize_runner_config(config_path)
     resolved_profile = _resolve_profile(profile, config)
@@ -651,7 +686,8 @@ def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
         preview_every=preview_every, preview_keep=preview_keep,
         preview_keep_source=preview_keep_source,
         preview_name=sample_name(preview_name),
-        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy))
+        init_spec=init_spec,
+        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy, init_spec=init_spec))
 
 
 def run_follower(config, run_dir, steps=None, *, profile, service_policy=None,

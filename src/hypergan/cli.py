@@ -492,6 +492,19 @@ def _parser():
             p.add_argument("-n", "--name", default=None, help="custom experiment name / slug for the run")
             p.add_argument("--run-dir", type=Path, required=False, default=None, help="new run directory, or an existing run to resume")
             p.add_argument("--config", dest="config_opt", type=Path, default=None, help="explicit configuration file override")
+            p.add_argument("--init-from", dest="init_from", default=None,
+                           help="warm-start weights from a prior run (path/slug/name, optional :STEP/:best/:latest), checkpoint dir, or exported model.pt")
+            p.add_argument("--init-checkpoint", dest="init_checkpoint", default=None,
+                           help="checkpoint selector for --init-from (latest, best, step number, or path)")
+            p.add_argument("--init-optimizers", dest="init_optimizers",
+                           choices=("auto", "matched", "unchanged", "none"), default="auto",
+                           help="optimizer state transfer policy for --init-from (default: auto)")
+            p.add_argument("--init-ema", dest="init_ema",
+                           choices=("checkpoint", "live"), default="checkpoint",
+                           help="EMA weight initialization policy for --init-from (default: checkpoint)")
+            p.add_argument("--init-strict-ambiguous", dest="init_strict_ambiguous",
+                           action="store_true", default=False,
+                           help="fail if HNDL structural weight matching encounters ambiguous layer matches")
         p.add_argument("-d", "--devices", default=None,
                        help="device(s) to train on: 0, 0,1, gpu0,gpu1, auto, cpu")
         p.add_argument("--checkpoint", default=None, help="target checkpoint: best, latest, step number, or path")
@@ -940,6 +953,11 @@ def _reconstruct_argv_for_reexec(argv, old_config_str, new_config_str, run_dir_s
             else:
                 new_args.append(arg)
             idx += 1
+            continue
+
+        if arg in ("--init-from", "--init-checkpoint", "--init-optimizers", "--init-ema") and idx + 1 < len(argv):
+            new_args.extend([arg, argv[idx + 1]])
+            idx += 2
             continue
 
         if not replaced_config and not arg.startswith("-") and _arg_matches_config(arg, old_p, orig_arg_str):
@@ -2177,6 +2195,19 @@ def _dispatch(args, *, output=None):
                 resume_options = dict(options)
                 if getattr(args, "allow_dependency_change", False):
                     resume_options["allow_dependency_change"] = True
+                if not is_resume_cmd:
+                    if getattr(args, "init_from", None) is None and getattr(args, "init_checkpoint", None) is not None:
+                        raise ValueError("--init-checkpoint requires --init-from")
+                    if getattr(args, "init_from", None) is not None:
+                        from .weight_transfer import resolve_init_provenance
+                        resume_options["_repeat_train"] = True
+                        resume_options["_init_spec"] = resolve_init_provenance(
+                            args.init_from,
+                            init_checkpoint=getattr(args, "init_checkpoint", None),
+                            optimizer_mode=getattr(args, "init_optimizers", "auto"),
+                            ema_mode=getattr(args, "init_ema", "checkpoint"),
+                            strict_ambiguous=bool(getattr(args, "init_strict_ambiguous", False)),
+                        )
                 prepared = hg.prepare_resume(args.run_dir, getattr(args, "checkpoint", None), resume_model, steps=getattr(args, "steps", None), sets=sets, **resume_options)
             else:
                 config_path = target_path
@@ -2222,9 +2253,19 @@ def _dispatch(args, *, output=None):
                 if is_cpu_override:
                     m = hg.override(m, {"train.device": "cpu"})
 
+                train_options = dict(options)
+                if getattr(args, "init_from", None) is not None or getattr(args, "init_checkpoint", None) is not None:
+                    train_options.update(
+                        init_from=getattr(args, "init_from", None),
+                        init_checkpoint=getattr(args, "init_checkpoint", None),
+                        init_optimizers=getattr(args, "init_optimizers", "auto"),
+                        init_ema=getattr(args, "init_ema", "checkpoint"),
+                        init_strict_ambiguous=bool(getattr(args, "init_strict_ambiguous", False)),
+                    )
+
                 if not explicit_run_dir and (args.run_dir / "manifest.json").is_file() and os.environ.get("_HYPERGAN_REEXEC") != "1":
                     try:
-                        hg.prepare(m, args.run_dir, args.steps, **options)
+                        hg.prepare(m, args.run_dir, args.steps, **train_options)
                     except ValueError as exc:
                         if hg._config_differs(exc):
                             old_run_dir = args.run_dir
@@ -2276,7 +2317,7 @@ def _dispatch(args, *, output=None):
 
                 _maybe_reexec(run_spec, ws_path, ws_data, args.run_dir, _cli_argv(args), prepare=_record_launch)
 
-                prepared = hg.prepare(m, args.run_dir, args.steps, **options)
+                prepared = hg.prepare(m, args.run_dir, args.steps, **train_options)
 
             _warnings(prepared.config)
             from .metrics import manual_evaluation_hint, manual_evaluation_reminder

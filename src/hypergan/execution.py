@@ -623,6 +623,12 @@ class PreparedExecution:
     allow_device_change: bool = False
     allow_batch_size_change: bool = False
     allow_dependency_change: bool = False
+    init_from: object = None
+    init_checkpoint: object = None
+    init_optimizers: str = 'auto'
+    init_ema: str = 'checkpoint'
+    init_strict_ambiguous: bool = False
+    init_spec: object = None
 
     def run(self, *, on_event=None):
         exec_cfg = _execution(self.profile)
@@ -638,13 +644,18 @@ class PreparedExecution:
                 profile=self.profile, service_policy=self.service_policy, devices=self.devices,
                 device=self.device,
                 nodes=self.nodes, node_rank=self.node_rank, rendezvous=self.rendezvous,
-                strategy=self.strategy, sync_every=self.sync_every, **self.controls)
+                strategy=self.strategy, sync_every=self.sync_every,
+                init_from=self.init_from, init_checkpoint=self.init_checkpoint,
+                init_optimizers=self.init_optimizers, init_ema=self.init_ema,
+                init_strict_ambiguous=self.init_strict_ambiguous,
+                **self.controls)
         else:
             current = prepare_resume(self.run_dir, self.checkpoint, self.config_path,
                 steps=self.steps, _repeat_train=self.repeat_train,
                 _allow_device_change=self.allow_device_change,
                 _allow_batch_size_change=self.allow_batch_size_change,
                 allow_dependency_change=self.allow_dependency_change,
+                _init_spec=self.init_spec,
                 profile=self.profile, service_policy=self.service_policy, devices=self.devices,
                 device=self.device,
                 nodes=self.nodes, node_rank=self.node_rank, rendezvous=self.rendezvous,
@@ -653,6 +664,8 @@ class PreparedExecution:
             raise FileExistsError(f'Run directory appeared after training was prepared: {self.run_dir}')
         if fingerprint(current.config) != fingerprint(self.config) or not _same(_execution(current.profile), _execution(self.profile)):
             raise ValueError('Prepared numerical configuration or execution identity changed')
+        if self.operation == 'train' and not _same(current.init_spec, self.init_spec):
+            raise ValueError('Prepared --init-from weight-transfer source changed')
         if self.repeat_train and not _same(config_values(current.config), config_values(self.config)):
             raise ValueError('Prepared training configuration changed')
         if self.operation == 'train' or self.controls.get('preview_every') or enabled_custom(current.config):
@@ -677,6 +690,8 @@ class PreparedExecution:
             # exactly that (steps included); reloading config_path or manifest would drop it.
             config, steps = _launch_config(current.config, self.config_path), None
         if self.operation == 'train':
+            if self.init_spec is not None:
+                options = dict(options, init_spec=self.init_spec)
             return run_train(config, self.run_dir, steps,
                              on_event=on_event, **options, **self.controls)
         return run_resume(self.run_dir, self.checkpoint, config,
@@ -731,11 +746,23 @@ def _is_follower_launch(profile, devices, config_path, steps, run_dir):
 
 def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_policy=None,
                   devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
+                  init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint',
+                  init_strict_ambiguous=False,
                   checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                   preview_every=None, preview_keep=None, preview_keep_source=None,
                   preview_name=None):
     """Create a run or resume its latest full checkpoint with the same configuration."""
     from .run_controller import _controls, resolve_preview_keep
+    from .weight_transfer import resolve_init_provenance, validate_init_options
+
+    opt_mode, ema_mode, strict_amb, _ = validate_init_options(
+        optimizer_mode=init_optimizers,
+        ema_mode=init_ema,
+        strict_ambiguous=init_strict_ambiguous,
+    )
+    if init_from is None and init_checkpoint is not None:
+        raise ValueError('init_checkpoint requires init_from')
+
     raw_profile = profile
     raw_devices = devices
     run_dir = Path(run_dir).resolve() if run_dir is not None else None
@@ -746,8 +773,19 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
         context_path=run_dir if run_dir else config_path
     )
     profile = _profile(profile, config)
-    if run_dir is not None and not _is_follower(profile, config) and run_dir.exists() and _is_run(run_dir):
+    is_follower = _is_follower(profile, config)
+    init_spec = None
+    if init_from is not None and not is_follower:
+        init_spec = resolve_init_provenance(
+            init_from,
+            init_checkpoint=init_checkpoint,
+            optimizer_mode=opt_mode,
+            ema_mode=ema_mode,
+            strict_ambiguous=strict_amb,
+        )
+    if run_dir is not None and not is_follower and run_dir.exists() and _is_run(run_dir):
         return prepare_resume(run_dir, config_path=config_path, steps=steps, _repeat_train=True,
+            _init_spec=init_spec,
             profile=raw_profile, service_policy=service_policy, devices=raw_devices, device=device,
             nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
             checkpoint_every=checkpoint_every, max_seconds=max_seconds,
@@ -772,12 +810,15 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
                     preview_keep=preview_keep, preview_keep_source=preview_keep_source,
                     preview_name=preview_name)
     return PreparedExecution('train', config, run_dir, config_path, None, steps, profile, policy, controls, False,
-                             devices, nodes, node_rank, rendezvous, strategy, sync_every, device)
+                             devices, nodes, node_rank, rendezvous, strategy, sync_every, device,
+                             init_from=init_from, init_checkpoint=init_checkpoint,
+                             init_optimizers=opt_mode, init_ema=ema_mode,
+                             init_strict_ambiguous=strict_amb, init_spec=init_spec)
 
 
 def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _repeat_train=False,
                    _allow_device_change=False, _allow_batch_size_change=False,
-                   allow_dependency_change=False,
+                   allow_dependency_change=False, _init_spec=None,
                    profile=None, service_policy=None, devices=None, device=None,
                    nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
                    checkpoint_every=None, max_seconds=None, stop_after_steps=None,
@@ -868,6 +909,9 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
     allow_batch_size_change = bool(_allow_batch_size_change)
     if not is_follower:
         if _repeat_train:
+            if _init_spec is not None:
+                from .weight_transfer import verify_init_provenance_match
+                verify_init_provenance_match(manifest.get('init_from'), _init_spec)
             original = config_values(resolve_config(manifest['config']))
             changed = _differences(config_values(config), original)
             if changed and not resume_compatible(
@@ -879,9 +923,15 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
             ):
                 # Resolved defaults are part of the recorded configuration, so a default
                 # that changed between releases surfaces here instead of silently applying.
-                remedy = ('`hypergan resume RUN --config CONFIG` continues this run with changed '
-                          'observation settings' if set(changed) <= {'metrics', 'samplers', 'checkpoints'} else
-                          'use a new run directory for a different numerical configuration')
+                if set(changed) <= {'metrics', 'samplers', 'checkpoints'}:
+                    remedy = '`hypergan resume RUN --config CONFIG` continues this run with changed observation settings'
+                elif 'components' in changed:
+                    remedy = (
+                        f'use a new run directory for a different numerical configuration '
+                        f'(or warm-start with `hypergan train <new.toml> --init-from {run_dir}`)'
+                    )
+                else:
+                    remedy = 'use a new run directory for a different numerical configuration'
                 raise ConfigError('Training configuration differs from the original run in '
                                   + ', '.join(changed) + '; ' + remedy)
         if fingerprint(config) != manifest['config_sha256']:
@@ -895,9 +945,15 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
                     or fingerprint(manifest['config']) != manifest['config_sha256']):
                 diffs = getattr(compat, 'differences', ())
                 diff_str = f" in {', '.join(diffs)}" if diffs else ""
+                hint = (
+                    f" To warm-start a modified architecture from this run's weights, run: "
+                    f"hypergan train <new.toml> --init-from {run_dir}"
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ""
+                )
                 raise ConfigError(f'Resume configuration differs from the original run{diff_str}; only an increased '
                                   'training.steps with unchanged constant learning rate (lr_floor=1), or enabling '
-                                  'pinned training-image skipping, or changing its pixel cache, is allowed')
+                                  'pinned training-image skipping, or changing its pixel cache, is allowed' + hint)
     profile = _profile(profile, config)
     execution = _execution(profile)
     is_follower = is_follower or (execution is not None and execution.get('node_rank', 0) > 0)
@@ -928,7 +984,7 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
     return PreparedExecution('resume', config, run_dir, config_path, checkpoint, steps, profile, policy, controls, _repeat_train,
                              devices, nodes, node_rank, rendezvous, strategy, sync_every,
                              device, allow_device_change, allow_batch_size_change,
-                             bool(allow_dependency_change))
+                             bool(allow_dependency_change), init_spec=_init_spec)
 
 
 def train(config_path, run_dir, steps=None, *, on_event=None, **options):

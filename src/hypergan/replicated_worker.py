@@ -260,4 +260,65 @@ def handle_command(state, operation, payload):
             trainer._poisoned = True
             trainer.checkpoint_ready = False
             raise
+    if operation == 'init-transfer':
+        def validate():
+            if state.get('follower') or state['rank'] != 0:
+                return
+            path = Path(payload['receipt_path'])
+            attempt_dir = Path(context['attempt_dir']).resolve()
+            if (not path.is_absolute() or path != path.resolve()
+                    or path.name != 'receipt.json'
+                    or path.parent.parent != attempt_dir
+                    or not path.parent.name.startswith('.init-transfer-')
+                    or not path.parent.is_dir() or path.parent.is_symlink()
+                    or path.exists() or path.is_symlink()):
+                raise ValueError('Init-transfer receipt path differs from the current attempt')
+
+        def apply():
+            from .distributed_checkpoints import _rank_state, _shared_digest
+            from .run_state import atomic_json
+            from .weight_transfer import apply_init_transfer, resolve_init_source
+
+            if trainer.step != 0:
+                raise ValueError('Weight transfer is only supported at step 0')
+            rng = capture_rng()
+            streams = {name: stream.get_state() for name, stream in trainer.streams.items()}
+            try:
+                source = resolve_init_source(payload['checkpoint_path'])
+                receipt = apply_init_transfer(
+                    trainer,
+                    source,
+                    optimizer_mode=payload['optimizer_mode'],
+                    ema_mode=payload['ema_mode'],
+                    min_similarity=payload.get('min_similarity', 0.45),
+                    strict_ambiguous=bool(payload.get('strict_ambiguous', False)),
+                )
+                strategy = getattr(trainer, 'aggregation_strategy', None)
+                if strategy is not None and callable(getattr(strategy, 'initialize', None)):
+                    strategy.initialize()
+                if trainer.device.type == 'cuda':
+                    torch.cuda.synchronize(trainer.device)
+                shared_sha = _shared_digest(_rank_state(trainer, state['batch']))
+                receipt_sha = hashlib.sha256(_encoded(receipt)).hexdigest()
+                if not state.get('follower') and state['rank'] == 0:
+                    atomic_json(Path(payload['receipt_path']), receipt)
+                return shared_sha, receipt_sha
+            finally:
+                restore_rng(rng)
+                for name, value in streams.items():
+                    trainer.streams[name].set_state(value)
+
+        trainer.checkpoint_ready = False
+        try:
+            trainer._phase('init-transfer validation', validate, force=True)
+            shared_sha, receipt_sha = trainer._phase('init-transfer', apply, force=True)
+            peer_digests = trainer._exchange('init-transfer agreement', {'shared': shared_sha, 'receipt': receipt_sha})
+            if any(peer != {'shared': shared_sha, 'receipt': receipt_sha} for peer in peer_digests):
+                raise ValueError('Ranks disagree on shared numerical state or receipt after --init-from weight transfer')
+            trainer.checkpoint_ready = True
+            return {**_ready(state), 'shared_sha256': shared_sha, 'receipt_sha256': receipt_sha}
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
     raise ValueError(f'Unknown replicated execution operation: {operation}')

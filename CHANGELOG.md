@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add frozen DINOv3 ViT-S/16 + zero-norm 2D-RoPE Transformer critic example (`examples/cifar10-pure-transformer-dinov3-nonorm.toml`).**
+  - Pairs the exact knob-driven `10.90M` pure zero-norm 2D-RoPE Transformer generator (`5` blocks @ `8×8×384` + `2` blocks @ `16×16×128`) with a frozen `21.60M` DINOv3 ViT-S/16 `multidepth` backbone (`blocks 2, 5, 8, 11` + `8×8` patch mean RGB) topped by a simple knob-driven `5.05M` (`3`-block, `dim=384`, `heads=6`) zero-norm 2D-RoPE Transformer head (`pool_tokens(mean) → linear(1)`), running in `float32` (TF32) to preserve exact `fwAD` R1 gradients through the frozen ViT backbone (`ema = 0.995`, `batch_size = 64`).
+
 - **Add knob-driven 100% scratch Pure Zero-Norm 2D-RoPE Transformer GAN whitepaper config (`benchmarks/whitepaper/cifar10-pure-transformer-nonorm-v18.toml`, `benchmarks/whitepaper/README.md`, `tests/unit/test_whitepaper_benchmark_configs.py`).**
   - Added a scalable HNDL `0.15.0` pure Transformer GAN for CIFAR-10 (`18.71M` total: `10,902,156` G / `7,809,409` D) built from a reusable `def nonorm_block(...)` macro + `for _ in range(${layers}):` loops and top-level `[networks.*.args.parameters]` quality/capacity knobs (`dim8`, `dim16`, `s8_layers`, `s16_layers`, `heads_s8`, `heads_s16`, `mlp_ratio`). Uses zero convolutions, zero normalization layers, zero layer-scale, zero DiffAugment, and native 2D Axial RoPE across both Generator (`8×8 → pixel_shuffle(2) → 16×16 → pixel_shuffle(2) → 32×32`) and Discriminator (`patch_embed(2×2)` mirror), running on `particlegan:unified_v18` with `bf16_channels_last`, exact `fwAD` SDPA, and `ema = 0.995`.
 

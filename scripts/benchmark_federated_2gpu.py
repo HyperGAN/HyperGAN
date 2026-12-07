@@ -551,6 +551,13 @@ def _as_int(value: Any) -> int | None:
     return None
 
 
+def _first_not_none(*values: Any) -> Any:
+    for val in values:
+        if val is not None:
+            return val
+    return None
+
+
 def _parse_events_jsonl(events_path: Path) -> dict[str, Any]:
     """Scan ``events.jsonl`` for loss finiteness and staleness distribution."""
     loss_keys = ("loss/d_total", "loss/g_total", "loss/prior_regularizer")
@@ -644,17 +651,14 @@ def parse_run_metrics(
 
     status = str(summary.get("status") or manifest.get("status") or "unknown")
     config_sha256 = manifest.get("config_sha256") or fed_doc.get("config_sha256")
-    master_steps = _as_int(summary.get("step")) or _as_int(manifest.get("steps")) or 0
+    master_steps = _first_not_none(_as_int(summary.get("step")), _as_int(manifest.get("steps")), 0)
 
-    d_loss = _as_finite_float(latest.get("loss/d_total"))
-    if d_loss is None:
-        d_loss = events_info["last_losses"].get("loss/d_total")
-    g_loss = _as_finite_float(latest.get("loss/g_total"))
-    if g_loss is None:
-        g_loss = events_info["last_losses"].get("loss/g_total")
-    prior_loss = _as_finite_float(latest.get("loss/prior_regularizer"))
-    if prior_loss is None:
-        prior_loss = events_info["last_losses"].get("loss/prior_regularizer")
+    d_loss = _first_not_none(_as_finite_float(latest.get("loss/d_total")), events_info["last_losses"].get("loss/d_total"))
+    g_loss = _first_not_none(_as_finite_float(latest.get("loss/g_total")), events_info["last_losses"].get("loss/g_total"))
+    prior_loss = _first_not_none(
+        _as_finite_float(latest.get("loss/prior_regularizer")),
+        events_info["last_losses"].get("loss/prior_regularizer"),
+    )
 
     losses_finite = (
         events_info["all_losses_finite"]
@@ -665,68 +669,61 @@ def parse_run_metrics(
 
     is_federated = merge_rule is not None
     if is_federated:
-        fed_sources = (manifest_fed, fed_doc)
-        effective_steps = None
-        for src in fed_sources:
-            effective_steps = _as_int(src.get("effective_steps"))
-            if effective_steps is not None:
-                break
-        if effective_steps is None:
-            effective_steps = _as_int(latest.get("federated/effective_steps"))
-        if effective_steps is None:
-            effective_steps = _as_int(events_info["latest_fed"].get("federated/effective_steps"))
-
-        merged_worker_steps = None
-        for src in fed_sources:
-            merged_worker_steps = _as_int(src.get("merged_worker_steps"))
-            if merged_worker_steps is not None:
-                break
-        if merged_worker_steps is None:
-            merged_worker_steps = _as_int(latest.get("federated/merged_worker_steps"))
-        if merged_worker_steps is None:
-            merged_worker_steps = _as_int(events_info["latest_fed"].get("federated/merged_worker_steps")) or 0
-
+        effective_steps = _first_not_none(
+            _as_int(manifest_fed.get("effective_steps")),
+            _as_int(fed_doc.get("effective_steps")),
+            _as_int(latest.get("federated/effective_steps")),
+            _as_int(events_info["latest_fed"].get("federated/effective_steps")),
+        )
+        merged_worker_steps = _first_not_none(
+            _as_int(manifest_fed.get("merged_worker_steps")),
+            _as_int(fed_doc.get("merged_worker_steps")),
+            _as_int(latest.get("federated/merged_worker_steps")),
+            _as_int(events_info["latest_fed"].get("federated/merged_worker_steps")),
+            0,
+        )
         if effective_steps is None:
             effective_steps = master_steps + merged_worker_steps
 
-        sync_count = None
-        for src in fed_sources:
-            sync_count = _as_int(src.get("syncs"))
-            if sync_count is None:
-                sync_count = _as_int(src.get("sync_count"))
-            if sync_count is not None:
-                break
-        if sync_count is None:
-            sync_count = _as_int(latest.get("federated/syncs"))
-        if sync_count is None:
-            sync_count = _as_int(events_info["latest_fed"].get("federated/syncs"))
+        sync_count = _first_not_none(
+            _as_int(manifest_fed.get("syncs")),
+            _as_int(manifest_fed.get("sync_count")),
+            _as_int(fed_doc.get("syncs")),
+            _as_int(fed_doc.get("sync_count")),
+            _as_int(latest.get("federated/syncs")),
+            _as_int(events_info["latest_fed"].get("federated/syncs")),
+        )
         if sync_count is None:
             sync_count = sum(
-                (_as_int(w.get("sync_count")) or _as_int(w.get("syncs")) or 0) for w in worker_receipts
+                _first_not_none(_as_int(w.get("sync_count")), _as_int(w.get("syncs")), 0)
+                for w in worker_receipts
             )
 
-        rejected_syncs = (
-            _as_int(manifest_fed.get("rejected"))
-            or _as_int(fed_doc.get("rejected"))
-            or _as_int(latest.get("federated/rejected"))
-            or _as_int(events_info["latest_fed"].get("federated/rejected"))
-            or 0
+        rejected_syncs = _first_not_none(
+            _as_int(manifest_fed.get("rejected")),
+            _as_int(fed_doc.get("rejected")),
+            _as_int(latest.get("federated/rejected")),
+            _as_int(events_info["latest_fed"].get("federated/rejected")),
+            0,
         )
 
-        # Staleness statistics
-        mean_staleness = _as_finite_float(manifest_fed.get("mean_staleness")) or _as_finite_float(
-            fed_doc.get("mean_staleness")
+        # Staleness statistics (preserve valid 0.0 values)
+        mean_staleness = _first_not_none(
+            _as_finite_float(manifest_fed.get("mean_staleness")),
+            _as_finite_float(fed_doc.get("mean_staleness")),
         )
-        max_staleness = _as_finite_float(manifest_fed.get("max_staleness")) or _as_finite_float(
-            fed_doc.get("max_staleness")
+        max_staleness = _first_not_none(
+            _as_finite_float(manifest_fed.get("max_staleness")),
+            _as_finite_float(fed_doc.get("max_staleness")),
         )
         samples = events_info["staleness_samples"]
         if mean_staleness is None:
             if samples:
                 mean_staleness = sum(samples) / len(samples)
             else:
-                mean_staleness = _as_finite_float(latest.get("federated/staleness")) or _as_finite_float(
-                    events_info["latest_fed"].get("federated/staleness")
+                mean_staleness = _first_not_none(
+                    _as_finite_float(latest.get("federated/staleness")),
+                    _as_finite_float(events_info["latest_fed"].get("federated/staleness")),
                 )
         if max_staleness is None:
             if samples:
@@ -734,52 +731,55 @@ def parse_run_metrics(
             else:
                 max_staleness = mean_staleness
 
-        # Wire traffic (MB in / out from master's perspective)
-        wire_mb_in = (
-            _as_finite_float(manifest_fed.get("wire_mb_in"))
-            or _as_finite_float(fed_doc.get("wire_mb_in"))
-            or _as_finite_float(latest.get("federated/wire_mb_in"))
-            or _as_finite_float(events_info["latest_fed"].get("federated/wire_mb_in"))
+        # Wire traffic (MB in / out from master's perspective; preserve valid 0.0 values)
+        wire_mb_in = _first_not_none(
+            _as_finite_float(manifest_fed.get("wire_mb_in")),
+            _as_finite_float(fed_doc.get("wire_mb_in")),
+            _as_finite_float(latest.get("federated/wire_mb_in")),
+            _as_finite_float(events_info["latest_fed"].get("federated/wire_mb_in")),
         )
-        wire_mb_out = (
-            _as_finite_float(manifest_fed.get("wire_mb_out"))
-            or _as_finite_float(fed_doc.get("wire_mb_out"))
-            or _as_finite_float(latest.get("federated/wire_mb_out"))
-            or _as_finite_float(events_info["latest_fed"].get("federated/wire_mb_out"))
+        wire_mb_out = _first_not_none(
+            _as_finite_float(manifest_fed.get("wire_mb_out")),
+            _as_finite_float(fed_doc.get("wire_mb_out")),
+            _as_finite_float(latest.get("federated/wire_mb_out")),
+            _as_finite_float(events_info["latest_fed"].get("federated/wire_mb_out")),
         )
         if wire_mb_in is None and worker_receipts:
-            total_worker_sent = sum(_as_int(w.get("bytes_sent")) or 0 for w in worker_receipts)
+            total_worker_sent = sum(_first_not_none(_as_int(w.get("bytes_sent")), 0) for w in worker_receipts)
             wire_mb_in = total_worker_sent / (1024 ** 2)
         if wire_mb_out is None and worker_receipts:
-            total_worker_recv = sum(_as_int(w.get("bytes_received")) or 0 for w in worker_receipts)
+            total_worker_recv = sum(_first_not_none(_as_int(w.get("bytes_received")), 0) for w in worker_receipts)
             wire_mb_out = total_worker_recv / (1024 ** 2)
 
-        excluded_frozen_bytes = (
-            _as_int(fed_doc.get("excluded_frozen_bytes"))
-            or _as_int(manifest_fed.get("excluded_frozen_bytes"))
-            or (
-                max((_as_int(w.get("excluded_frozen_bytes")) or 0) for w in worker_receipts)
-                if worker_receipts
-                else 0
-            )
+        excluded_frozen_bytes = _first_not_none(
+            _as_int(fed_doc.get("excluded_frozen_bytes")),
+            _as_int(manifest_fed.get("excluded_frozen_bytes")),
+            max(
+                (_first_not_none(_as_int(w.get("excluded_frozen_bytes")), 0) for w in worker_receipts),
+                default=0,
+            ),
         )
-        trainable_bytes = (
-            _as_int(fed_doc.get("trainable_bytes"))
-            or _as_int(manifest_fed.get("trainable_bytes"))
-            or 0
+        trainable_bytes = _first_not_none(
+            _as_int(fed_doc.get("trainable_bytes")),
+            _as_int(manifest_fed.get("trainable_bytes")),
+            0,
         )
         frozen_bytes_transmitted = (
-            (_as_int(fed_doc.get("frozen_bytes_transmitted")) or 0)
-            + (_as_int(manifest_fed.get("frozen_bytes_transmitted")) or 0)
+            _first_not_none(_as_int(fed_doc.get("frozen_bytes_transmitted")), 0)
+            + _first_not_none(_as_int(manifest_fed.get("frozen_bytes_transmitted")), 0)
             + sum(
-                (_as_int(w.get("frozen_bytes_sent")) or _as_int(w.get("frozen_bytes_transmitted")) or 0)
+                _first_not_none(
+                    _as_int(w.get("frozen_bytes_sent")),
+                    _as_int(w.get("frozen_bytes_transmitted")),
+                    0,
+                )
                 for w in worker_receipts
             )
         )
-        frozen_param_count = (
-            _as_int(fed_doc.get("frozen_param_count"))
-            or _as_int(manifest_fed.get("frozen_param_count"))
-            or 0
+        frozen_param_count = _first_not_none(
+            _as_int(fed_doc.get("frozen_param_count")),
+            _as_int(manifest_fed.get("frozen_param_count")),
+            0,
         )
         zero_frozen_bytes_ok = (frozen_bytes_transmitted == 0) and (
             (not expect_frozen and frozen_param_count == 0) or excluded_frozen_bytes > 0
@@ -868,7 +868,7 @@ def finalize_report(
         if base_rate is not None and row["effective_steps_per_sec"] > 0:
             row["speedup_vs_single_gpu"] = round(row["effective_steps_per_sec"] / base_rate, 3)
 
-    all_completed = all(r["status"] == "completed" for r in results)
+    all_completed = all(r["status"] in ("complete", "completed") for r in results)
     all_finite = all(r["losses_finite"] for r in results)
     all_zero_frozen = all(r["zero_frozen_bytes_ok"] for r in results)
     same_config_sha = len(config_hashes) <= 1

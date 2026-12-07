@@ -878,17 +878,23 @@ function stepLightbox(delta) {
   controller.userStepTo(next);
 }
 function renderArtifacts(artifacts) {
-  // Each card keeps what it shows until its next picture is decoded, so a
-  // re-render (a new sample arriving) never blanks an image on screen.
-  const shown = new Map(
-    [...$("artifact-items").children].map((li) => [
-      li.dataset.key,
-      li.querySelector(".sample-body"),
-    ]),
-  );
-  $("artifact-items").replaceChildren();
-  state.sampleControllers.clear();
-  const groups = sampleGroups(artifacts);
+  const list = $("artifact-items");
+  const ranked = sampleGroups(artifacts);
+  // A peer can become the newest group mid-drag. Keep existing cards in place
+  // while a slider is in use, even at the visible group limit.
+  if (list.querySelector(".sample-slider:focus, .sample-slider:active")) {
+    const order = new Map(Array.from(list.children, (card, i) => [card.dataset.key, i]));
+    ranked.sort((a, b) =>
+      (order.get(a.key) ?? MAX_SAMPLE_GROUPS) - (order.get(b.key) ?? MAX_SAMPLE_GROUPS));
+  }
+  const groups = ranked.slice(0, MAX_SAMPLE_GROUPS);
+  const visible = new Set(groups.map((group) => group.key));
+  for (const [key, controller] of state.sampleControllers) {
+    if (!visible.has(key)) {
+      controller.card.remove();
+      state.sampleControllers.delete(key);
+    }
+  }
   const emptyGuide = $("sample-empty");
   if (emptyGuide) {
     if (!groups.length) {
@@ -908,14 +914,19 @@ function renderArtifacts(artifacts) {
     }
   }
   $("artifacts").hidden = false;
-  groups.slice(0, MAX_SAMPLE_GROUPS).forEach((group, groupIndex) => {
-    $("artifact-items").append(
-      renderSampleGroup(group, shown.get(group.key), groupIndex),
-    );
+  groups.forEach((group, groupIndex) => {
+    let controller = state.sampleControllers.get(group.key);
+    if (!controller) {
+      controller = createSampleGroup(group);
+      state.sampleControllers.set(group.key, controller);
+    }
+    controller.update(group, groupIndex);
+    const atIndex = list.children[groupIndex];
+    if (atIndex !== controller.card) list.insertBefore(controller.card, atIndex ?? null);
   });
   refreshLightbox();
 }
-function renderSampleGroup(group, shownBody, groupIndex = 0) {
+function createSampleGroup(group) {
   const li = document.createElement("li");
   li.dataset.key = group.key;
   li.dataset.sample = group.name;
@@ -929,21 +940,8 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
   li.append(info);
   const body = document.createElement("div");
   body.className = "sample-body";
-  if (shownBody) body.append(...shownBody.childNodes);
   li.append(body);
-  const pinned = state.sampleVersions.get(group.key);
-  // No pin means "follow the latest", so a newly published sample is shown.
-  // A pin holds that exact sample; if it is gone, fall back to the latest.
-  const pinnedIndex =
-    pinned === undefined
-      ? -1
-      : group.versions.findIndex((version) => versionKey(version) === pinned);
-  if (pinned !== undefined && pinnedIndex < 0) state.sampleVersions.delete(group.key);
-  let index = pinnedIndex < 0 ? group.versions.length - 1 : pinnedIndex;
-  let slider = null;
-  let history = null;
-  let position = null;
-  let latestButton = null;
+  let index = 0;
   // Requests count slider moves; `displayed` is the newest one on screen.
   let requested = 0;
   let displayed = 0;
@@ -952,7 +950,6 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     chosen,
     { fromSync = false, followLatest = false, prefetchRadius = IMAGE_PREFETCH } = {},
   ) {
-    if (slider) slider.value = String(chosen);
     if (followLatest || chosen === group.versions.length - 1) {
       state.sampleVersions.delete(group.key);
     } else {
@@ -968,30 +965,41 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     syncPeerSampleGroups(group, chosen, { followLatest: isLatest });
   }
 
-  if (group.versions.length > 1) {
-    history = document.createElement("div");
-    history.className = "sample-history";
-    slider = document.createElement("input");
-    slider.type = "range";
-    slider.min = "0";
-    slider.max = String(group.versions.length - 1);
-    slider.step = "1";
-    slider.value = String(index);
-    slider.className = "sample-slider";
-    slider.setAttribute("aria-label", `${group.name} sample history`);
-    position = document.createElement("span");
-    position.className = "sample-position";
-    latestButton = document.createElement("button");
-    latestButton.type = "button";
-    latestButton.className = "secondary sample-latest";
-    latestButton.textContent = "Latest";
-    latestButton.onclick = () => userStepTo(group.versions.length - 1);
-    slider.oninput = () => userStepTo(Number(slider.value));
-    history.append(slider, position, latestButton);
-    li.append(history);
+  const history = document.createElement("div");
+  history.className = "sample-history";
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "0";
+  slider.step = "1";
+  slider.className = "sample-slider";
+  slider.setAttribute("aria-label", `${group.name} sample history`);
+  const position = document.createElement("span");
+  position.className = "sample-position";
+  const latestButton = document.createElement("button");
+  latestButton.type = "button";
+  latestButton.className = "secondary sample-latest";
+  latestButton.textContent = "Latest";
+  latestButton.onclick = () => userStepTo(group.versions.length - 1);
+  slider.oninput = () => userStepTo(Number(slider.value));
+  history.append(slider, position, latestButton);
+
+  function update(nextGroup, groupIndex) {
+    group = nextGroup;
+    const lastIndex = group.versions.length - 1;
+    slider.max = String(lastIndex);
+    if (lastIndex === 0) history.remove();
+    else if (!history.parentNode) li.append(history);
+
+    // Follow latest unless the user pinned a version that is still retained.
+    const pinned = state.sampleVersions.get(group.key);
+    const pinnedIndex = pinned === undefined ? -1 :
+      group.versions.findIndex((version) => versionKey(version) === pinned);
+    if (pinnedIndex < 0) state.sampleVersions.delete(group.key);
+    show(pinnedIndex < 0 ? lastIndex : pinnedIndex, groupIndex === 0 ? IMAGE_PREFETCH : 2);
   }
   function show(chosen, prefetchRadius = IMAGE_PREFETCH) {
     index = chosen;
+    slider.value = String(chosen);
     const version = group.versions[index];
     const { artifact } = version;
     const step = artifact.provenance?.step;
@@ -1004,7 +1012,7 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     ]
       .filter(Boolean)
       .join(" · ");
-    if (position) {
+    if (history.parentNode) {
       const latest = index === group.versions.length - 1;
       position.textContent =
         `Version ${index + 1} of ${group.versions.length} · step ${fmt(step)}` +
@@ -1038,14 +1046,14 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     body.replaceChildren();
     body.append(sampleVersion(group, version));
   }
-  state.sampleControllers.set(group.key, {
-    group,
+  return {
+    card: li,
+    get group() { return group; },
     currentIndex: () => index,
+    update,
     setIndex,
     userStepTo,
-  });
-  show(index, groupIndex === 0 ? IMAGE_PREFETCH : 2);
-  return li;
+  };
 }
 // Decoded sample images by URL, least recently used first. Scrubbing swaps in
 // an already decoded picture, and the neighbours of the slider position are

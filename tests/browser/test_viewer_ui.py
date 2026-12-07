@@ -382,22 +382,23 @@ def test_numerical_run_names_its_raw_tensors_and_final_sample(viewer):
 
 
 def test_sample_slider_follows_latest_and_holds_an_earlier_pick(viewer):
-    """A new sample advances the slider only when it already showed the latest."""
+    """Live samples follow latest and let a drag through earlier samples continue."""
     from hypergan.image_grids import encode_png
     page, control, condition, errors = viewer
-    def image(step):
-        identifier = f'g-{step}'
+    def image(step, name='g'):
+        identifier = f'{name}-{step}'
         control['assets'][identifier] = encode_png(bytes([step, 0, 0]), 1, 1, 3, {'step': step})
         control['artifacts'][identifier] = {
-            'role': 'sample', 'modality': 'image', 'media_type': 'image/png', 'name': 'g',
+            'role': 'sample', 'modality': 'image', 'media_type': 'image/png', 'name': name,
             'bytes': len(control['assets'][identifier]), 'width': 1, 'height': 1,
-            'provenance': {'step': step, 'sample_sequence': step // 10, 'name': 'g'}}
+            'provenance': {'step': step, 'sample_sequence': step // 10, 'name': name}}
     def published():
         with condition:
             control['artifact_revision'] += 1
             condition.notify_all()
     for step in (10, 20, 30):
         image(step)
+    image(30, 'x')
     login(page)
     generated = page.locator('#artifact-items li[data-sample="g"][data-modality="image"]')
     position = generated.locator('.sample-position')
@@ -409,26 +410,38 @@ def test_sample_slider_follows_latest_and_holds_an_earlier_pick(viewer):
     position.filter(has_text='Version 4 of 4 \u00b7 step 40 \u00b7 latest').wait_for()
     generated.locator('img[src$="/artifacts/g-40"]').wait_for()
     assert slider.get_attribute('max') == '3'
-    # Scrub back to an earlier sample.
-    slider.focus()
-    page.keyboard.press('Home')
-    page.keyboard.press('ArrowRight')
+    # Hold the thumb on an earlier sample while the live stream updates both cards.
+    slider.scroll_into_view_if_needed()
+    track = slider.bounding_box()
+    y = track['y'] + track['height'] / 2
+    page.mouse.move(track['x'] + track['width'] - 2, y)
+    page.mouse.down()
+    page.mouse.move(track['x'] + track['width'] / 3, y)
     position.filter(has_text='Version 2 of 4 \u00b7 step 20').wait_for()
+    track = slider.bounding_box()
     # Slider positions shift when the oldest sample ages out and newer ones
     # arrive. The viewer holds the sample that was picked, not that position.
     control['artifacts'].pop('g-10')
     image(50)
+    image(60)
+    image(70, 'x')
     published()
-    position.filter(has_text='Version 1 of 4 \u00b7 step 20').wait_for()
+    position.filter(has_text='Version 1 of 5 · step 20').wait_for()
     generated.locator('img[src$="/artifacts/g-20"]').wait_for()
-    assert (slider.get_attribute('min'), slider.get_attribute('max')) == ('0', '3')
+    assert (slider.get_attribute('min'), slider.get_attribute('max')) == ('0', '4')
+    assert slider.evaluate('el => document.activeElement === el')
+    page.mouse.move(track['x'] + track['width'] / 2, y)
+    page.mouse.up()
+    position.filter(has_text='Version 3 of 5 · step 40').wait_for()
+    page.keyboard.press('ArrowLeft')
+    position.filter(has_text='Version 2 of 5 · step 30').wait_for()
     # Latest resumes following, so the next sample advances the slider again.
     generated.get_by_role('button', name='Latest').click()
-    position.filter(has_text='Version 4 of 4 \u00b7 step 50 \u00b7 latest').wait_for()
-    image(60)
+    position.filter(has_text='Version 5 of 5 · step 60 · latest').wait_for()
+    image(70)
     published()
-    position.filter(has_text='Version 5 of 5 \u00b7 step 60 \u00b7 latest').wait_for()
-    generated.locator('img[src$="/artifacts/g-60"]').wait_for()
+    position.filter(has_text='Version 6 of 6 · step 70 · latest').wait_for()
+    generated.locator('img[src$="/artifacts/g-70"]').wait_for()
     assert not errors
 
 

@@ -26,7 +26,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ..config import numerical_values
+from ..config import _step_independent, numerical_values
 from ..run_controller import CompletedUpdate
 from ..training import NOISE_SEED_OFFSET
 from .state import (
@@ -52,6 +52,19 @@ _FILE_BLOB_LEN_STRUCT = struct.Struct(">Q")
 _FILE_DIGEST_SIZE = 32
 _ISLAND_SEED_PRIME = 104729
 _RANK_SEED_PRIME = 1000003
+_STREAM_EPOCH_PRIME = 7919
+
+_DATA_LOCAL_ARG_KEYS: tuple[str, ...] = (
+    "root",
+    "path",
+    "data_dir",
+    "cache_dir",
+    "manifest_cache",
+    "workers",
+    "num_workers",
+    "prefetch",
+    "prefetch_batches",
+)
 
 
 # ==============================================================================
@@ -75,6 +88,79 @@ def federated_config_digest(config: Mapping[str, Any]) -> str:
     if isinstance(prior, dict) and isinstance(prior.get("args"), dict):
         prior["args"].pop("device", None)
     encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def federated_model_contract_digest(config: Mapping[str, Any]) -> str:
+    """Tier-1 deterministic SHA-256 of model & formulation invariants for heterogeneous swarms.
+
+    Strips host- and hardware-variable placement/tuning fields (``data``,
+    ``sampling``, ``training.device``, ``training.data_rng_device``,
+    ``training.backend``, ``training.batch_size``, ``training.precision``,
+    ``prior.args.device``, ``prior.initialization_device``,
+    ``prior.initialization_seed``, ``recipe.batch_size``,
+    ``recipe.training_precision``, plus ``training.steps`` / ``recipe.total_steps``
+    whenever ``_step_independent(config["training"])`` is True) while strictly
+    pinning architecture, prior formulation, optimizer hyperparameters, loss
+    objectives, and step-dependent schedules.
+    """
+    values = copy.deepcopy(numerical_values(config))
+    values.pop("data", None)
+    values.pop("sampling", None)
+
+    raw_training = config.get("training") if isinstance(config, Mapping) else None
+    step_indep = (
+        isinstance(raw_training, Mapping)
+        and "lr_floor" in raw_training
+        and bool(_step_independent(raw_training))
+    )
+
+    training = values.get("training")
+    if isinstance(training, dict):
+        for key in ("device", "data_rng_device", "backend", "batch_size", "precision"):
+            training.pop(key, None)
+        if step_indep:
+            training.pop("steps", None)
+
+    prior = values.get("prior")
+    if isinstance(prior, dict):
+        prior.pop("initialization_device", None)
+        prior.pop("initialization_seed", None)
+        if isinstance(prior.get("args"), dict):
+            prior["args"].pop("device", None)
+
+    recipe = values.get("recipe")
+    if isinstance(recipe, dict):
+        recipe.pop("batch_size", None)
+        recipe.pop("training_precision", None)
+        if step_indep:
+            recipe.pop("total_steps", None)
+
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def federated_data_contract_digest(trainer: Any) -> str:
+    """Tier-2 deterministic SHA-256 of dataset content & preprocessing (relocation-safe).
+
+    Hashes ``hypergan.checkpoints.data_contract(trainer.data, trainer.config["data"])["identity"]``,
+    stripping host-local placement/loader paths (``root``, ``cache_dir``, ``workers``, etc.)
+    when falling back to raw config specifications while strictly pinning dataset file
+    SHA-256 digests, split, resolution, flips, and normalization.
+    """
+    from ..checkpoints import data_contract
+
+    contract = data_contract(getattr(trainer, "data", None), trainer.config["data"])
+    identity = copy.deepcopy(contract["identity"])
+    if isinstance(identity, dict):
+        spec = identity.get("specification")
+        if isinstance(spec, dict) and isinstance(spec.get("args"), dict):
+            for local_key in _DATA_LOCAL_ARG_KEYS:
+                spec["args"].pop(local_key, None)
+        if isinstance(identity.get("args"), dict):
+            for local_key in _DATA_LOCAL_ARG_KEYS:
+                identity["args"].pop(local_key, None)
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -190,12 +276,59 @@ def compute_state_accounting(trainer: Any, spec: FederatedStateSpec) -> dict[str
     }
 
 
+def _detect_device_capabilities(trainer: Any) -> tuple[str, int, int]:
+    """Return ``(gpu_name, gpu_count, island_world_size)`` for ``trainer``."""
+    raw_ws = getattr(trainer, "world_size", 1)
+    world_size = max(1, int(raw_ws)) if isinstance(raw_ws, int) and not isinstance(raw_ws, bool) else 1
+
+    raw_dev = getattr(trainer, "device", None)
+    if raw_dev is None:
+        cfg = getattr(trainer, "config", None)
+        if isinstance(cfg, Mapping):
+            raw_dev = (cfg.get("training") or {}).get("device", "cpu")
+        else:
+            raw_dev = "cpu"
+    dev = torch.device(raw_dev)
+    dev_type = dev.type
+
+    if dev_type in ("cuda", "rocm", "hip"):
+        gpu_name = "CUDA"
+        if torch.cuda.is_available():
+            try:
+                idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                raw_name = str(torch.cuda.get_device_name(idx))
+                cleaned = " ".join(raw_name.replace("\x00", "").split()).strip()
+                if cleaned:
+                    gpu_name = cleaned
+            except Exception:
+                pass
+        return gpu_name, world_size, world_size
+    if dev_type == "mps":
+        return "Apple MPS", world_size, world_size
+    if dev_type == "xpu":
+        return "Intel XPU", world_size, world_size
+    return "CPU", 0, world_size
+
+
 def trainer_federated_info(trainer: Any, spec: FederatedStateSpec) -> dict[str, Any]:
     """Compute the full federated handshake + accounting metadata for ``trainer``."""
     accounting = compute_state_accounting(trainer, spec)
+    gpu_name, gpu_count, island_world_size = _detect_device_capabilities(trainer)
+    training_cfg = (
+        trainer.config.get("training", {})
+        if isinstance(getattr(trainer, "config", None), Mapping)
+        else {}
+    )
     return {
         "config_sha256": federated_config_digest(trainer.config),
+        "model_contract_sha256": federated_model_contract_digest(trainer.config),
+        "data_contract_sha256": federated_data_contract_digest(trainer),
         "frozen_sha256": compute_frozen_digest(trainer, spec),
+        "gpu_name": gpu_name,
+        "gpu_count": int(gpu_count),
+        "island_world_size": int(island_world_size),
+        "batch_size": int(training_cfg.get("batch_size", 0)),
+        "precision": str(training_cfg.get("precision", "float32")),
         **accounting,
     }
 
@@ -318,25 +451,35 @@ def reset_data_sampler(data: Any) -> None:
         reset_hook()
 
 
-def seed_trainer_streams(trainer: Any, worker_id: int, *, rank: int = 0) -> None:
+def seed_trainer_streams(
+    trainer: Any,
+    worker_id: int,
+    *,
+    rank: int = 0,
+    stream_epoch: int = 0,
+) -> None:
     """Deterministically offset RNG streams and reset stateful data samplers for an island.
 
-    - Shared intra-island data stream is offset by ``worker_id * 104729`` so all ranks
-      within a replicated island agree on the global batch before rank-slicing while
-      distinct federated islands sample distinct batch sequences.
+    - Shared intra-island data stream is offset by
+      ``worker_id * 104729 + stream_epoch * 7919`` so all ranks within a
+      replicated island agree on the global batch before rank-slicing while
+      distinct federated islands and late-joining/re-registered workers
+      (``stream_epoch > 0``) never replay step-0 data batches.
     - Prior, penalty, noise, and global RNG streams are offset by
-      ``worker_id * 104729 + rank * 1000003``.
+      ``worker_id * 104729 + stream_epoch * 7919 + rank * 1000003``.
     """
     if type(worker_id) is not int or worker_id < 0:
         raise ValueError(f"worker_id must be a non-negative integer, got {worker_id!r}")
     if type(rank) is not int or rank < 0:
         raise ValueError(f"rank must be a non-negative integer, got {rank!r}")
+    if type(stream_epoch) is not int or stream_epoch < 0:
+        raise ValueError(f"stream_epoch must be a non-negative integer, got {stream_epoch!r}")
 
     settings = trainer.config["training"]
     base_seed = int(settings["seed"])
     data_offset = int(settings.get("data_seed_offset", 1))
     prior_offset = int(settings.get("prior_seed_offset", 2))
-    island_offset = worker_id * _ISLAND_SEED_PRIME
+    island_offset = worker_id * _ISLAND_SEED_PRIME + stream_epoch * _STREAM_EPOCH_PRIME
 
     data_seed = (base_seed + island_offset + data_offset) % (2 ** 63)
     rank_seed = (base_seed + island_offset + rank * _RANK_SEED_PRIME) % (2 ** 63)
@@ -506,7 +649,7 @@ def apply_replicated_broadcast_state(
                     if r == root and key in ema_named_buffers:
                         _broadcast_tensor_inplace(ema_named_buffers[key], rank=rank, src=0)
 
-    if sync_optimizer_mode in ("merge", "master"):
+    if sync_optimizer_mode in ("merge", "moments_only", "master"):
         if rank == 0:
             assert loaded_state is not None
             packet: list[Any] = [
@@ -585,7 +728,7 @@ class IslandBackend(Protocol):
         apply_ema: bool = False,
     ) -> None: ...
 
-    def seed_island(self, worker_id: int) -> None: ...
+    def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None: ...
 
     def start(self) -> Any: ...
 
@@ -699,8 +842,8 @@ class SingleDeviceIsland:
             apply_ema=apply_ema,
         )
 
-    def seed_island(self, worker_id: int) -> None:
-        seed_trainer_streams(self.trainer, worker_id, rank=0)
+    def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None:
+        seed_trainer_streams(self.trainer, worker_id, rank=0, stream_epoch=stream_epoch)
 
 
 class ReplicatedIsland:
@@ -843,12 +986,18 @@ class ReplicatedIsland:
             apply_ema=apply_ema,
         )
 
-    def seed_island(self, worker_id: int) -> None:
+    def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None:
         if self._direct_trainer is not None:
             rank = int(getattr(self._direct_trainer, "rank", 0))
-            seed_trainer_streams(self._direct_trainer, worker_id, rank=rank)
+            seed_trainer_streams(self._direct_trainer, worker_id, rank=rank, stream_epoch=stream_epoch)
             return
         assert self._execution is not None
+        if stream_epoch:
+            try:
+                self._execution.fed_seed(worker_id, stream_epoch=stream_epoch)
+                return
+            except TypeError:
+                pass
         self._execution.fed_seed(worker_id)
 
 
@@ -860,6 +1009,8 @@ __all__ = [
     "compute_state_accounting",
     "deserialize_state_spec",
     "federated_config_digest",
+    "federated_data_contract_digest",
+    "federated_model_contract_digest",
     "read_payload_file",
     "reset_data_sampler",
     "seed_trainer_streams",

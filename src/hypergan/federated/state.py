@@ -29,7 +29,7 @@ WIRE_DTYPE_MAP: dict[str, torch.dtype] = {
     "float16": torch.float16,
 }
 
-_VALID_OPT_SYNC_MODES = ("merge", "master", "local")
+_VALID_OPT_SYNC_MODES = ("merge", "moments_only", "master", "local")
 
 # Monotonic counters, phases, schemas, structural metadata, and discrete ledgers
 # owned exclusively by Master during nested optimizer / regularizer merging.
@@ -93,6 +93,45 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "anchor_started",
     "started",
     "log2_init",
+})
+
+# ParticleGAN unified_v18 scalar feedback controllers, step-record subtrees,
+# and distributional weights kept strictly Master-owned in ``moments_only`` mode
+# while Adam/preconditioner moment tensors and masked prior rows still blend.
+_CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "unified_v18_equil",
+    "unified_v18",
+    "regularizer",
+    "ema_func_gain",
+    "_ema_func_gain",
+    "g_func_gain",
+    "_g_func_gain",
+    "last_step_gain",
+    "ema_margin",
+    "p_mem",
+    "ds_drop",
+    "_ds_drop",
+    "thermal_scale",
+    "_thermal_scale",
+    "thermal_locked",
+    "step_scale",
+    "_step_scale",
+    "g_peak_ref",
+    "ema_ref_data_scale",
+    "prev_data_scale",
+    "peak_data_scale",
+    "ema_data_scale",
+    "last_data_scale",
+    "ema_flip_cos",
+    "_ema_flip_cos",
+    "prev_flip_sketch",
+    "constraint_geometry",
+    "proto_w",
+    "w_fake_ema",
+    "chart_state",
+    "atlas",
+    "record",
+    "cond_fiber_bank",
 })
 
 # Safe scalar clamp bounds by key name.
@@ -1088,6 +1127,7 @@ def _merge_coherent_group(
     prior_num_particles: int | None,
     particle_group: bool = False,
     adopt_if_master_uninit: bool = True,
+    master_only_keys: frozenset[str] = _MASTER_ONLY_KEYS,
 ) -> set[str]:
     """Merge a coupled (initialized_flag, tensors...) group without violating schema invariants."""
     handled: set[str] = set()
@@ -1157,7 +1197,7 @@ def _merge_coherent_group(
 
     for k in present_keys:
         mv, wv = master_dict[k], worker_dict[k]
-        if k in _MASTER_ONLY_KEYS:
+        if k in master_only_keys:
             out[k] = _to_cpu_clone(mv)
         elif isinstance(mv, torch.Tensor) and isinstance(wv, torch.Tensor):
             out[k] = _blend_tensor(
@@ -1182,6 +1222,7 @@ def merge_nested_state(
     prior_touched_idx: torch.Tensor | Sequence[int] | None = None,
     prior_num_particles: int | None = None,
     prior_state_param_ids: set[int] | frozenset[int] | None = None,
+    controller_master_only: bool = False,
 ) -> Any:
     """Recursively blend optimizer or ``prior_regularizer`` state dicts.
 
@@ -1194,6 +1235,10 @@ def merge_nested_state(
     - Continuous EMA/scale floats are blended with safe range clamps.
     - Monotonic counters, phases, schemas, discrete ledgers, ``param_groups``,
       ``sampled_rows``, and ``row_valid`` remain Master's values.
+    - When ``controller_master_only=True`` (used in ``moments_only`` mode), all
+      ParticleGAN ``unified_v18`` scalar feedback controllers and step-record
+      subtrees remain strictly Master-owned while Adam/preconditioner moment
+      tensors and masked ``prior_regularizer`` per-row tensors still blend.
     """
     alpha_f = max(0.0, min(1.0, float(alpha)))
     if master_obj is None:
@@ -1205,6 +1250,12 @@ def merge_nested_state(
     if prior_touched_idx is not None and prior_num_particles is not None:
         norm_idx = _normalize_row_indices(prior_touched_idx, int(prior_num_particles))
 
+    master_only_keys = (
+        _MASTER_ONLY_KEYS | _CONTROLLER_MASTER_ONLY_KEYS
+        if controller_master_only
+        else _MASTER_ONLY_KEYS
+    )
+
     def _walk(
         m_val: Any,
         w_val: Any,
@@ -1213,7 +1264,7 @@ def merge_nested_state(
         in_opt_state: bool = False,
         allow_row_mask: bool = True,
     ) -> Any:
-        if key is not None and key in _MASTER_ONLY_KEYS:
+        if key is not None and key in master_only_keys:
             return _to_cpu_clone(m_val)
         if m_val is None or w_val is None:
             return _to_cpu_clone(m_val)
@@ -1300,7 +1351,8 @@ def merge_nested_state(
                     prior_touched_idx=norm_idx,
                     prior_num_particles=prior_num_particles,
                     particle_group=False,
-                    adopt_if_master_uninit=True,
+                    adopt_if_master_uninit=not controller_master_only,
+                    master_only_keys=master_only_keys,
                 )
             )
             handled.update(
@@ -1313,6 +1365,7 @@ def merge_nested_state(
                     prior_num_particles=prior_num_particles,
                     particle_group=True,
                     adopt_if_master_uninit=True,
+                    master_only_keys=master_only_keys,
                 )
             )
             handled.update(
@@ -1325,6 +1378,7 @@ def merge_nested_state(
                     prior_num_particles=prior_num_particles,
                     particle_group=True,
                     adopt_if_master_uninit=False,
+                    master_only_keys=master_only_keys,
                 )
             )
             handled.update(
@@ -1336,7 +1390,8 @@ def merge_nested_state(
                     prior_touched_idx=norm_idx,
                     prior_num_particles=prior_num_particles,
                     particle_group=False,
-                    adopt_if_master_uninit=True,
+                    adopt_if_master_uninit=not controller_master_only,
+                    master_only_keys=master_only_keys,
                 )
             )
             handled.update(
@@ -1348,7 +1403,8 @@ def merge_nested_state(
                     prior_touched_idx=norm_idx,
                     prior_num_particles=prior_num_particles,
                     particle_group=False,
-                    adopt_if_master_uninit=True,
+                    adopt_if_master_uninit=not controller_master_only,
+                    master_only_keys=master_only_keys,
                 )
             )
 
@@ -1381,6 +1437,8 @@ def merge_nested_state(
                     if k in out:
                         continue
                     k_str = k if isinstance(k, str) else None
+                    if k_str is not None and k_str in master_only_keys:
+                        continue
                     child_allow_mask = allow_row_mask
                     if k_str in _NON_PARTICLE_SUBTREE_KEYS or k_str in _NON_PARTICLE_TENSOR_KEYS:
                         child_allow_mask = False
@@ -1396,7 +1454,7 @@ def merge_nested_state(
                     )
 
             # Keep coupled Axiom thermal_locked flag synchronized with thermal_scale.
-            if "thermal_locked" in out and "thermal_scale" in out:
+            if not controller_master_only and "thermal_locked" in out and "thermal_scale" in out:
                 ts = out["thermal_scale"]
                 if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                     out["thermal_locked"] = bool(float(ts) <= 1e-4)
@@ -1430,10 +1488,10 @@ def apply_trainable_state(
 
     - Copies trainable parameters and mutable buffers in-place (preserving
       ``requires_grad``, parameter identity, and ``channels_last`` memory format).
-    - Restores optimizer state when ``sync_optimizer_mode`` is ``"merge"`` or
-      ``"master"`` (re-attaching stripped frozen EMA critic keys from the live
-      critic, fixing ``fused``/``capturable`` step tensor devices, invalidating
-      ``_fast_cache``), restores ``prior_regularizer``, and synchronizes
+    - Restores optimizer state when ``sync_optimizer_mode`` is ``"merge"``,
+      ``"moments_only"``, or ``"master"`` (re-attaching stripped frozen EMA critic
+      keys from the live critic, fixing ``fused``/``capturable`` step tensor devices,
+      invalidating ``_fast_cache``), restores ``prior_regularizer``, and synchronizes
       ``trainer.thermal_coordinator``.
     - Leaves local optimizers untouched when ``sync_optimizer_mode == "local"``.
     - Updates ``trainer.step`` when ``sync_step is not None``.
@@ -1510,7 +1568,7 @@ def apply_trainable_state(
 
     target_device = torch.device(getattr(trainer, "device", "cpu"))
 
-    if sync_optimizer_mode in ("merge", "master"):
+    if sync_optimizer_mode in ("merge", "moments_only", "master"):
         if state.optimizers is not None:
             live_opts = list(getattr(trainer, "optimizers", ()) or ())
             if len(state.optimizers) != len(live_opts):

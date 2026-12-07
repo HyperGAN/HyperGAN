@@ -14,10 +14,13 @@ from typing import Any
 ROLES: tuple[str, ...] = ("master", "worker", "local")
 MERGE_RULES: tuple[str, ...] = ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco")
 STALENESS_MODES: tuple[str, ...] = ("constant", "polynomial", "hinge")
-OPT_SYNC_MODES: tuple[str, ...] = ("merge", "master", "local")
+OPT_SYNC_MODES: tuple[str, ...] = ("merge", "moments_only", "master", "local")
 EMA_MODES: tuple[str, ...] = ("master", "merge")
 WIRE_DTYPES: tuple[str, ...] = ("float32", "bfloat16", "float16")
 STOP_ON_MODES: tuple[str, ...] = ("effective_steps", "master_steps")
+STEP_SCALE_MODES: tuple[str, ...] = ("auto", "linear", "sqrt", "none")
+QUORUM_AGGREGATORS: tuple[str, ...] = ("mean", "trimmed_mean")
+TLS_MODES: tuple[str, ...] = ("off", "auto", "cert")
 FEDERATED_LAUNCH_KEYS: tuple[str, ...] = (
     "role",
     "bind",
@@ -29,6 +32,19 @@ FEDERATED_LAUNCH_KEYS: tuple[str, ...] = (
     "sync_timeout",
     "max_payload_bytes",
     "fail_on_worker_error",
+    "heartbeat_interval",
+    "worker_lease_seconds",
+    "reconnect_max_seconds",
+    "reconnect_max_backoff",
+    "preemption_flush_timeout",
+    "min_flush_steps",
+    "max_snapshot_lag",
+    "max_connections",
+    "label",
+    "tls",
+    "tls_cert",
+    "tls_key",
+    "tls_pin",
 )
 
 DEFAULT_MASTER_BIND = "0.0.0.0:29600"
@@ -38,6 +54,7 @@ DEFAULT_TOKEN_ENV = "HYPERGAN_FED_TOKEN"
 _REGISTERED_MERGE_RULES: set[str] = set()
 _PORT_RE = re.compile(r"^-?[0-9]+$")
 _GPU_TOKEN_RE = re.compile(r"^(?:cuda:|gpu)?(0|[1-9][0-9]*)$")
+_TLS_PIN_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$", re.IGNORECASE)
 
 
 def register_federated_merge_rule_name(name: str) -> None:
@@ -85,6 +102,33 @@ class FederatedConfig:
     sync_timeout: float = 120.0
     max_payload_bytes: int = 2 * 1024 * 1024 * 1024
     fail_on_worker_error: bool = False
+    # Swarm resilience & connection management
+    heartbeat_interval: float = 10.0
+    worker_lease_seconds: float = 45.0
+    reconnect_max_seconds: float = 600.0
+    reconnect_max_backoff: float = 30.0
+    preemption_flush_timeout: float = 20.0
+    min_flush_steps: int = 5
+    max_snapshot_lag: int = 25
+    max_connections: int = 256
+    label: str | None = None
+    # Heterogeneity & outlier guards
+    max_round_seconds: float = 0.0
+    min_round_steps: int = 5
+    step_scale_mode: str = "auto"
+    allow_heterogeneous_batch_size: bool = True
+    allow_heterogeneous_precision: bool = True
+    strict_config_parity: bool = False
+    outlier_mad_sigma: float = 5.0
+    outlier_soft_sigma: float = 3.5
+    max_gp_spike_ratio: float = 20.0
+    worker_strike_limit: int = 3
+    quorum_aggregator: str = "mean"
+    # TLS transport security
+    tls: str = "off"
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    tls_pin: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict representation of all fields."""
@@ -118,6 +162,30 @@ class FederatedConfig:
             "sync_timeout": self.sync_timeout,
             "max_payload_bytes": self.max_payload_bytes,
             "fail_on_worker_error": self.fail_on_worker_error,
+            "heartbeat_interval": self.heartbeat_interval,
+            "worker_lease_seconds": self.worker_lease_seconds,
+            "reconnect_max_seconds": self.reconnect_max_seconds,
+            "reconnect_max_backoff": self.reconnect_max_backoff,
+            "preemption_flush_timeout": self.preemption_flush_timeout,
+            "min_flush_steps": self.min_flush_steps,
+            "max_snapshot_lag": self.max_snapshot_lag,
+            "max_connections": self.max_connections,
+            "label": self.label,
+            "max_round_seconds": self.max_round_seconds,
+            "min_round_steps": self.min_round_steps,
+            "step_scale_mode": self.step_scale_mode,
+            "allow_heterogeneous_batch_size": self.allow_heterogeneous_batch_size,
+            "allow_heterogeneous_precision": self.allow_heterogeneous_precision,
+            "strict_config_parity": self.strict_config_parity,
+            "outlier_mad_sigma": self.outlier_mad_sigma,
+            "outlier_soft_sigma": self.outlier_soft_sigma,
+            "max_gp_spike_ratio": self.max_gp_spike_ratio,
+            "worker_strike_limit": self.worker_strike_limit,
+            "quorum_aggregator": self.quorum_aggregator,
+            "tls": self.tls,
+            "tls_cert": self.tls_cert,
+            "tls_key": self.tls_key,
+            "tls_pin": self.tls_pin,
         }
 
     def numerical_dict(self) -> dict[str, Any]:
@@ -219,14 +287,57 @@ def _validate_bind(value: Any) -> str:
     return _validate_host_port(value, "federated.bind", min_port=0, expected_fmt="<host>:<port>")
 
 
+def _validate_tls_pin(value: Any, name: str = "federated.tls_pin") -> str:
+    if not isinstance(value, str) or not _TLS_PIN_RE.fullmatch(value):
+        raise ValueError(
+            f"{name} must be formatted as 'sha256:<64 hex characters>', got {value!r}"
+        )
+    return value.lower()
+
+
 def _validate_master_uri(value: Any) -> str:
+    expected = "tcp://<host>:<port> or tls://<host>:<port>[?pin=sha256:<64hex>]"
     if not isinstance(value, str) or not value:
-        raise ValueError("federated.master must be a non-empty string formatted as tcp://<host>:<port>")
-    if not value.startswith("tcp://"):
-        raise ValueError("federated.master must be formatted as tcp://<host>:<port>")
-    remainder = value[len("tcp://") :]
-    _validate_host_port(remainder, "federated.master", min_port=1, expected_fmt="tcp://<host>:<port>")
-    return value
+        raise ValueError(f"federated.master must be a non-empty string formatted as {expected}")
+    if any(ch.isspace() for ch in value):
+        raise ValueError(f"federated.master must not contain whitespace: {value!r}")
+    if value.startswith("tcp://"):
+        remainder = value[len("tcp://") :]
+        if "?" in remainder:
+            raise ValueError("federated.master tcp:// URI must not include a query string (use tls:// for ?pin=)")
+        _validate_host_port(remainder, "federated.master", min_port=1, expected_fmt="tcp://<host>:<port>")
+        return value
+    if value.startswith("tls://"):
+        remainder = value[len("tls://") :]
+        if "#" in remainder:
+            raise ValueError(f"federated.master must not contain fragment '#': {value!r}")
+        if "?" in remainder:
+            addr_part, query = remainder.split("?", 1)
+            _validate_host_port(
+                addr_part,
+                "federated.master",
+                min_port=1,
+                expected_fmt="tls://<host>:<port>[?pin=sha256:<64hex>]",
+            )
+            if not query or "&" in query or "?" in query or "/" in query or "=" not in query:
+                raise ValueError(
+                    f"federated.master tls:// query must be '?pin=sha256:<64hex>', got {query!r}"
+                )
+            key, pin_val = query.split("=", 1)
+            if key != "pin":
+                raise ValueError(
+                    f"federated.master tls:// only supports the 'pin' query parameter, got {key!r}"
+                )
+            norm_pin = _validate_tls_pin(pin_val, "federated.master pin")
+            return f"tls://{addr_part}?pin={norm_pin}"
+        _validate_host_port(
+            remainder,
+            "federated.master",
+            min_port=1,
+            expected_fmt="tls://<host>:<port>[?pin=sha256:<64hex>]",
+        )
+        return value
+    raise ValueError(f"federated.master must be formatted as {expected}")
 
 
 def _normalize_device_token(token: Any, location: str) -> str:
@@ -352,7 +463,10 @@ def validate_federated_table(raw: dict) -> dict:
     master_raw = raw.get("master", None)
     master = None if master_raw is None else _validate_master_uri(master_raw)
     if role == "worker" and master is None:
-        raise ValueError("federated.master is required when federated.role == 'worker' (expected 'tcp://<host>:<port>')")
+        raise ValueError(
+            "federated.master is required when federated.role == 'worker' "
+            "(expected 'tcp://<host>:<port>' or 'tls://<host>:<port>')"
+        )
 
     token_raw = raw.get("token", None)
     if token_raw is None:
@@ -471,6 +585,143 @@ def validate_federated_table(raw: dict) -> dict:
         raw.get("fail_on_worker_error", _DEFAULT.fail_on_worker_error), "federated.fail_on_worker_error"
     )
 
+    heartbeat_interval = _check_float(
+        raw.get("heartbeat_interval", _DEFAULT.heartbeat_interval),
+        "federated.heartbeat_interval",
+        min_value=0.0,
+        min_inclusive=False,
+    )
+    worker_lease_seconds = _check_float(
+        raw.get("worker_lease_seconds", _DEFAULT.worker_lease_seconds),
+        "federated.worker_lease_seconds",
+        min_value=0.0,
+        min_inclusive=False,
+    )
+    if worker_lease_seconds <= heartbeat_interval:
+        raise ValueError(
+            f"federated.worker_lease_seconds ({worker_lease_seconds}) must be greater than "
+            f"federated.heartbeat_interval ({heartbeat_interval})"
+        )
+    reconnect_max_seconds = _check_float(
+        raw.get("reconnect_max_seconds", _DEFAULT.reconnect_max_seconds),
+        "federated.reconnect_max_seconds",
+        min_value=0.0,
+        min_inclusive=True,
+    )
+    reconnect_max_backoff = _check_float(
+        raw.get("reconnect_max_backoff", _DEFAULT.reconnect_max_backoff),
+        "federated.reconnect_max_backoff",
+        min_value=0.0,
+        min_inclusive=False,
+    )
+    preemption_flush_timeout = _check_float(
+        raw.get("preemption_flush_timeout", _DEFAULT.preemption_flush_timeout),
+        "federated.preemption_flush_timeout",
+        min_value=0.0,
+        min_inclusive=False,
+    )
+    min_flush_steps = _check_int(
+        raw.get("min_flush_steps", _DEFAULT.min_flush_steps), "federated.min_flush_steps", minimum=1
+    )
+    max_snapshot_lag = _check_int(
+        raw.get("max_snapshot_lag", _DEFAULT.max_snapshot_lag), "federated.max_snapshot_lag", minimum=0
+    )
+    max_connections = _check_int(
+        raw.get("max_connections", _DEFAULT.max_connections), "federated.max_connections", minimum=1
+    )
+
+    label_raw = raw.get("label", None)
+    if label_raw is None:
+        label: str | None = None
+    elif not isinstance(label_raw, str) or not label_raw.strip():
+        raise ValueError("federated.label must be a non-empty string")
+    else:
+        label = label_raw.strip()
+
+    max_round_seconds = _check_float(
+        raw.get("max_round_seconds", _DEFAULT.max_round_seconds),
+        "federated.max_round_seconds",
+        min_value=0.0,
+        min_inclusive=True,
+    )
+    min_round_steps = _check_int(
+        raw.get("min_round_steps", _DEFAULT.min_round_steps), "federated.min_round_steps", minimum=1
+    )
+    step_scale_mode = _check_choice(
+        raw.get("step_scale_mode", _DEFAULT.step_scale_mode), "federated.step_scale_mode", STEP_SCALE_MODES
+    )
+    allow_heterogeneous_batch_size = _check_bool(
+        raw.get("allow_heterogeneous_batch_size", _DEFAULT.allow_heterogeneous_batch_size),
+        "federated.allow_heterogeneous_batch_size",
+    )
+    allow_heterogeneous_precision = _check_bool(
+        raw.get("allow_heterogeneous_precision", _DEFAULT.allow_heterogeneous_precision),
+        "federated.allow_heterogeneous_precision",
+    )
+    strict_config_parity = _check_bool(
+        raw.get("strict_config_parity", _DEFAULT.strict_config_parity),
+        "federated.strict_config_parity",
+    )
+    outlier_mad_sigma = _check_float(
+        raw.get("outlier_mad_sigma", _DEFAULT.outlier_mad_sigma),
+        "federated.outlier_mad_sigma",
+        min_value=0.0,
+        min_inclusive=True,
+    )
+    outlier_soft_sigma = _check_float(
+        raw.get("outlier_soft_sigma", _DEFAULT.outlier_soft_sigma),
+        "federated.outlier_soft_sigma",
+        min_value=0.0,
+        min_inclusive=True,
+    )
+    max_gp_spike_ratio = _check_float(
+        raw.get("max_gp_spike_ratio", _DEFAULT.max_gp_spike_ratio),
+        "federated.max_gp_spike_ratio",
+        min_value=0.0,
+        min_inclusive=True,
+    )
+    worker_strike_limit = _check_int(
+        raw.get("worker_strike_limit", _DEFAULT.worker_strike_limit),
+        "federated.worker_strike_limit",
+        minimum=0,
+    )
+    quorum_aggregator = _check_choice(
+        raw.get("quorum_aggregator", _DEFAULT.quorum_aggregator),
+        "federated.quorum_aggregator",
+        QUORUM_AGGREGATORS,
+    )
+
+    tls = _check_choice(raw.get("tls", _DEFAULT.tls), "federated.tls", TLS_MODES)
+
+    tls_cert_raw = raw.get("tls_cert", None)
+    if tls_cert_raw is None:
+        tls_cert: str | None = None
+    elif not isinstance(tls_cert_raw, str) or not tls_cert_raw.strip():
+        raise ValueError("federated.tls_cert must be a non-empty string")
+    else:
+        tls_cert = tls_cert_raw
+
+    tls_key_raw = raw.get("tls_key", None)
+    if tls_key_raw is None:
+        tls_key: str | None = None
+    elif not isinstance(tls_key_raw, str) or not tls_key_raw.strip():
+        raise ValueError("federated.tls_key must be a non-empty string")
+    else:
+        tls_key = tls_key_raw
+
+    if tls == "cert" and (tls_cert is None or tls_key is None):
+        raise ValueError("federated.tls_cert and federated.tls_key are required when federated.tls == 'cert'")
+
+    tls_pin_raw = raw.get("tls_pin", None)
+    tls_pin = None if tls_pin_raw is None else _validate_tls_pin(tls_pin_raw, "federated.tls_pin")
+
+    if master is not None and "?pin=" in master and tls_pin is not None:
+        uri_pin = master.split("?pin=", 1)[1]
+        if uri_pin != tls_pin:
+            raise ValueError(
+                f"Conflicting TLS pins between federated.master ({uri_pin}) and federated.tls_pin ({tls_pin})"
+            )
+
     return {
         "role": role,
         "bind": bind,
@@ -501,6 +752,30 @@ def validate_federated_table(raw: dict) -> dict:
         "sync_timeout": sync_timeout,
         "max_payload_bytes": max_payload_bytes,
         "fail_on_worker_error": fail_on_worker_error,
+        "heartbeat_interval": heartbeat_interval,
+        "worker_lease_seconds": worker_lease_seconds,
+        "reconnect_max_seconds": reconnect_max_seconds,
+        "reconnect_max_backoff": reconnect_max_backoff,
+        "preemption_flush_timeout": preemption_flush_timeout,
+        "min_flush_steps": min_flush_steps,
+        "max_snapshot_lag": max_snapshot_lag,
+        "max_connections": max_connections,
+        "label": label,
+        "max_round_seconds": max_round_seconds,
+        "min_round_steps": min_round_steps,
+        "step_scale_mode": step_scale_mode,
+        "allow_heterogeneous_batch_size": allow_heterogeneous_batch_size,
+        "allow_heterogeneous_precision": allow_heterogeneous_precision,
+        "strict_config_parity": strict_config_parity,
+        "outlier_mad_sigma": outlier_mad_sigma,
+        "outlier_soft_sigma": outlier_soft_sigma,
+        "max_gp_spike_ratio": max_gp_spike_ratio,
+        "worker_strike_limit": worker_strike_limit,
+        "quorum_aggregator": quorum_aggregator,
+        "tls": tls,
+        "tls_cert": tls_cert,
+        "tls_key": tls_key,
+        "tls_pin": tls_pin,
     }
 
 
@@ -587,6 +862,30 @@ def resolve_federated_config(
         sync_timeout=validated["sync_timeout"],
         max_payload_bytes=validated["max_payload_bytes"],
         fail_on_worker_error=validated["fail_on_worker_error"],
+        heartbeat_interval=validated["heartbeat_interval"],
+        worker_lease_seconds=validated["worker_lease_seconds"],
+        reconnect_max_seconds=validated["reconnect_max_seconds"],
+        reconnect_max_backoff=validated["reconnect_max_backoff"],
+        preemption_flush_timeout=validated["preemption_flush_timeout"],
+        min_flush_steps=validated["min_flush_steps"],
+        max_snapshot_lag=validated["max_snapshot_lag"],
+        max_connections=validated["max_connections"],
+        label=validated["label"],
+        max_round_seconds=validated["max_round_seconds"],
+        min_round_steps=validated["min_round_steps"],
+        step_scale_mode=validated["step_scale_mode"],
+        allow_heterogeneous_batch_size=validated["allow_heterogeneous_batch_size"],
+        allow_heterogeneous_precision=validated["allow_heterogeneous_precision"],
+        strict_config_parity=validated["strict_config_parity"],
+        outlier_mad_sigma=validated["outlier_mad_sigma"],
+        outlier_soft_sigma=validated["outlier_soft_sigma"],
+        max_gp_spike_ratio=validated["max_gp_spike_ratio"],
+        worker_strike_limit=validated["worker_strike_limit"],
+        quorum_aggregator=validated["quorum_aggregator"],
+        tls=validated["tls"],
+        tls_cert=validated["tls_cert"],
+        tls_key=validated["tls_key"],
+        tls_pin=validated["tls_pin"],
     )
 
 
@@ -598,6 +897,9 @@ __all__ = [
     "EMA_MODES",
     "WIRE_DTYPES",
     "STOP_ON_MODES",
+    "STEP_SCALE_MODES",
+    "QUORUM_AGGREGATORS",
+    "TLS_MODES",
     "FEDERATED_LAUNCH_KEYS",
     "FEDERATED_FIELDS",
     "DEFAULT_MASTER_BIND",

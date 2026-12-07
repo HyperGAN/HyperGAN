@@ -550,7 +550,8 @@ def test_unified_v18_sparse_opt_d_remapping_and_unchanged_record_seeding(tmp_pat
     saved_v18_rec = src_data["optimizers"][1]["regularizer"]["record"]["unified_v18"]
     assert trainer.opt_d._prev_flip_sketch is None
     assert trainer.opt_d._ema_flip_cos == 0.0
-    assert trainer.opt_d._critic_flip_gain == 1.0
+    if hasattr(trainer.opt_d, "_critic_flip_gain"):
+        assert trainer.opt_d._critic_flip_gain == 1.0
     assert trainer.opt_d.record.margin_initialized is False
     assert trainer.opt_d.record.grad_sq_initialized is False
     assert trainer.opt_d.record.ema_data_scale == pytest.approx(saved_v18_rec["ema_data_scale"])

@@ -159,7 +159,7 @@ def resolve_execution_profile(values, config):
     identity; preflight timeouts are operational policy and not part of it.
     Structural success does not certify runtime compatibility or recovery.
     """
-    values = _table(values, 'profile', ('schema_version', 'execution', 'preflight', 'aggregation'),
+    values = _table(values, 'profile', ('schema_version', 'execution', 'preflight', 'aggregation', 'federated'),
                     ('schema_version', 'execution'))
     if type(values['schema_version']) is not int or values['schema_version'] != 1:
         raise ValueError('Unsupported execution profile schema_version; expected integer 1')
@@ -243,17 +243,21 @@ def resolve_execution_profile(values, config):
     collective = _seconds(limits.get('collective_timeout', 15), 'preflight.collective_timeout')
     if collective > timeout:
         raise ValueError('preflight.collective_timeout must not exceed preflight.timeout')
-    return {'schema_version': 1,
-            'execution': {'name': name, 'world_size': world, 'nodes': nodes, 'node_rank': node_rank,
-                          'ranks_per_node': ranks_per_node, 'rendezvous': rendezvous,
-                          'accumulation_steps': accumulation,
-                          'global_batch_size': batch, 'local_batch_size': local,
-                          'microbatch_size': local // accumulation,
-                          'accumulation_algorithm': ('detached-logit-vjp-replay-v1' if accumulation > 1
-                                                     else 'retained-local-graph-v1'),
-                          'aggregation': aggregation},
-            'aggregation': aggregation,
-            'preflight': {'timeout': timeout, 'collective_timeout': collective}}
+    resolved = {'schema_version': 1,
+                'execution': {'name': name, 'world_size': world, 'nodes': nodes, 'node_rank': node_rank,
+                              'ranks_per_node': ranks_per_node, 'rendezvous': rendezvous,
+                              'accumulation_steps': accumulation,
+                              'global_batch_size': batch, 'local_batch_size': local,
+                              'microbatch_size': local // accumulation,
+                              'accumulation_algorithm': ('detached-logit-vjp-replay-v1' if accumulation > 1
+                                                         else 'retained-local-graph-v1'),
+                              'aggregation': aggregation},
+                'aggregation': aggregation,
+                'preflight': {'timeout': timeout, 'collective_timeout': collective}}
+    if 'federated' in values:
+        from .federated.config import validate_federated_table
+        resolved['federated'] = validate_federated_table(values['federated'])
+    return resolved
 
 
 def experimental_features(profile):
@@ -265,6 +269,10 @@ def experimental_features(profile):
     strategy = execution.get('aggregation', {}).get('strategy', 'gradient_allreduce')
     if strategy != 'gradient_allreduce':
         features.append(f'aggregation.strategy={strategy!r}')
+    if 'federated' in profile:
+        fed = profile['federated']
+        rule = fed.get('merge_rule', 'delta_sgd') if isinstance(fed, dict) else 'delta_sgd'
+        features.append(f'federated training (merge_rule={rule!r})')
     return features
 
 

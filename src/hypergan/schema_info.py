@@ -1,6 +1,22 @@
 """Schema introspection for hypergan-model/1 specification."""
 from typing import Any, Dict, Optional
 
+from .federated.config import (
+    DEFAULT_LOCAL_BIND,
+    DEFAULT_MASTER_BIND,
+    DEFAULT_TOKEN_ENV,
+    EMA_MODES,
+    MERGE_RULES,
+    OPT_SYNC_MODES,
+    ROLES,
+    STALENESS_MODES,
+    STOP_ON_MODES,
+    WIRE_DTYPES,
+    FederatedConfig,
+)
+
+_FED_DEFAULTS = FederatedConfig()
+
 
 MODEL_SCHEMA: Dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -566,6 +582,160 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "number",
                     "description": "Outer Nesterov momentum factor in [0.0, 1.0).",
                     "default": 0.0,
+                },
+            },
+        },
+        "federated": {
+            "type": "object",
+            "description": "Hierarchical asynchronous federated training topology, outer-merge rule, staleness damping, and wire transport settings.",
+            "fields": {
+                "role": {
+                    "type": "string",
+                    "description": "Node role in the federated topology: 'master' parameter server, 'worker' island connecting to a master, or 'local' single-host multi-island launcher.",
+                    "choices": list(ROLES),
+                    "default": _FED_DEFAULTS.role,
+                },
+                "bind": {
+                    "type": "string",
+                    "description": f"Host:port listen address for master or local orchestrator (defaults to '{DEFAULT_MASTER_BIND}' for role='master' and '{DEFAULT_LOCAL_BIND}' for role='local'; unused for worker).",
+                },
+                "master": {
+                    "type": "string",
+                    "description": "Master TCP endpoint URI ('tcp://<host>:<port>', port 1-65535). Required when role='worker'.",
+                },
+                "token": {
+                    "type": "string",
+                    "description": f"Optional shared authentication token for master/worker handshake; falls back to the {DEFAULT_TOKEN_ENV} environment variable when omitted.",
+                },
+                "islands": {
+                    "type": ["array", "string"],
+                    "description": "Local multi-island device grouping for role='local' (at least 2 islands), e.g. ['0', '1'], ['0,1', '2,3'], ['cpu', 'cpu'], or ';'-separated string '0,1;2,3'.",
+                    "default": [],
+                },
+                "node_id": {
+                    "type": "integer",
+                    "description": "Optional explicit positive integer worker identifier (assigned automatically by the master when omitted).",
+                },
+                "warmup_steps": {
+                    "type": "integer",
+                    "description": "Number of initial local training steps per island before its first federated synchronization (>= 0).",
+                    "default": _FED_DEFAULTS.warmup_steps,
+                },
+                "sync_every_steps": {
+                    "type": "integer",
+                    "description": "Number of local training steps each island executes between federated parameter synchronizations (>= 1).",
+                    "default": _FED_DEFAULTS.sync_every_steps,
+                },
+                "stagger_offset": {
+                    "type": "integer",
+                    "description": "Optional per-worker step offset (>= 0) to stagger initial sync bursts across islands.",
+                    "default": _FED_DEFAULTS.stagger_offset,
+                },
+                "cooldown_steps": {
+                    "type": "integer",
+                    "description": "Number of final local-only refinement steps (>= 0) after federated merging completes.",
+                    "default": _FED_DEFAULTS.cooldown_steps,
+                },
+                "stop_on": {
+                    "type": "string",
+                    "description": "Global stopping criterion: 'effective_steps' (sum of synchronized island steps) or 'master_steps' (master merge/step counter).",
+                    "choices": list(STOP_ON_MODES),
+                    "default": _FED_DEFAULTS.stop_on,
+                },
+                "merge_rule": {
+                    "type": "string",
+                    "description": "Master outer-update merge rule applied to incoming island deltas or weights (custom rules may also be registered programmatically).",
+                    "choices": list(MERGE_RULES),
+                    "default": _FED_DEFAULTS.merge_rule,
+                },
+                "outer_lr": {
+                    "type": "number",
+                    "description": "Outer learning rate (> 0) scaling federated parameter deltas on the master.",
+                    "default": _FED_DEFAULTS.outer_lr,
+                },
+                "outer_momentum": {
+                    "type": "number",
+                    "description": "Outer momentum factor in [0.0, 1.0) for delayed_nesterov / quorum_diloco merges.",
+                    "default": _FED_DEFAULTS.outer_momentum,
+                },
+                "mix_alpha": {
+                    "type": "number",
+                    "description": "Convex mixing coefficient in (0.0, 1.0] for weight_average merges.",
+                    "default": _FED_DEFAULTS.mix_alpha,
+                },
+                "staleness_decay": {
+                    "type": "string",
+                    "description": "Staleness weighting schedule for asynchronous updates based on master-version lag.",
+                    "choices": list(STALENESS_MODES),
+                    "default": _FED_DEFAULTS.staleness_decay,
+                },
+                "staleness_exponent": {
+                    "type": "number",
+                    "description": "Non-negative decay exponent (>= 0.0) used by polynomial staleness damping.",
+                    "default": _FED_DEFAULTS.staleness_exponent,
+                },
+                "staleness_hinge": {
+                    "type": "integer",
+                    "description": "Lag threshold in master versions (>= 0) before hinge staleness damping begins.",
+                    "default": _FED_DEFAULTS.staleness_hinge,
+                },
+                "quorum": {
+                    "type": "integer",
+                    "description": "Minimum number of worker updates (>= 1) accumulated before applying a quorum merge.",
+                    "default": _FED_DEFAULTS.quorum,
+                },
+                "quorum_grace_seconds": {
+                    "type": "number",
+                    "description": "Grace window in seconds (>= 0.0) to wait for straggling updates once quorum thresholds engage.",
+                    "default": _FED_DEFAULTS.quorum_grace_seconds,
+                },
+                "sync_optimizer_state": {
+                    "type": "string",
+                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'master', or 'local').",
+                    "choices": list(OPT_SYNC_MODES),
+                    "default": _FED_DEFAULTS.sync_optimizer_state,
+                },
+                "ema_mode": {
+                    "type": "string",
+                    "description": "How inference EMA generator weights are maintained ('master' updated centrally, or 'merge' averaged from islands).",
+                    "choices": list(EMA_MODES),
+                    "default": _FED_DEFAULTS.ema_mode,
+                },
+                "wire_dtype": {
+                    "type": "string",
+                    "description": "Tensor precision used when serializing deltas/weights over the network.",
+                    "choices": list(WIRE_DTYPES),
+                    "default": _FED_DEFAULTS.wire_dtype,
+                },
+                "max_delta_norm": {
+                    "type": "number",
+                    "description": "Maximum global L2 norm for clipping incoming island parameter deltas (>= 0.0; 0.0 disables clipping).",
+                    "default": _FED_DEFAULTS.max_delta_norm,
+                },
+                "step_scale_deltas": {
+                    "type": "boolean",
+                    "description": "Whether to normalize incoming island deltas by local step counts relative to sync_every_steps.",
+                    "default": _FED_DEFAULTS.step_scale_deltas,
+                },
+                "connect_timeout": {
+                    "type": "number",
+                    "description": "TCP connection/handshake timeout in seconds (> 0.0).",
+                    "default": _FED_DEFAULTS.connect_timeout,
+                },
+                "sync_timeout": {
+                    "type": "number",
+                    "description": "RPC request/response timeout in seconds (> 0.0) for parameter synchronization.",
+                    "default": _FED_DEFAULTS.sync_timeout,
+                },
+                "max_payload_bytes": {
+                    "type": "integer",
+                    "description": "Maximum allowed serialized wire frame size in bytes (>= 1).",
+                    "default": _FED_DEFAULTS.max_payload_bytes,
+                },
+                "fail_on_worker_error": {
+                    "type": "boolean",
+                    "description": "Whether the master/local orchestrator immediately aborts the run when a worker island fails.",
+                    "default": _FED_DEFAULTS.fail_on_worker_error,
                 },
             },
         },

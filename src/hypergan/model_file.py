@@ -62,7 +62,7 @@ from .network_config import read_source
 
 FORMAT = 'hypergan-model/1'
 TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
-             'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'run', 'aggregation', 'extends'}
+             'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'run', 'aggregation', 'federated', 'extends'}
 
 CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'export_bundle'}
 ROLES = ('generator', 'critic', 'encoder', 'auxiliary')
@@ -835,6 +835,15 @@ class _Lowering:
         except ValueError as exc:
             raise ModelFileError(f'checkpoints.{exc}') from None
 
+    def federated(self, table):
+        """Validate [federated] using the canonical federated config validator."""
+        from .federated.config import FEDERATED_FIELDS, validate_federated_table
+        _table(table, 'federated', FEDERATED_FIELDS)
+        try:
+            return validate_federated_table(table)
+        except ValueError as exc:
+            raise ModelFileError(str(exc)) from None
+
     def run(self):
         raw = self.raw
         _table(raw, 'model file', TOP_LEVEL)
@@ -890,6 +899,8 @@ class _Lowering:
             if 'sync_every' in agg and 'sync_every_steps' not in agg:
                 agg['sync_every_steps'] = agg.pop('sync_every')
             recipe['aggregation'] = agg
+        if 'federated' in raw:
+            recipe['federated'] = self.federated(raw['federated'])
         if 'run' in raw:
             _table(raw['run'], 'run', RUN_FIELDS)
             run_copy = deepcopy(raw['run'])

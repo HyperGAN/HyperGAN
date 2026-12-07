@@ -72,6 +72,205 @@ def _positive_seconds(value):
     return number
 
 
+def _positive_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    if not math.isfinite(number) or number <= 0.0:
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return number
+
+
+def _non_negative_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    if not math.isfinite(number) or number < 0.0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return number
+
+
+def _half_open_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0)")
+    if not math.isfinite(number) or not (0.0 <= number < 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0)")
+    return number
+
+
+def _positive_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in (0.0, 1.0]")
+    if not math.isfinite(number) or not (0.0 < number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in (0.0, 1.0]")
+    return number
+
+
+_FEDERATED_GROUP_DESCRIPTION = (
+    "Hierarchical asynchronous federated training over TCP (frozen backbones are never sent; "
+    "run `hypergan schema --section federated --json` for full [federated] TOML schema). "
+    "Modes (--federated): "
+    "master = active trainer + TCP coordinator owning run_dir, checkpoints, previews, and evals; "
+    "worker = headless remote trainer syncing trainable deltas/weights over TCP; "
+    "local = spawns real separate OS processes per GPU/island over loopback TCP to mirror multi-machine training. "
+    "Islands: each participant can be 1 GPU or a multi-GPU/multi-node replicated island via --devices, --nodes, or --profile "
+    "(use --fed-islands '0,1;2,3' for local multi-GPU islands or 'cpu;cpu' for CPU). "
+    "Examples: "
+    "local 2-GPU: `hypergan train model.toml --devices 0,1 --federated local`; "
+    "master: `hypergan train model.toml --federated master --fed-bind 0.0.0.0:29600`; "
+    "worker: `hypergan train model.toml --federated worker --fed-master tcp://HOST:29600`."
+)
+
+_FEDERATED_CLI_MAP = (
+    ("federated", "role"),
+    ("fed_bind", "bind"),
+    ("fed_master", "master"),
+    ("fed_token", "token"),
+    ("fed_islands", "islands"),
+    ("fed_node_id", "node_id"),
+    ("fed_warmup", "warmup_steps"),
+    ("fed_sync_every", "sync_every_steps"),
+    ("fed_stagger", "stagger_offset"),
+    ("fed_cooldown", "cooldown_steps"),
+    ("fed_stop_on", "stop_on"),
+    ("fed_merge", "merge_rule"),
+    ("fed_outer_lr", "outer_lr"),
+    ("fed_outer_momentum", "outer_momentum"),
+    ("fed_mix_alpha", "mix_alpha"),
+    ("fed_staleness", "staleness_decay"),
+    ("fed_quorum", "quorum"),
+    ("fed_quorum_grace", "quorum_grace_seconds"),
+    ("fed_opt_sync", "sync_optimizer_state"),
+    ("fed_ema_mode", "ema_mode"),
+    ("fed_wire_dtype", "wire_dtype"),
+    ("fed_max_delta_norm", "max_delta_norm"),
+    ("fed_fail_on_worker_error", "fail_on_worker_error"),
+)
+
+
+def _add_federated_options(parser):
+    """Attach the torch-free 'federated training' argument group to train/resume parsers."""
+    from .federated.config import (
+        EMA_MODES,
+        MERGE_RULES,
+        OPT_SYNC_MODES,
+        ROLES,
+        STALENESS_MODES,
+        STOP_ON_MODES,
+        WIRE_DTYPES,
+    )
+
+    group = parser.add_argument_group("federated training", description=_FEDERATED_GROUP_DESCRIPTION)
+    group.add_argument(
+        "--federated", choices=ROLES, default=None,
+        help="enable federated training role: master, worker, or local (default: disabled)",
+    )
+    group.add_argument(
+        "--fed-bind", default=None, metavar="HOST:PORT",
+        help="TCP bind address for master/local coordinator (default: 0.0.0.0:29600 for master, 127.0.0.1:0 for local)",
+    )
+    group.add_argument(
+        "--fed-master", default=None, metavar="tcp://HOST:PORT",
+        help="master TCP URI required for --federated worker (e.g. tcp://10.0.0.1:29600)",
+    )
+    group.add_argument(
+        "--fed-token", default=None, metavar="TOKEN",
+        help="optional shared bearer token for TCP auth (or set HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
+    )
+    group.add_argument(
+        "--fed-islands", default=None, metavar="SPEC",
+        help="semicolon-separated island device specs for --federated local (e.g. '0;1', '0,1;2,3', or 'cpu;cpu')",
+    )
+    group.add_argument(
+        "--fed-node-id", type=_positive_int, default=None, metavar="N",
+        help="explicit positive integer worker_id (>= 1) for --federated worker (default: auto-assigned by master)",
+    )
+    group.add_argument(
+        "--fed-warmup", type=_non_negative_int, default=None, metavar="STEPS",
+        help="master-only solo warmup steps before publishing v0 to workers (default: 0)",
+    )
+    group.add_argument(
+        "--fed-sync-every", type=_positive_int, default=None, metavar="STEPS",
+        help="local steps each worker trains between TCP syncs with master (default: 100)",
+    )
+    group.add_argument(
+        "--fed-stagger", type=_non_negative_int, default=None, metavar="STEPS",
+        help="per-worker first-round step offset ((worker_id - 1) * N) to stagger sync arrivals (default: 0)",
+    )
+    group.add_argument(
+        "--fed-cooldown", type=_non_negative_int, default=None, metavar="STEPS",
+        help="master-only solo cooldown refinement steps at the end of training after workers exit (default: 0)",
+    )
+    group.add_argument(
+        "--fed-stop-on", choices=STOP_ON_MODES, default=None,
+        help="stopping counter: effective_steps (master + merged worker steps, default) or master_steps",
+    )
+    group.add_argument(
+        "--fed-merge", choices=MERGE_RULES, default=None,
+        help="master merge rule: delta_sgd (default), delayed_nesterov, weight_average, or quorum_diloco",
+    )
+    group.add_argument(
+        "--fed-outer-lr", type=_positive_float, default=None, metavar="LR",
+        help="outer learning rate (> 0) scaling federated deltas on master (default: 0.5)",
+    )
+    group.add_argument(
+        "--fed-outer-momentum", type=_half_open_unit_float, default=None, metavar="M",
+        help="outer Nesterov momentum in [0.0, 1.0) for delayed_nesterov/quorum_diloco (default: 0.9)",
+    )
+    group.add_argument(
+        "--fed-mix-alpha", type=_positive_unit_float, default=None, metavar="ALPHA",
+        help="worker weight blend factor in (0.0, 1.0] for weight_average (default: 0.25)",
+    )
+    group.add_argument(
+        "--fed-staleness", choices=STALENESS_MODES, default=None,
+        help="staleness damping schedule for delayed updates: polynomial (default), constant, or hinge",
+    )
+    group.add_argument(
+        "--fed-quorum", type=_positive_int, default=None, metavar="K",
+        help="minimum worker submissions per merged batch for quorum_diloco (default: 1)",
+    )
+    group.add_argument(
+        "--fed-quorum-grace", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="max seconds (> 0) to wait for a full quorum_diloco batch before merging partial arrivals (default: 5.0)",
+    )
+    group.add_argument(
+        "--fed-opt-sync", choices=OPT_SYNC_MODES, default=None,
+        help="optimizer and regularizer state sync policy: merge (default), master, or local",
+    )
+    group.add_argument(
+        "--fed-ema-mode", choices=EMA_MODES, default=None,
+        help="EMA tracking policy on master: master (tracks merged live weights, default) or merge (blends worker EMA)",
+    )
+    group.add_argument(
+        "--fed-wire-dtype", choices=WIRE_DTYPES, default=None,
+        help="wire tensor dtype for federated deltas: float32 (default), bfloat16, or float16",
+    )
+    group.add_argument(
+        "--fed-max-delta-norm", type=_non_negative_float, default=None, metavar="NORM",
+        help="global L2 clip norm for incoming worker deltas; 0 disables clipping (default: 0.0)",
+    )
+    group.add_argument(
+        "--fed-fail-on-worker-error", action="store_true", default=None,
+        help="abort master/local training if any worker fails instead of tolerating worker dropout",
+    )
+
+
+def _collect_federated_cli_overrides(args) -> dict | None:
+    """Build a FederatedConfig override dict from parsed CLI args, or None if no federated flags were set."""
+    overrides = {}
+    for attr, field_name in _FEDERATED_CLI_MAP:
+        value = getattr(args, attr, None)
+        if value is not None:
+            overrides[field_name] = value
+    return overrides or None
+
+
 def _run_options(parser):
     from .ports import DEFAULT_VIEWER_PORT
     parser.add_argument("--profile", help="execution profile name or TOML path; new runs default to native device, existing runs inherit "
@@ -514,6 +713,7 @@ def _parser():
         p.add_argument("--experimental", action="store_true", default=False,
                        help=argparse.SUPPRESS)
         _run_options(p)
+        _add_federated_options(p)
 
     train = commands.add_parser("train", help="Create a run or resume its latest checkpoint with the same configuration")
     _add_train_and_resume_arguments(train, is_resume=False)
@@ -1028,6 +1228,15 @@ def _warn_non_loopback_no_auth(host: str | None, auth: str | None) -> None:
         )
 
 
+def _validate_no_server_conflicts(args):
+    if args.no_server and (
+        args.open or args.server_port is not None or args.server_host is not None
+        or args.auth is not None or args.public_origin is not None or args.viewer_dev
+    ):
+        raise ValueError("--no-server cannot be combined with --open, --port/--server-port, "
+                         "--server-host, --auth, --public-origin or --dev")
+
+
 def _training_viewer(args, *, config=None):
     if getattr(args, "node_rank", None) is not None and args.node_rank > 0:
         from contextlib import nullcontext
@@ -1051,10 +1260,13 @@ def _training_viewer(args, *, config=None):
             except ValueError:
                 pass
     if args.no_server:
-        if (args.open or args.server_port is not None or args.server_host is not None
-                or args.auth is not None or args.public_origin is not None or args.viewer_dev):
-            raise ValueError("--no-server cannot be combined with --open, --port/--server-port, "
-                             "--server-host, --auth, --public-origin or --dev")
+        _validate_no_server_conflicts(args)
+        from contextlib import nullcontext
+        return nullcontext()
+    fed_role = getattr(args, "federated", None)
+    if fed_role is None and isinstance(config, dict) and isinstance(config.get("federated"), dict):
+        fed_role = config["federated"].get("role")
+    if fed_role in ("worker", "local"):
         from contextlib import nullcontext
         return nullcontext()
     if config and isinstance(config, dict) and config.get('run', {}).get('viewer') is False:
@@ -1133,13 +1345,15 @@ def _training_viewer(args, *, config=None):
 
 
 def _print_training_header(run_dir: Path, experiment_name: str, device: str, dashboard_url: str | None = None,
-                           *, execution=None, host: str | None = None):
+                           *, execution=None, host: str | None = None, federated=None):
     print("=== HyperGAN ===", file=sys.stderr)
     print(f"Run directory:  {run_dir}", file=sys.stderr)
     print(f"Experiment:     {experiment_name}", file=sys.stderr)
 
     device_str = str(device)
-    if execution and execution.get('name') == 'cuda-replicated-nccl':
+    if federated is not None and getattr(federated, "role", None) == "local" and getattr(federated, "islands", ()):
+        device_str = "; ".join(federated.islands) + " (federated local islands)"
+    elif execution and execution.get('name') == 'cuda-replicated-nccl':
         # The coordinator must stay Torch-free. Worker construction owns CUDA;
         # describe the resolved local rank mapping without probing a GPU here.
         count = execution.get('ranks_per_node', execution['world_size'])
@@ -1190,6 +1404,20 @@ def _print_training_header(run_dir: Path, experiment_name: str, device: str, das
             if strategy != "gradient_allreduce":
                 sync = agg.get("sync_every_steps", 1)
                 print(f"Strategy:       {strategy} (sync every {sync} steps)", file=sys.stderr)
+
+    if federated is not None:
+        fed_role = getattr(federated, "role", None)
+        fed_merge = getattr(federated, "merge_rule", None)
+        fed_sync = getattr(federated, "sync_every_steps", None)
+        if fed_role == "local":
+            islands_str = "; ".join(getattr(federated, "islands", ()) or ())
+            print(f"Federated:      local (islands={islands_str}, merge={fed_merge}, sync_every={fed_sync})", file=sys.stderr)
+        elif fed_role == "master":
+            fed_bind = getattr(federated, "bind", None)
+            print(f"Federated:      master (bind={fed_bind}, merge={fed_merge}, sync_every={fed_sync})", file=sys.stderr)
+        elif fed_role == "worker":
+            fed_master = getattr(federated, "master", None)
+            print(f"Federated:      worker (master={fed_master}, sync_every={fed_sync})", file=sys.stderr)
 
     import platform
     print(f"Environment:    Python {platform.python_version()} ({sys.executable})", file=sys.stderr)
@@ -2002,6 +2230,19 @@ def _dispatch(args, *, output=None):
             from .registry import is_run_dir as _is_valid_run_dir
             explicit_run_dir = getattr(args, "run_dir", None) is not None
             is_cpu_override = str(getattr(args, "devices", "") or "").strip().lower() == "cpu"
+            fed_overrides = _collect_federated_cli_overrides(args)
+            local_launch_options = {
+                "progress_every": getattr(args, "progress_every", None),
+                "progress_json": bool(getattr(args, "progress_json", False) or getattr(args, "json", False)),
+                "no_server": bool(getattr(args, "no_server", False)),
+                "server": bool(getattr(args, "server", False)),
+                "server_port": getattr(args, "server_port", None),
+                "server_host": getattr(args, "server_host", None),
+                "auth": getattr(args, "auth", None),
+                "public_origin": getattr(args, "public_origin", None),
+                "open_browser": bool(getattr(args, "open", False)),
+                "viewer_dev": bool(getattr(args, "viewer_dev", False)),
+            }
             options = dict(profile=args.profile,
                            service_policy={name: getattr(args, name) for name in SERVICE_TIMEOUTS
                                            if getattr(args, name) is not None},
@@ -2011,6 +2252,8 @@ def _dispatch(args, *, output=None):
                            rendezvous=getattr(args, "rendezvous", None),
                            strategy=getattr(args, "strategy", None),
                            sync_every=getattr(args, "sync_every", None),
+                           federated=fed_overrides,
+                           local_launch_options=local_launch_options,
                            checkpoint_every=args.checkpoint_every, max_seconds=args.max_seconds,
                            stop_after_steps=args.stop_after_steps,
                            preview_every=args.preview_every, preview_keep=args.preview_keep,
@@ -2072,6 +2315,7 @@ def _dispatch(args, *, output=None):
 
                 if (
                     is_resume_cmd
+                    and getattr(args, "federated", None) != "worker"
                     and getattr(args, "steps", None) is None
                     and not sets
                     and getattr(args, "checkpoint", None) is None
@@ -2287,18 +2531,33 @@ def _dispatch(args, *, output=None):
             if hint:
                 print(f"hint: {hint}", file=sys.stderr)
             config_dict = getattr(prepared.config, 'spec', prepared.config)
+            fed_cfg = getattr(prepared, "federated", None)
+            fed_role = getattr(fed_cfg, "role", None)
+            if fed_role not in ("master", "worker", "local"):
+                fed_cfg = None
+                fed_role = None
             prog_every = args.progress_every if args.progress_every is not None else ((config_dict.get('run', {}) or {}).get('progress_every') if isinstance(config_dict, dict) else None)
             output.configure(args.run_dir, progress_every=prog_every,
-                             evaluation_reminder=manual_evaluation_reminder(prepared.config, **labels))
-            with _training_viewer(args, config=config_dict):
+                             evaluation_reminder=manual_evaluation_reminder(prepared.config, **labels),
+                             viewer_enabled=(False if fed_role in ("worker", "local") else None))
+            if fed_role in ("worker", "local"):
+                _validate_no_server_conflicts(args)
+                from contextlib import nullcontext
+                viewer_ctx = nullcontext()
+            else:
+                viewer_ctx = _training_viewer(args, config=config_dict)
+            with viewer_ctx:
                 if not getattr(args, "progress_json", False) and not getattr(args, "json", False) and not getattr(args, "quiet", False):
                     exp_name = config_dict.get("name") if isinstance(config_dict, dict) else (target_path.stem if target_path else args.run_dir.name)
                     train_sec = (config_dict.get("training") or config_dict.get("train") or {}) if isinstance(config_dict, dict) else {}
                     dev = "cpu" if is_cpu_override else train_sec.get("device", "cuda")
                     dashboard_url = getattr(args, "_dashboard_url", None)
                     execution = (getattr(prepared, 'profile', None) or {}).get('execution')
+                    header_kwargs = {"execution": execution, "host": getattr(args, 'server_host', None)}
+                    if fed_cfg is not None:
+                        header_kwargs["federated"] = fed_cfg
                     _print_training_header(args.run_dir, exp_name or str(args.run_dir.name), dev, dashboard_url,
-                                           execution=execution, host=getattr(args, 'server_host', None))
+                                           **header_kwargs)
                 is_tty = bool(getattr(output.stdout.original, "isatty", lambda: False)()) if output and hasattr(output, "stdout") else False
                 is_profiled = getattr(prepared, "profile", None) is not None
                 human_footer = (not is_resume_cmd and not is_profiled or is_tty) and not getattr(args, "progress_json", False) and not getattr(args, "json", False) and not getattr(args, "quiet", False)

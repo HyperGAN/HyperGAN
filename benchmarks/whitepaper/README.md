@@ -1,9 +1,9 @@
 # HyperGAN Whitepaper Reproducible Benchmark Suite
 
-This directory contains **19 self-contained, pure declarative `hypergan-model/1` + native HNDL** benchmark configurations covering:
+This directory contains **20 self-contained, pure declarative `hypergan-model/1` + native HNDL** benchmark configurations covering:
 - The **8 original paired `unified_v12` vs `Adam + R1`** configs across 4 architectures (Radford BN-DCGAN, Scratch ResNet-GAN, Scratch Pure-Transformer TransGAN, and FFHQ-64 ResNet-GAN),
 - The **7 `unified_v17` (`ParticleGAN >= 0.16.0` / `e604cd4db+`) configs**, pairing byte-identical G & D HNDL graphs against `unified_v12` and `Adam + R1`, plus our zero-normalization plain-ReLU DCGAN and scaled gauge-free ConvNeXt + SAGAN architectures (`4.5M` and `36.3M` R3GAN Config E scale), and
-- The **4 `unified_v18` (`ParticleGAN @ 3e981891d+`, Law 2.4 ETC + Law 4.1 spatial critic capacity control) configs** (`cifar10-dcgan-bn-v18.toml`, `cifar10-dcgan-nonorm-relu-v18.toml`, `cifar10-convnext-sagan-36m-v18.toml`, and the norm-free & scale-free `cifar10-convnext-sagan-36m-nonorm-v18.toml`), with zero overrides.
+- The **5 `unified_v18` (`ParticleGAN @ 3e981891d+`, Law 2.4 ETC + Law 4.1 spatial critic capacity control) configs** (`cifar10-dcgan-bn-v18.toml`, `cifar10-dcgan-nonorm-relu-v18.toml`, `cifar10-convnext-sagan-36m-v18.toml`, `cifar10-convnext-sagan-36m-nonorm-v18.toml`, and the knob-driven `cifar10-pure-transformer-nonorm-v18.toml`), with zero overrides.
 
 All generators and discriminators are pure declarative HNDL graphs (`factory = "hndl"`) with **no custom PyTorch `nn.Module` shortcuts, no pretrained backbones, no ADA, no spectral normalization, and no learning-rate annealing** (`lr_floor = 1.0`, `network_lr_floor = 1.0`). (Note: all three paired TransGAN configs include identical fixed, non-adaptive in-graph `diff_augment(transforms="translation,cutout,color")` in the discriminator.)
 
@@ -29,11 +29,12 @@ All generators and discriminators are pure declarative HNDL graphs (`factory = "
 | 14 | [`cifar10-convnext-sagan-36m-v17.toml`](cifar10-convnext-sagan-36m-v17.toml) | CIFAR-10 | 32×32 | Gauge-Free Deep ConvNeXt + SAGAN (36.3M, R3GAN Config E scale) | ParticleGAN `unified_v17` (`bf16_channels_last`, exact `fwAD`, `ema=0.995`) | 18,308,197 | 17,992,898 | 36,301,095 |
 | 15 | [`cifar10-convnext-sagan-36m-v18.toml`](cifar10-convnext-sagan-36m-v18.toml) | CIFAR-10 | 32×32 | Gauge-Free Deep ConvNeXt + SAGAN (36.3M, R3GAN Config E scale) | ParticleGAN `unified_v18` (Law 2.4 ETC + Law 4.1, `bf16_channels_last`, `ema=0.995`) | 18,308,197 | 17,992,898 | 36,301,095 |
 | 16 | [`cifar10-convnext-sagan-36m-nonorm-v18.toml`](cifar10-convnext-sagan-36m-nonorm-v18.toml) | CIFAR-10 | 32×32 | Norm-Free & Scale-Free Deep ConvNeXt + SAGAN (36.3M) | ParticleGAN `unified_v18` (zero norm, zero layer-scale, `bf16_channels_last`, `ema=0.995`) | 18,308,197 | 17,992,898 | 36,301,095 |
-| 17 | [`ffhq64-resnet-v12.toml`](ffhq64-resnet-v12.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (GN+SiLU G / unnorm SiLU+AvgPool D) | ParticleGAN `unified_v12` (zero overrides) | 6,220,227 | 7,841,345 | 14,061,572 |
-| 18 | [`ffhq64-resnet-v17.toml`](ffhq64-resnet-v17.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (identical G & D) | ParticleGAN `unified_v17` (zero overrides, `ema=0.995`) | 6,220,227 | 7,841,345 | 14,061,572 |
-| 19 | [`ffhq64-resnet-adam.toml`](ffhq64-resnet-adam.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (identical G & D) | Non-saturating + R1 (`γ=1.0`) + Adam (`2e-4`, `β=(0.0, 0.999)`) | 6,220,227 | 7,841,345 | 14,061,572 |
+| 17 | [`cifar10-pure-transformer-nonorm-v18.toml`](cifar10-pure-transformer-nonorm-v18.toml) | CIFAR-10 | 32×32 | Knob-Driven Pure Zero-Norm 2D-RoPE Transformer GAN (18.7M, zero conv/norm/DiffAug) | ParticleGAN `unified_v18` (`bf16_channels_last`, exact `fwAD`, `ema=0.995`) | 10,902,156 | 7,809,409 | 18,711,565 |
+| 18 | [`ffhq64-resnet-v12.toml`](ffhq64-resnet-v12.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (GN+SiLU G / unnorm SiLU+AvgPool D) | ParticleGAN `unified_v12` (zero overrides) | 6,220,227 | 7,841,345 | 14,061,572 |
+| 19 | [`ffhq64-resnet-v17.toml`](ffhq64-resnet-v17.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (identical G & D) | ParticleGAN `unified_v17` (zero overrides, `ema=0.995`) | 6,220,227 | 7,841,345 | 14,061,572 |
+| 20 | [`ffhq64-resnet-adam.toml`](ffhq64-resnet-adam.toml) | FFHQ-64 | 64×64 | Scratch ResNet-GAN 64px (identical G & D) | Non-saturating + R1 (`γ=1.0`) + Adam (`2e-4`, `β=(0.0, 0.999)`) | 6,220,227 | 7,841,345 | 14,061,572 |
 
-All configurations use `seed = 0`, `steps = 100000`, `batch_size = 256` (except `cifar10-convnext-sagan-36m-v17.toml` at `batch_size = 128` global across 2× A6000), and `device = "cuda"`. Every `*-v17.toml` run uses ParticleGAN `unified_v17` with zero recipe/optimizer overrides and zero LR annealing (`lr_floor = 1.0`, `network_lr_floor = 1.0`); setting `train.ema = 0.995` updates only the passive evaluation shadow (`ema_graph`, `ema_prior`) without altering training dynamics, matching `Adam + R1`'s `ema = 0.999` while retaining both raw and EMA weights in every checkpoint.
+All configurations use `seed = 0`, `steps = 100000`, `batch_size = 256` (except `cifar10-convnext-sagan-36m-*.toml` and `cifar10-pure-transformer-nonorm-v18.toml` at `batch_size = 128`), and `device = "cuda"`. Every `*-v17.toml` run uses ParticleGAN `unified_v17` with zero recipe/optimizer overrides and zero LR annealing (`lr_floor = 1.0`, `network_lr_floor = 1.0`); setting `train.ema = 0.995` updates only the passive evaluation shadow (`ema_graph`, `ema_prior`) without altering training dynamics, matching `Adam + R1`'s `ema = 0.999` while retaining both raw and EMA weights in every checkpoint.
 
 ---
 

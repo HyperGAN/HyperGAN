@@ -45,6 +45,7 @@ V18_FILES = [
     "cifar10-convnext-sagan-36m-v18.toml",
     "cifar10-dcgan-bn-v18.toml",
     "cifar10-dcgan-nonorm-relu-v18.toml",
+    "cifar10-pure-transformer-nonorm-v18.toml",
 ]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {

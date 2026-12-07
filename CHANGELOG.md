@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add knob-driven 100% scratch Pure Zero-Norm 2D-RoPE Transformer GAN whitepaper config (`benchmarks/whitepaper/cifar10-pure-transformer-nonorm-v18.toml`, `benchmarks/whitepaper/README.md`, `tests/unit/test_whitepaper_benchmark_configs.py`).**
+  - Added a scalable HNDL `0.15.0` pure Transformer GAN for CIFAR-10 (`18.71M` total: `10,902,156` G / `7,809,409` D) built from a reusable `def nonorm_block(...)` macro + `for _ in range(${layers}):` loops and top-level `[networks.*.args.parameters]` quality/capacity knobs (`dim8`, `dim16`, `s8_layers`, `s16_layers`, `heads_s8`, `heads_s16`, `mlp_ratio`). Uses zero convolutions, zero normalization layers, zero layer-scale, zero DiffAugment, and native 2D Axial RoPE across both Generator (`8×8 → pixel_shuffle(2) → 16×16 → pixel_shuffle(2) → 32×32`) and Discriminator (`patch_embed(2×2)` mirror), running on `particlegan:unified_v18` with `bf16_channels_last`, exact `fwAD` SDPA, and `ema = 0.995`.
+
 - **Fix false-positive `FatalExecutionError` in `main_guard.py` when a running guarded script or `cli.py` is edited on disk (`main_guard.py`, `tests/foundation/test_main_guard.py`).**
   - Exempted HyperGAN's own guarded CLI entrypoint (`__spec__.name == 'hypergan.cli'`, alongside `.__main__`) and cached parsed `if __name__ == "__main__":` line ranges per live `<module>` code object in a `WeakKeyDictionary`, preventing mid-run edits that shift line numbers on disk from breaking subsequent preview or interval evaluation main-guard checks while keeping unguarded script detection intact.
 

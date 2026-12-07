@@ -509,6 +509,8 @@ def _parser():
                        help="distributed aggregation strategy (default: gradient_allreduce)")
         p.add_argument("--sync-every", type=_positive_int, default=None,
                        help="cadence in steps for replica synchronization in local-SGD strategies (default: 1)")
+        p.add_argument("--allow-dependency-change", action="store_true", default=False,
+                       help="allow resuming a checkpoint after an external dependency (e.g. particlegan) changed; records a warning in the run manifest")
         p.add_argument("--experimental", action="store_true", default=False,
                        help=argparse.SUPPRESS)
         _run_options(p)
@@ -2172,7 +2174,10 @@ def _dispatch(args, *, output=None):
                 _maybe_reexec(run_spec, ws_path, ws_data, args.run_dir, _cli_argv(args))
 
                 resume_model = m if (config_override or sets) else None
-                prepared = hg.prepare_resume(args.run_dir, getattr(args, "checkpoint", None), resume_model, steps=getattr(args, "steps", None), sets=sets, **options)
+                resume_options = dict(options)
+                if getattr(args, "allow_dependency_change", False):
+                    resume_options["allow_dependency_change"] = True
+                prepared = hg.prepare_resume(args.run_dir, getattr(args, "checkpoint", None), resume_model, steps=getattr(args, "steps", None), sets=sets, **resume_options)
             else:
                 config_path = target_path
                 if config_path is not None:

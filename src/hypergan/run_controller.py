@@ -449,7 +449,8 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
                max_seconds=None, stop_after_steps=None, on_event=None, preview_every=None,
                preview_keep=None, preview_keep_source=None, preview_name=None,
                execution_factory=None, steps=None, require_same_config=False,
-               allow_device_change=False, allow_batch_size_change=False):
+               allow_device_change=False, allow_batch_size_change=False,
+               allow_dependency_change=False):
     """Bind an in-memory candidate, then restore before publishing that attempt."""
     if execution_factory is None:
         raise TypeError('run_resume requires an execution_factory')
@@ -519,7 +520,16 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
                 != json.dumps(saved_num, sort_keys=True, allow_nan=False)
             ):
                 raise ValueError('Resume numerical execution identity differs from the run manifest')
-            restored = execution.restore(run_dir, checkpoint, manifest['run_id'], manifest['config_sha256'])
+            if allow_dependency_change:
+                restored = execution.restore(
+                    run_dir,
+                    checkpoint,
+                    manifest['run_id'],
+                    manifest['config_sha256'],
+                    allow_dependency_change=True,
+                )
+            else:
+                restored = execution.restore(run_dir, checkpoint, manifest['run_id'], manifest['config_sha256'])
             previous_execution = copy.deepcopy(manifest.get('execution'))
             previous_device = manifest.get('config', {}).get('training', {}).get('device')
             if (

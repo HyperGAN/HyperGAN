@@ -622,6 +622,7 @@ class PreparedExecution:
     device: object = None
     allow_device_change: bool = False
     allow_batch_size_change: bool = False
+    allow_dependency_change: bool = False
 
     def run(self, *, on_event=None):
         exec_cfg = _execution(self.profile)
@@ -643,6 +644,7 @@ class PreparedExecution:
                 steps=self.steps, _repeat_train=self.repeat_train,
                 _allow_device_change=self.allow_device_change,
                 _allow_batch_size_change=self.allow_batch_size_change,
+                allow_dependency_change=self.allow_dependency_change,
                 profile=self.profile, service_policy=self.service_policy, devices=self.devices,
                 device=self.device,
                 nodes=self.nodes, node_rank=self.node_rank, rendezvous=self.rendezvous,
@@ -681,6 +683,7 @@ class PreparedExecution:
                           steps=steps, require_same_config=self.repeat_train,
                           allow_device_change=self.allow_device_change,
                           allow_batch_size_change=self.allow_batch_size_change,
+                          allow_dependency_change=self.allow_dependency_change,
                           on_event=on_event, **options, **self.controls)
 
 
@@ -774,6 +777,7 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
 
 def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _repeat_train=False,
                    _allow_device_change=False, _allow_batch_size_change=False,
+                   allow_dependency_change=False,
                    profile=None, service_policy=None, devices=None, device=None,
                    nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
                    checkpoint_every=None, max_seconds=None, stop_after_steps=None,
@@ -923,7 +927,8 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
                     preview_name=preview_name)
     return PreparedExecution('resume', config, run_dir, config_path, checkpoint, steps, profile, policy, controls, _repeat_train,
                              devices, nodes, node_rank, rendezvous, strategy, sync_every,
-                             device, allow_device_change, allow_batch_size_change)
+                             device, allow_device_change, allow_batch_size_change,
+                             bool(allow_dependency_change))
 
 
 def train(config_path, run_dir, steps=None, *, on_event=None, **options):

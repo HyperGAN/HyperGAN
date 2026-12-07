@@ -177,6 +177,7 @@ def handle_command(state, operation, payload):
             checkpoint=payload['checkpoint'],
             allow_elastic=True,
             return_warnings=True,
+            allow_dependency_change=bool(payload.get('allow_dependency_change', False)),
         )
         return {
             **_ready(state),

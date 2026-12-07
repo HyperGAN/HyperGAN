@@ -100,7 +100,7 @@ class SingleProcessExecution:
             warnings.warn(f'Network description unavailable: {exc}', RuntimeWarning)
             return None
 
-    def restore(self, run_dir, checkpoint, run_id, config_sha256):
+    def restore(self, run_dir, checkpoint, run_id, config_sha256, *, allow_dependency_change=False):
         import json
         manifest_path = Path(run_dir) / 'manifest.json'
         run_manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
@@ -167,6 +167,7 @@ class SingleProcessExecution:
                 identity['runtime'],
                 current_runtime,
                 elastic_topology=is_cross_topology,
+                allow_dependency_change=allow_dependency_change,
                 **migration,
             )
         )
@@ -179,7 +180,16 @@ class SingleProcessExecution:
             saved = identity['data_contract'] if isinstance(identity['data_contract'], dict) else {}
             raise ValueError('Resume data identity or state protocol differs from checkpoint'
                              + identity_change_hint(saved.get('identity'), contract['identity']))
-        validate_implementation(identity['implementation'], _implementation(self._trainer))
+        if allow_dependency_change:
+            runtime_warnings.extend(
+                validate_implementation(
+                    identity['implementation'],
+                    _implementation(self._trainer),
+                    allow_dependency_change=True,
+                )
+            )
+        else:
+            validate_implementation(identity['implementation'], _implementation(self._trainer))
         self._ready = False
         if is_cross_topology:
             self._last_batch = restore_trainer_cross_topology(self._trainer, state, rank=0, world_size=1)

@@ -328,7 +328,7 @@ class ReplicatedExecution:
         return ExecutionInfo(step=self.step, data_identity=info['data_identity'],
             recovery_reasons=info['recovery_reasons'], checkpoint_metadata={}, environment=info['environment'])
 
-    def restore(self, run_dir, checkpoint, run_id, config_sha256):
+    def restore(self, run_dir, checkpoint, run_id, config_sha256, *, allow_dependency_change=False):
         if str(Path(run_dir).resolve()) != self.context['run_dir'] or run_id != self.context['run_id']:
             raise ValueError('Restore run differs from the configured attempt')
         if fingerprint(self.config) != config_sha256:
@@ -344,7 +344,10 @@ class ReplicatedExecution:
         self._open()
         if self.information['recovery_reasons']:
             raise ValueError('Recovery unsupported: ' + '; '.join(self.information['recovery_reasons']))
-        results = self._results(self._command('restore', {'checkpoint': str(checkpoint) if checkpoint is not None else None}))
+        restore_payload = {'checkpoint': str(checkpoint) if checkpoint is not None else None}
+        if allow_dependency_change:
+            restore_payload['allow_dependency_change'] = True
+        results = self._results(self._command('restore', restore_payload))
         try:
             if any(_encoded(item) != _encoded(results[0]) for item in results):
                 raise ValueError('Ranks disagree on restored checkpoint')
@@ -690,7 +693,8 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
                checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                on_event=None, preview_every=None, preview_keep=None, preview_keep_source=None,
                preview_name=None, steps=None, require_same_config=False,
-               allow_device_change=False, allow_batch_size_change=False):
+               allow_device_change=False, allow_batch_size_change=False,
+               allow_dependency_change=False):
     """Internal replicated resume supporting fixed-topology and elastic cross-topology migration."""
     manifest = json.loads((Path(run_dir) / 'manifest.json').read_text()) if (Path(run_dir) / 'manifest.json').exists() else {}
     if profile is None:
@@ -712,4 +716,5 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
         preview_keep_source=preview_keep_source, preview_name=preview_name,
         steps=steps, require_same_config=require_same_config,
         allow_device_change=allow_device_change, allow_batch_size_change=allow_batch_size_change,
+        allow_dependency_change=allow_dependency_change,
         execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy))

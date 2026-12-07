@@ -116,7 +116,7 @@ Custom merge rules can also be registered programmatically via `register_federat
 
 | Option | Choices | Default | Behavior |
 | :--- | :--- | :--- | :--- |
-| `sync_optimizer_state` | `merge`, `master`, `local` | `merge` | **`merge`**: recursively blends floating optimizer moments, ParticleGAN step records, and `prior_regularizer` stats (strictly row-masked for particles, keeping monotonic counters/phases/ledgers on Master and re-normalizing unit `*sketch*` vectors). **`master`**: broadcasts Master's optimizer state to workers without merging worker moments. **`local`**: keeps each island's inner optimizer state local (weights/buffers still sync). |
+| `sync_optimizer_state` | `merge`, `moments_only`, `master`, `local` | `merge` | **`merge`**: recursively blends floating optimizer moments, ParticleGAN step records, and `prior_regularizer` stats (strictly row-masked for particles, keeping monotonic counters/phases/ledgers on Master and re-normalizing unit `*sketch*` vectors). **`moments_only`**: blends Adam/RMS preconditioner moments and masked `prior_regularizer` rows (capped at `opt_blend_cap`) while keeping all ParticleGAN `unified_v18` scalar feedback controllers and step-record subtrees strictly Master-owned. **`master`**: broadcasts Master's optimizer state to workers without merging worker moments. **`local`**: keeps each island's inner optimizer state local (weights/buffers still sync; joiners still warm-start from Master's snapshot). |
 | `ema_mode` | `master`, `merge` | `master` | **`master`**: Master maintains the canonical EMA generator centrally. **`merge`**: blends worker EMA generator/prior weights into Master's EMA (row-masked for particles). |
 | `wire_dtype` | `float32`, `bfloat16`, `float16` | `float32` | Serialization precision for parameter deltas on the wire; Master always accumulates merges in float32/float64. |
 
@@ -226,6 +226,89 @@ python scripts/benchmark_federated_2gpu.py --synthetic --devices cpu,cpu --plan
 ```
 
 See [scaling benchmark](scaling-benchmark.md) for synchronous NCCL scaling comparisons on the same host class.
+
+---
+
+## Resilient Swarm Mode
+
+HyperGAN's federated runtime is built for unreliable, preemptible cloud spot GPUs as well as dedicated multi-GPU clusters:
+
+- **Heartbeats and leases (`--fed-heartbeat`, `--fed-lease`)**: Workers send periodic `HEARTBEAT` RPCs (default every `10s`) reporting live step progress and local throughput. Master's background lease sweeper transitions silent workers from `active` → `stale` (after `2 × heartbeat_interval`) → `dropped` (after `worker_lease_seconds`, default `45s`), freeing `node_id` slots and dynamically clamping `quorum_diloco`'s effective quorum to surviving active workers so dead peers never stall the swarm.
+- **Idempotent sync retries and Master restart recovery**: Every worker round carries a deterministic `sync_id` (`<session_id>:<round_seq>`). Master keeps a bounded LRU of applied syncs so if a TCP link drops after Master merges a delta but before the reply reaches the worker, the worker retries with the exact same `sync_id` and receives `duplicate_applied` + the latest Master state instead of double-applying its update. If Master restarts (fresh `coordinator_epoch`) or a worker's lease expires mid-outage, Master replies with `re_register_required` and the worker transparently re-registers (incrementing `stream_epoch` so RNG streams offset by `stream_epoch * 7919` and never replay step-0 data batches), pulls a fresh snapshot, and resumes training up to `--fed-reconnect-max` (default `600s`).
+- **Spot preemption partial-round flush (`SIGTERM`)**: When a cloud provider sends `SIGTERM` before reclaiming a spot GPU, the worker intercepts the signal and—if at least `min_flush_steps` (default `5`) local steps completed—sends one fast `SYNC` with `final_flush=True, want_state=False` bounded by `preemption_flush_timeout` (default `20s`), skips downloading the reply state, and writes `worker_receipt.json` cleanly before exiting.
+- **Fresh late-join snapshots and bounded stagger**: When a worker joins after Master has advanced more than `max_snapshot_lag` steps (default `25`) past the cached snapshot, Master refreshes the snapshot before completing registration and assigns a bounded initial stagger strictly `< sync_every_steps`.
+
+---
+
+## Heterogeneous Cloud Workers and Outlier Guards
+
+Swarm mode lets mixed GPUs (for example, a T4 running `float32` with batch size 16 alongside an A6000 running `bf16_channels_last` with batch size 64) train the same model safely:
+
+- **3-tier handshake contracts**: By default (`strict_config_parity = false`), Master validates three independent digests on `REGISTER`:
+  1. `model_contract_sha256` (Tier-1): pins architecture, prior formulation, optimizer hyperparameters, objectives, and step-dependent schedules while ignoring host-local placement/tuning keys (`data`, `sampling`, `training.device`, `training.backend`, `training.batch_size`, `training.precision`, and `training.steps` when LR is constant).
+  2. `frozen_sha256`: pins exact raw bytes of every frozen weight, frozen buffer, and frozen particle cloud.
+  3. `data_contract_sha256` (Tier-2): hashes `data_contract(...)["identity"]` so workers with relocated dataset directories (`--data-root /mnt/fast/data`) match while any image byte, split, resolution, or preprocessing mismatch is rejected. Pass `--fed-strict-config` to enforce exact legacy `config_sha256` parity instead.
+- **Time-bounded rounds and work-conserving heterogeneous math**: Setting `--fed-max-round-seconds` (with `--fed-min-round-steps`, default `5`) caps slow GPUs by wall-clock time so they sync at the same cadence as fast GPUs without accumulating high staleness. Merge rules compute the work ratio $w_{\text{ratio}} = \frac{L \cdot B_w}{X \cdot B_m}$, report `batch_normalized_steps`, scale parameter deltas via `--fed-step-scale-mode` (`auto` selects `sqrt` when `max_round_seconds > 0`, preserving exact `linear` legacy behavior when `0`; explicit `linear`, `sqrt`, or `none` are also supported), keep absolute-state blend alphas (`buffers`, `ema`, `optimizers`) linearly work-scaled, and apply fractional outer velocity decay $\mu_{\text{eff}} = \mu^{\min(1, L/X)}$ in `delayed_nesterov` so short time-capped rounds do not over-decay momentum.
+- **`moments_only` controller protection (`unified_v18`)**: Use `--fed-opt-sync moments_only` (also applied automatically when a heterogeneous-batch or heterogeneous-precision worker submits to a `merge` Master) to blend Adam/preconditioner moment tensors and masked `prior_regularizer` rows (`row_m`, `row_v`, `row_n`, capped at `opt_blend_cap`) while keeping all ParticleGAN `unified_v18` scalar feedback controllers (`ema_func_gain`, `g_func_gain`, `ema_margin`, `p_mem`, `ds_drop`, `thermal_scale`, `constraint_geometry`, `proto_w`, `record`, etc.) strictly Master-owned.
+- **4-stage Byzantine & flaky-GPU guard (`SwarmSubmissionGuard`)**:
+  1. **Pre-unpack `round_metrics` gate**: rejects submissions reporting `nan_steps > 0`, non-finite loss/GP scalars, or GP spikes exceeding `max_gp_spike_ratio * max(master_ema_gp, 1e-3)`.
+  2. **Per-component step-normalized rolling MAD guard (`--fed-outlier-mad`)**: tracks rolling log-norm windows (`r_c = ||Δ_c||_2 / sqrt(max(1, L))`) independently for `generator`, `critic`, `prior`, `other`, and `all` (bootstrapped by Master's own local warmup norms). Moderate spikes above `outlier_soft_sigma` (`3.5`) are soft-clipped; severe spikes above `outlier_mad_sigma` (`5.0`) are hard-rejected.
+  3. **Probation and auto-quarantine (`--fed-strike-limit`)**: a rejection halves that worker's `trust_weight` to `0.5` for 2 probation rounds; hitting `worker_strike_limit` (default `3`) consecutive rejections—or >50% rejection rate over `max(6, 2 * worker_strike_limit)` submissions—auto-quarantines the worker.
+  4. **Trimmed-mean quorum (`--fed-quorum-agg trimmed_mean`)**: under `quorum_diloco`, drops the single highest-delta-norm submission whenever a quorum batch has 3 or more arrivals.
+
+---
+
+## Running on Cheap Cloud GPUs (`tls://` and `hypergan join`)
+
+### Direct TLS with SHA-256 certificate pinning
+
+Enable `--fed-tls auto` on Master to generate an ephemeral self-signed X.509 certificate and print its SHA-256 pin (or supply your own PEM files with `--fed-tls cert --fed-tls-cert cert.pem --fed-tls-key key.pem`):
+
+```sh
+# On Master (exposes TCP/TLS on port 29600)
+export HYPERGAN_FED_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+hypergan train model.toml \
+  --devices 0 \
+  --federated master \
+  --fed-bind 0.0.0.0:29600 \
+  --fed-tls auto \
+  --fed-opt-sync moments_only \
+  --fed-max-round-seconds 60 \
+  --fed-heartbeat 10 \
+  --fed-lease 45 \
+  --steps 50000
+```
+
+Workers verify the Master's peer certificate DER SHA-256 in constant time *before* transmitting bearer tokens or tensor frames. If a host sits behind NAT or a firewall, forward the coordinator port externally with standard tools outside HyperGAN (for example `ssh -R 29600:127.0.0.1:29600`, Tailscale, WireGuard, or a cloud provider's TCP port mapping like RunPod/Vast.ai TCP proxies).
+
+### One-line worker onboarding with `hypergan join`
+
+Remote workers do not need a local copy of `model.toml`—`hypergan join` fetches the resolved contract over `FETCH_CONTRACT`, applies local hardware/dataset overrides, and starts training immediately:
+
+```sh
+# On a cheap spot GPU (e.g. T4 running float32, batch 16, local dataset copy)
+export HYPERGAN_FED_TOKEN="<same secret as master>"
+hypergan join "tls://<master-host>:29600?pin=sha256:<64hex>" \
+  --devices 0 \
+  --batch-size 16 \
+  --precision float32 \
+  --data-root /workspace/datasets/cifar10 \
+  --label spot-t4-01 \
+  --max-round-seconds 60
+```
+
+- **Security (`--trust-remote-config`)**: Before constructing any model or dataset from the fetched contract, `validate_remote_contract_config` allows built-in component/objective/data IDs (`hndl`, `mlp`, `linear`, `identity`, `reuse`, `mse`, `l1`, `gaussian_grid`, `paired_linear`, `image_folder`) and `hypergan.*` modules, and refuses arbitrary third-party `module:object` import paths unless `--trust-remote-config` is explicitly passed.
+
+---
+
+## Observatory Swarm Dashboard
+
+When the Web Observatory viewer is enabled on Master, federated runs automatically expose a live **Swarm** section alongside Learning Curves and Evaluations:
+
+- **Live Swarm endpoint & SSE**: Master updates `<run_dir>/federated.json` (served at `GET /api/v1/runs/{run_id}/federated` and pushed via coalescable SSE `'federated'` events) with coordinator phase, `summary`, `master` stats, `guard` MAD thresholds, `recent_events`, and the live `workers` roster.
+- **Swarm topology & KPIs**: Tracks total active GPUs (`federated/total_gpus`), active islands, effective steps vs Master steps, effective throughput (`federated/effective_steps_per_second`), speedup vs Master (`federated/speedup_ratio`), pending queue depth (`federated/queue_depth`), dropped/quarantined worker counts (`federated/workers_dropped`, `federated/workers_quarantined`), and mean worker RTT (`federated/mean_worker_rtt_ms`).
+- **Live Worker Roster & Scatter Charts**: Displays per-worker GPU model/count, precision, batch size, state pill (`warmup`, `training`, `syncing`, `stale`, `dropped`, `deregistered`, `quarantined`), round progress, local `it/s`, heartbeat/lease age, RTT, staleness $\tau$, last $\Delta$-norm, accepted/rejected counts, and wire MB, plus inline per-worker $\Delta$-norm outlier scatter and staleness/speed charts.
+- **Chart event markers**: Toggle **Swarm markers** (`off`, `churn`, `all`) in the chart controls to overlay vertical join, drop, rejection, quarantine, and merge markers directly on Learning Curves and Evaluation charts.
 
 ---
 

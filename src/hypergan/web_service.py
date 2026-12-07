@@ -348,10 +348,12 @@ def extract_topology_and_batch(manifest: dict, summary: dict | None = None) -> d
         fed_active_workers = _nonneg_int(federated.get("active_workers"))
         fed_active_islands = _positive_int(federated.get("active_islands"))
         fed_master_gpus = _nonneg_int(federated.get("master_gpu_count"))
+        fed_total_workers = _nonneg_int(federated.get("total_workers"))
         has_swarm = (
             (fed_swarm_gpus is not None and fed_swarm_gpus > 0)
             or (fed_active_workers is not None and fed_active_workers > 0)
             or (fed_active_islands is not None and fed_active_islands > 1)
+            or (fed_total_workers is not None and fed_total_workers > 0)
         )
         if has_swarm:
             islands = fed_active_islands or (1 + (fed_active_workers or 0))
@@ -524,6 +526,50 @@ def extract_fid_and_health(manifest: dict, summary: dict | None = None) -> dict:
         "health_alerts": health_alerts,
         "warnings": warnings,
     }
+
+
+_FEDERATED_PHASE_ORDER = {'warmup': 0, 'active': 1, 'cooldown': 2, 'stopped': 3}
+
+
+def _federated_progress_key(fed: dict) -> tuple[int, int, int, int, int]:
+    return (
+        _nonneg_int(fed.get('effective_steps')) or 0,
+        _nonneg_int(fed.get('master_version')) or 0,
+        _nonneg_int(fed.get('syncs')) or 0,
+        _FEDERATED_PHASE_ORDER.get(str(fed.get('phase') or '').lower(), -1),
+        _nonneg_int(fed.get('total_workers')) or 0,
+    )
+
+
+def select_freshest_federated(
+    manifest_fed: dict | None,
+    summary_fed: dict | None,
+    fed_doc: dict | None,
+) -> dict | None:
+    """Select the freshest compact federated summary across manifest, summary.json, and federated.json."""
+    file_v2_summary = fed_doc['summary'] if (isinstance(fed_doc, dict) and isinstance(fed_doc.get('summary'), dict)) else None
+    candidates: list[tuple[tuple[int, int, int, int, int], int, dict]] = []
+    # Tie-breaker priority: live federated.json["summary"] (2) > summary.json (1) > manifest.json (0).
+    if isinstance(manifest_fed, dict):
+        candidates.append((_federated_progress_key(manifest_fed), 0, manifest_fed))
+    if isinstance(summary_fed, dict):
+        candidates.append((_federated_progress_key(summary_fed), 1, summary_fed))
+    if isinstance(file_v2_summary, dict):
+        candidates.append((_federated_progress_key(file_v2_summary), 2, file_v2_summary))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        merged: dict = {}
+        for _, _, doc in candidates:
+            merged.update(doc)
+        return merged
+    if isinstance(fed_doc, dict):
+        compact = {
+            k: fed_doc[k]
+            for k in ('role', 'phase', 'uri', 'trainable_bytes', 'excluded_frozen_bytes', 'tls_pin')
+            if k in fed_doc
+        }
+        return compact or dict(fed_doc)
+    return None
 
 
 from foldlitedb.streaming import Subscriber, Stream, cursor_offset, sse, stream_events
@@ -1026,20 +1072,14 @@ class ObservationService:
                   'global_batch_size', 'hostname', 'remote', 'metric_cadence', 'estimated_training_flops',
                   'federated')
         result = {key: self.manifest[key] for key in fields if key in self.manifest}
-        if not isinstance(result.get('federated'), dict):
-            if summary and isinstance(summary.get('federated'), dict):
-                result['federated'] = summary['federated']
-            else:
-                fed_doc = self._read_cached_federated()
-                if isinstance(fed_doc, dict):
-                    if isinstance(fed_doc.get('summary'), dict):
-                        result['federated'] = fed_doc['summary']
-                    else:
-                        result['federated'] = {
-                            k: fed_doc[k]
-                            for k in ('role', 'phase', 'uri', 'trainable_bytes', 'excluded_frozen_bytes', 'tls_pin')
-                            if k in fed_doc
-                        }
+        fed_doc = self._read_cached_federated()
+        freshest_fed = select_freshest_federated(
+            result.get('federated') if isinstance(result.get('federated'), dict) else None,
+            summary.get('federated') if (summary and isinstance(summary.get('federated'), dict)) else None,
+            fed_doc,
+        )
+        if isinstance(freshest_fed, dict):
+            result['federated'] = freshest_fed
         cfg = self.manifest.get('config') if isinstance(self.manifest.get('config'), dict) else {}
         result['name'] = (
             cfg.get('name')
@@ -1094,9 +1134,9 @@ class ObservationService:
                 pass
 
         manifest_for_topo = (
-            self.manifest
-            if isinstance(self.manifest.get('federated'), dict)
-            else ({**self.manifest, 'federated': result['federated']} if isinstance(result.get('federated'), dict) else self.manifest)
+            {**self.manifest, 'federated': result['federated']}
+            if isinstance(result.get('federated'), dict)
+            else self.manifest
         )
         topo_batch = extract_topology_and_batch(manifest_for_topo, summary)
         result['topology'] = topo_batch['topology']

@@ -545,13 +545,25 @@ test("swarm event markers, scatter/speed chart options, and chartOptions markLin
   assert.equal(scatter.series[1].name, "Rejected sync");
   assert.equal(scatter.series[0].markLine.data.length, 3);
 
-  // Worker speed & staleness view includes Master + workers
+  // Worker speed & staleness view includes Master + workers (including numeric worker_ids from master.py)
   const speedOpt = buildWorkerSpeedStalenessOption(
-    [{ worker_id: "w1", label: "rig-4090", state: "training", local_steps_per_second: 2.5, mean_staleness: 1.2 }],
+    [
+      { worker_id: "w1", label: "rig-4090", state: "training", local_steps_per_second: 2.5, mean_staleness: 1.2 },
+      { worker_id: 2, state: "training", local_steps_per_second: 1.9, mean_staleness: 0.8 },
+    ],
     { hostname: "master", steps_per_second: 1.4, gpu_name: "NVIDIA RTX A6000", gpu_count: 2 },
   );
-  assert.deepEqual(speedOpt.xAxis.data, ["Master", "rig-4090"]);
+  assert.deepEqual(speedOpt.xAxis.data, ["Master", "rig-4090", "worker-2"]);
   assert.equal(speedOpt.series.length, 2);
   assert.equal(speedOpt.series[0].data[0].value, 1.4);
   assert.equal(speedOpt.series[1].data[1], 1.2);
+  assert.equal(speedOpt.series[1].data[2], 0.8);
+
+  const numericLines = buildSwarmMarkLines(
+    [{ ts: 200, step: 300, kind: "worker_joined", worker_id: 7 }],
+    "churn",
+    { minStep: 0, maxStep: 400 },
+  );
+  assert.equal(numericLines.length, 1);
+  assert.match(numericLines[0].tooltipText, /worker-7/);
 });

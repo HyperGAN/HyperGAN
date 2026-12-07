@@ -629,7 +629,7 @@ function updateRun(run, { skipSwarm = false } = {}) {
     ? run.steps_per_second
     : null;
   const effSps =
-    fed && Number.isFinite(fed.effective_steps_per_second)
+    fed && Number.isFinite(fed.effective_steps_per_second) && fed.effective_steps_per_second > 0
       ? fed.effective_steps_per_second
       : null;
   const speedup =

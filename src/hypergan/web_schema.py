@@ -124,7 +124,7 @@ def schemas():
         'tls_pin': {'type': ['string', 'null']},
     })
     federated_worker = object_schema({
-        'worker_id': {'type': 'string'},
+        'worker_id': {'type': ['string', 'integer']},
         'session_id': {'type': ['string', 'null']},
         'label': {'type': ['string', 'null']},
         'hostname': {'type': ['string', 'null']},

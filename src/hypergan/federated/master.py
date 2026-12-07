@@ -1054,6 +1054,7 @@ class FederatedMasterExecution:
         master_step = int(completed.step)
         cfg = self._federated_config
         prev_phase = self._phase
+        prev_syncs = self._syncs_applied
 
         self._observe_master_step_baseline(master_step, completed.metrics)
 
@@ -1138,7 +1139,7 @@ class FederatedMasterExecution:
 
         if self._coordinator is not None:
             self._coordinator.set_step_progress(master_step, effective_steps)
-            self._write_federated_json(force=phase_changed)
+            self._write_federated_json(force=(phase_changed or self._syncs_applied != prev_syncs))
 
         coord_stats = self._coordinator.status_snapshot() if self._coordinator is not None else {}
         roster = self._coordinator.roster_snapshot() if self._coordinator is not None else []

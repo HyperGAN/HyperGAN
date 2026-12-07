@@ -31,6 +31,7 @@ from .web_service import (
     cursor_offset,
     extract_fid_and_health,
     extract_topology_and_batch,
+    select_freshest_federated,
     sse,
 )
 from .web_session import LocalSession
@@ -274,21 +275,24 @@ def read_run_summary(run_dir: Path) -> dict:
         manifest.get("speed_its"),
     )
 
-    federated = manifest.get("federated") if isinstance(manifest.get("federated"), dict) else None
-    if federated is None and summary and isinstance(summary.get("federated"), dict):
-        federated = summary["federated"]
-    if federated is None:
+    fed_doc = None
+    if (run_dir / "federated.json").is_file():
         try:
-            fed_doc = read_json(run_dir, "federated.json")
-            if isinstance(fed_doc, dict):
-                federated = fed_doc["summary"] if isinstance(fed_doc.get("summary"), dict) else fed_doc
+            loaded_fed = read_json(run_dir, "federated.json")
+            if isinstance(loaded_fed, dict):
+                fed_doc = loaded_fed
         except (OSError, ValueError):
-            federated = None
+            fed_doc = None
+    federated = select_freshest_federated(
+        manifest.get("federated") if isinstance(manifest.get("federated"), dict) else None,
+        summary.get("federated") if (summary and isinstance(summary.get("federated"), dict)) else None,
+        fed_doc,
+    )
 
     manifest_for_topo = (
-        manifest
-        if isinstance(manifest.get("federated"), dict)
-        else ({**manifest, "federated": federated} if isinstance(federated, dict) else manifest)
+        {**manifest, "federated": federated}
+        if isinstance(federated, dict)
+        else manifest
     )
     topo_batch = extract_topology_and_batch(manifest_for_topo, summary)
     samples_per_second, eta_seconds = compute_throughput_and_eta(

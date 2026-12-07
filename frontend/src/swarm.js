@@ -48,8 +48,12 @@ const cleanGpu = (name) => {
   const text = brief(name, 48);
   return text.toUpperCase().startsWith("NVIDIA ") ? text.slice(7).trim() : text;
 };
+const formatWorkerId = (workerId) => {
+  if (workerId === null || workerId === undefined || workerId === "") return "";
+  return typeof workerId === "number" ? `worker-${workerId}` : brief(workerId, 24);
+};
 const workerDisplayName = (worker) =>
-  brief(worker?.label || worker?.hostname || worker?.worker_id || "worker", 28);
+  brief(worker?.label || worker?.hostname || formatWorkerId(worker?.worker_id) || "worker", 28);
 
 const node = (tag, text, className) => {
   const el = document.createElement(tag);
@@ -116,7 +120,7 @@ export function buildSwarmMarkLines(
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const who = brief(ev.worker_label || ev.worker_id || "", 24);
+    const who = brief(ev.worker_label || formatWorkerId(ev.worker_id) || "", 24);
     const shortName = who ? `${style.label} · ${who}` : style.label;
     const detailBits = [
       `Step ${fmtInt(step)}`,
@@ -155,7 +159,9 @@ export function buildSwarmMarkLines(
 export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
   const workerLabels = new Map();
   for (const w of Array.isArray(workers) ? workers : []) {
-    if (w && w.worker_id) workerLabels.set(w.worker_id, workerDisplayName(w));
+    if (w && w.worker_id !== undefined && w.worker_id !== null) {
+      workerLabels.set(w.worker_id, workerDisplayName(w));
+    }
   }
 
   const acceptedByWorker = new Map();
@@ -167,7 +173,10 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
     if (!finite(ev.step) || !finite(ev.delta_norm) || ev.delta_norm < 0) continue;
     if (ev.kind !== "sync_merged" && ev.kind !== "sync_rejected") continue;
     maxY = Math.max(maxY, ev.delta_norm);
-    const label = brief(ev.worker_label || workerLabels.get(ev.worker_id) || ev.worker_id || "worker", 28);
+    const label = brief(
+      ev.worker_label || workerLabels.get(ev.worker_id) || formatWorkerId(ev.worker_id) || "worker",
+      28,
+    );
     const point = {
       value: [ev.step, ev.delta_norm],
       worker: label,
@@ -549,8 +558,9 @@ export function swarmPanel() {
 
     const metaBox = node("div", undefined, "swarm-toolbar-meta");
     const uriChip = node("code", "", "swarm-uri-chip");
+    const tlsChip = node("span", "", "swarm-meta-pill");
     const footprintChip = node("span", "", "swarm-meta-pill");
-    metaBox.append(uriChip, footprintChip);
+    metaBox.append(uriChip, tlsChip, footprintChip);
     toolbar.append(titleBox, metaBox);
 
     const kpiGrid = node("div", undefined, "swarm-kpi-grid");
@@ -651,6 +661,7 @@ export function swarmPanel() {
       rulePill,
       stopOnPill,
       uriChip,
+      tlsChip,
       footprintChip,
       kpiGrid,
       rosterTitle,
@@ -701,6 +712,11 @@ export function swarmPanel() {
     const uri = snapshot.uri || s.uri || "";
     refs.uriChip.textContent = uri;
     refs.uriChip.hidden = !uri;
+
+    const tlsPin = snapshot.tls_pin || s.tls_pin || "";
+    refs.tlsChip.textContent = tlsPin ? `TLS · ${brief(tlsPin, 18)}` : "";
+    refs.tlsChip.title = tlsPin ? `Pinned TLS SHA-256 fingerprint: ${tlsPin}` : "";
+    refs.tlsChip.hidden = !tlsPin;
 
     const trainBytes = finite(snapshot.trainable_bytes) ? snapshot.trainable_bytes : s.trainable_bytes;
     const frozenBytes = finite(snapshot.excluded_frozen_bytes) ? snapshot.excluded_frozen_bytes : s.excluded_frozen_bytes;
@@ -899,9 +915,11 @@ export function swarmPanel() {
       // 1. Worker identity
       const tdId = node("td", undefined, "swarm-worker-id");
       const nameRow = node("div", undefined, "swarm-worker-name");
-      nameRow.append(node("strong", workerDisplayName(w)));
-      if (w.worker_id && w.worker_id !== workerDisplayName(w)) {
-        nameRow.append(node("code", brief(w.worker_id, 20), "swarm-id-code"));
+      const displayName = workerDisplayName(w);
+      nameRow.append(node("strong", displayName));
+      const idBadge = typeof w.worker_id === "number" ? `#${w.worker_id}` : brief(w.worker_id, 20);
+      if (w.worker_id !== undefined && w.worker_id !== null && idBadge && idBadge !== displayName) {
+        nameRow.append(node("code", idBadge, "swarm-id-code"));
       }
       tdId.append(nameRow);
       const hostBits = [
@@ -1095,7 +1113,7 @@ export function swarmPanel() {
       const tdKind = node("td");
       tdKind.append(node("span", kind.replace(/_/g, " "), `swarm-event-pill kind-${kind}`));
       tr.append(tdKind);
-      tr.append(node("td", brief(ev.worker_label || ev.worker_id || "—", 28)));
+      tr.append(node("td", brief(ev.worker_label || formatWorkerId(ev.worker_id) || "—", 28)));
       tr.append(node("td", finite(ev.staleness) ? String(ev.staleness) : "—"));
       tr.append(node("td", finite(ev.delta_norm) ? fmtNorm(ev.delta_norm) : "—"));
       tr.append(node("td", finite(ev.rtt_ms) ? `${ev.rtt_ms.toFixed(1)} ms` : "—"));

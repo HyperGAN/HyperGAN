@@ -146,6 +146,8 @@ def _reap_process(proc: subprocess.Popen[Any], *, terminate_timeout: float = 5.0
 
 
 def _loopback_uri(doc: Mapping[str, Any]) -> str:
+    raw_uri = str(doc.get("uri") or "")
+    scheme = "tls" if raw_uri.startswith("tls://") else "tcp"
     host = str(doc.get("host") or "127.0.0.1")
     port = int(doc["port"])
     if host in ("0.0.0.0", ""):
@@ -153,8 +155,13 @@ def _loopback_uri(doc: Mapping[str, Any]) -> str:
     elif host == "::":
         host = "::1"
     if ":" in host and not host.startswith("["):
-        return f"tcp://[{host}]:{port}"
-    return f"tcp://{host}:{port}"
+        base = f"{scheme}://[{host}]:{port}"
+    else:
+        base = f"{scheme}://{host}:{port}"
+    tls_pin = doc.get("tls_pin")
+    if scheme == "tls" and isinstance(tls_pin, str) and tls_pin.strip():
+        return f"{base}?pin={tls_pin.strip().lower()}"
+    return base
 
 
 class LocalFederatedLauncher:
@@ -371,7 +378,13 @@ class LocalFederatedLauncher:
                     worker_fed_dict["master"] = master_uri
                     worker_fed_dict["token"] = None
                     worker_fed_dict["islands"] = []
-                    worker_fed_dict["node_id"] = worker_idx
+                    worker_fed_dict["node_id"] = None
+                    worker_fed_dict["tls"] = "off"
+                    worker_fed_dict["tls_cert"] = None
+                    worker_fed_dict["tls_key"] = None
+                    worker_fed_dict["tls_pin"] = None
+                    if not worker_fed_dict.get("label"):
+                        worker_fed_dict["label"] = f"local-worker-{worker_idx}"
 
                     worker_spec = {
                         "role": "worker",

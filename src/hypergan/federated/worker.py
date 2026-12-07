@@ -1,22 +1,29 @@
-"""Federated Worker runner and entrypoint.
+"""Federated Worker runner, daemon heartbeat, preemption flush, and swarm join API.
 
 Drives either a ``SingleDeviceIsland`` (single GPU / CPU) or a ``ReplicatedIsland``
 (multi-GPU NCCL or multi-node Gloo/NCCL megacluster island), registering with the
-Master coordinator over zero-pickle binary TCP, running staggered local steps,
-uploading strictly trainable deltas/weights (0 frozen bytes), and pulling merged
-Master state until Master transitions to ``cooldown`` or ``stopped``.
+Master coordinator over zero-pickle binary TCP/TLS, running step- and time-bounded
+local rounds with background lease heartbeats, uploading strictly trainable
+deltas/weights (0 frozen bytes) with deterministic ``sync_id`` idempotency,
+recovering transparently from transient network drops or Master restarts, and
+flushing partial rounds on spot preemption (SIGTERM).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+import copy
 import dataclasses
+import math
 import os
 from pathlib import Path
+import random
+import socket
+import threading
 import time
 from typing import Any
 import uuid
 
-from ..config import load_config
+from ..config import load_config, resolve_config
 from ..run_controller import AttemptContext
 from ..run_signals import GracefulStop
 from ..run_state import atomic_json
@@ -36,13 +43,111 @@ from .transport import (
     AuthenticationError,
     FederatedClient,
     HandshakeMismatchError,
+    RegisterResponse,
+    ReRegisterRequiredError,
     TransportError,
+    WorkerQuarantinedError,
 )
 
+_DEFAULT_FEDERATED_CONFIG = FederatedConfig()
 
-def _normalize_worker_federated_config(federated_config: FederatedConfig | Mapping[str, Any]) -> FederatedConfig:
+_BUILTIN_COMPONENT_FACTORIES: frozenset[str] = frozenset({"hndl", "mlp", "linear", "identity", "reuse"})
+_BUILTIN_OBJECTIVE_FACTORIES: frozenset[str] = frozenset({"mse", "l1"})
+_BUILTIN_DATA_FACTORIES: frozenset[str] = frozenset({"gaussian_grid", "paired_linear", "image_folder"})
+
+
+def _is_trusted_factory(factory: Any, builtins: frozenset[str]) -> bool:
+    if not isinstance(factory, str) or not factory:
+        return False
+    if factory in builtins:
+        return True
+    if ":" not in factory:
+        return False
+    mod_name, sep, attr_name = factory.partition(":")
+    if not sep or ":" in attr_name or not mod_name or not attr_name:
+        return False
+    if mod_name != "hypergan" and not mod_name.startswith("hypergan."):
+        return False
+    if not all(part.isidentifier() for part in mod_name.split(".")):
+        return False
+    if not all(part.isidentifier() for part in attr_name.split(".")):
+        return False
+    return True
+
+
+def validate_remote_contract_config(
+    config: Mapping[str, Any],
+    *,
+    trust_remote_config: bool = False,
+) -> dict[str, Any]:
+    """Validate a contract config fetched from a Master coordinator before running locally.
+
+    Allows HyperGAN's builtin component/objective/data IDs and ``hypergan.*`` trusted
+    builtins by default. Rejects arbitrary ``module:object`` factory paths unless
+    ``trust_remote_config=True`` is explicitly passed.
+    """
+    if not isinstance(config, Mapping):
+        raise ValueError(f"Remote contract config must be a mapping, got {type(config).__name__}")
+    copied = copy.deepcopy(dict(config))
+
+    data_tbl = copied.get("data")
+    if not isinstance(data_tbl, Mapping):
+        raise ValueError("Remote contract config is missing a valid 'data' table")
+    data_factory = data_tbl.get("factory")
+    if not trust_remote_config and not _is_trusted_factory(data_factory, _BUILTIN_DATA_FACTORIES):
+        raise ValueError(
+            f"Remote contract uses untrusted data.factory {data_factory!r}; "
+            "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+        )
+
+    components = copied.get("components")
+    if not isinstance(components, Mapping) or not components:
+        raise ValueError("Remote contract config is missing a valid 'components' table")
+    for comp_name, comp_spec in components.items():
+        if not isinstance(comp_spec, Mapping):
+            raise ValueError(f"Remote contract components.{comp_name} must be a mapping")
+        comp_factory = "reuse" if "reuse" in comp_spec and "factory" not in comp_spec else comp_spec.get("factory")
+        if not trust_remote_config and not _is_trusted_factory(comp_factory, _BUILTIN_COMPONENT_FACTORIES):
+            raise ValueError(
+                f"Remote contract uses untrusted components.{comp_name}.factory {comp_factory!r}; "
+                "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+            )
+
+    objectives = copied.get("objectives", ())
+    if objectives is not None:
+        if not isinstance(objectives, (list, tuple)):
+            raise ValueError("Remote contract config 'objectives' must be a list")
+        for idx, obj_spec in enumerate(objectives):
+            if not isinstance(obj_spec, Mapping):
+                raise ValueError(f"Remote contract objectives[{idx}] must be a mapping")
+            obj_factory = obj_spec.get("factory")
+            if not trust_remote_config and not _is_trusted_factory(obj_factory, _BUILTIN_OBJECTIVE_FACTORIES):
+                raise ValueError(
+                    f"Remote contract uses untrusted objectives[{idx}].factory {obj_factory!r}; "
+                    "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+                )
+
+    samplers = copied.get("samplers")
+    if isinstance(samplers, Mapping):
+        for s_name, s_spec in samplers.items():
+            if not isinstance(s_spec, Mapping):
+                continue
+            s_factory = s_spec.get("fn") or s_spec.get("factory")
+            if s_factory is not None and not trust_remote_config and not _is_trusted_factory(s_factory, frozenset()):
+                raise ValueError(
+                    f"Remote contract uses untrusted samplers.{s_name} factory {s_factory!r}; "
+                    "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+                )
+
+    return copied
+
+
+def _normalize_worker_federated_config(
+    federated_config: FederatedConfig | Mapping[str, Any],
+) -> tuple[FederatedConfig, frozenset[str]]:
     if isinstance(federated_config, Mapping):
         raw = dict(federated_config)
+        explicit = frozenset(k for k, v in raw.items() if v is not None)
         raw.setdefault("role", "worker")
         resolved = resolve_federated_config(raw)
         if resolved is None:
@@ -50,19 +155,27 @@ def _normalize_worker_federated_config(federated_config: FederatedConfig | Mappi
         cfg = resolved
     elif isinstance(federated_config, FederatedConfig):
         cfg = federated_config
+        explicit = frozenset(
+            f.name
+            for f in dataclasses.fields(FederatedConfig)
+            if getattr(cfg, f.name) != getattr(_DEFAULT_FEDERATED_CONFIG, f.name)
+        )
     else:
         raise ValueError(
             f"federated_config must be a FederatedConfig or mapping, got {type(federated_config).__name__}"
         )
 
     if not cfg.master:
-        raise ValueError("federated_config.master is required for federated worker (expected 'tcp://<host>:<port>')")
+        raise ValueError(
+            "federated_config.master is required for federated worker "
+            "(expected 'tcp://<host>:<port>' or 'tls://<host>:<port>')"
+        )
 
     if cfg.token is None:
         env_token = os.environ.get(DEFAULT_TOKEN_ENV)
         if env_token and env_token.strip():
             cfg = dataclasses.replace(cfg, token=env_token)
-    return cfg
+    return cfg, explicit
 
 
 def _resolve_inner_profile(inner_profile: Any, config: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -79,6 +192,154 @@ def _resolve_inner_profile(inner_profile: Any, config: Mapping[str, Any]) -> dic
     return resolve_replicated_profile(inner_profile, config)
 
 
+def _sleep_interruptible(seconds: float, stop_check: Any) -> bool:
+    if seconds <= 0.0:
+        return bool(stop_check())
+    end = time.monotonic() + seconds
+    while True:
+        if stop_check():
+            return True
+        remaining = end - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(remaining, 0.05))
+
+
+class _WorkerHeartbeatThread:
+    """Background daemon thread keeping the worker's coordinator lease alive."""
+
+    def __init__(
+        self,
+        client: FederatedClient,
+        *,
+        worker_id: int,
+        session_id: str,
+        coordinator_epoch: str,
+        heartbeat_interval: float,
+    ) -> None:
+        self._client = client
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._worker_id: int = int(worker_id)
+        self._session_id: str = str(session_id)
+        self._coordinator_epoch: str = str(coordinator_epoch)
+        self._interval: float = max(0.05, float(heartbeat_interval))
+        self._state: str = "training"
+        self._local_step: int = 0
+        self._round_steps_done: int = 0
+        self._round_target: int = 0
+        self._local_steps_per_second: float = 0.0
+        self._master_phase: str = "active"
+        self.re_register_needed = threading.Event()
+        self.quarantined = threading.Event()
+        self.quarantine_reason: str | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def master_phase(self) -> str:
+        with self._lock:
+            return self._master_phase
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"hypergan-fed-hb-{self._worker_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def update_session(
+        self,
+        worker_id: int,
+        session_id: str,
+        coordinator_epoch: str,
+        *,
+        heartbeat_interval: float | None = None,
+        phase: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._worker_id = int(worker_id)
+            self._session_id = str(session_id)
+            self._coordinator_epoch = str(coordinator_epoch)
+            if heartbeat_interval is not None and heartbeat_interval > 0:
+                self._interval = max(0.05, float(heartbeat_interval))
+            if phase is not None:
+                self._master_phase = str(phase)
+            self.re_register_needed.clear()
+
+    def update_progress(
+        self,
+        *,
+        state: str | None = None,
+        local_step: int | None = None,
+        round_steps_done: int | None = None,
+        round_target: int | None = None,
+        local_steps_per_second: float | None = None,
+    ) -> None:
+        with self._lock:
+            if state is not None:
+                self._state = str(state)
+            if local_step is not None:
+                self._local_step = int(local_step)
+            if round_steps_done is not None:
+                self._round_steps_done = int(round_steps_done)
+            if round_target is not None:
+                self._round_target = int(round_target)
+            if local_steps_per_second is not None and math.isfinite(float(local_steps_per_second)):
+                self._local_steps_per_second = max(0.0, float(local_steps_per_second))
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                interval = self._interval
+            if self._stop_event.wait(timeout=interval):
+                return
+            if self.re_register_needed.is_set() or self.quarantined.is_set():
+                continue
+            with self._lock:
+                wid = self._worker_id
+                sid = self._session_id
+                epoch = self._coordinator_epoch
+                st = self._state
+                prog = self._round_steps_done
+                target = self._round_target
+                sps = self._local_steps_per_second
+            try:
+                resp = self._client.heartbeat(
+                    wid,
+                    session_id=sid,
+                    coordinator_epoch=epoch,
+                    round_progress_steps=prog,
+                    round_target_steps=target,
+                    local_steps_per_second=sps,
+                    state=st,
+                    timeout=min(5.0, max(1.0, interval)),
+                )
+            except WorkerQuarantinedError as exc:
+                self.quarantine_reason = str(exc)
+                self.quarantined.set()
+            except ReRegisterRequiredError:
+                self.re_register_needed.set()
+            except (AuthenticationError, HandshakeMismatchError):
+                return
+            except (TransportError, OSError):
+                # Transient failure; next heartbeat or SYNC reconnect loop will handle it.
+                continue
+            else:
+                phase = resp.get("phase")
+                if isinstance(phase, str):
+                    with self._lock:
+                        self._master_phase = phase
+
+
 class FederatedWorkerRunner:
     """Runs an asynchronous federated worker island against a Master coordinator."""
 
@@ -92,10 +353,14 @@ class FederatedWorkerRunner:
         service_policy: dict[str, Any] | None = None,
         max_seconds: float | None = None,
         stop_after_steps: int | None = None,
+        explicit_keys: Collection[str] | None = None,
     ) -> None:
         self.config = config
         self.run_dir = Path(run_dir).resolve()
-        self.federated_config = _normalize_worker_federated_config(federated_config)
+        self.federated_config, inferred_explicit = _normalize_worker_federated_config(federated_config)
+        self._explicit_keys: frozenset[str] = (
+            frozenset(str(k) for k in explicit_keys) if explicit_keys is not None else inferred_explicit
+        )
         self._resolved_inner_profile = _resolve_inner_profile(inner_profile, config)
         self._service_policy = service_policy
         self.max_seconds = None if max_seconds is None else float(max_seconds)
@@ -108,6 +373,7 @@ class FederatedWorkerRunner:
         merge_rule = create_federated_merge_rule(self.federated_config)
         self._payload_kind: str = str(merge_rule.payload_kind)
         self._island: SingleDeviceIsland | ReplicatedIsland | None = None
+        self._hostname: str = socket.gethostname()
 
     def _build_island(self) -> SingleDeviceIsland | ReplicatedIsland:
         if self._resolved_inner_profile is None:
@@ -136,6 +402,74 @@ class FederatedWorkerRunner:
         exec_obj.configure_attempt(context, preview_every=0, on_event=None)
         return ReplicatedIsland(exec_obj)
 
+    def _adopt_swarm_policy(self, reg: RegisterResponse) -> dict[str, Any]:
+        cfg = self.federated_config
+        policy = reg.swarm_policy if isinstance(reg.swarm_policy, Mapping) else {}
+        explicit = self._explicit_keys
+
+        merge_rule = (
+            cfg.merge_rule
+            if "merge_rule" in explicit
+            else str(policy.get("merge_rule") or cfg.merge_rule)
+        )
+        if "merge_rule" in explicit:
+            payload_kind = self._payload_kind
+        else:
+            payload_kind = str(policy.get("payload_kind") or self._payload_kind)
+
+        wire_dtype = (
+            cfg.wire_dtype
+            if "wire_dtype" in explicit
+            else str(policy.get("wire_dtype") or cfg.wire_dtype)
+        )
+        sync_optimizer_state = (
+            cfg.sync_optimizer_state
+            if "sync_optimizer_state" in explicit
+            else str(policy.get("sync_optimizer_state") or cfg.sync_optimizer_state)
+        )
+        ema_mode = (
+            cfg.ema_mode
+            if "ema_mode" in explicit
+            else str(policy.get("ema_mode") or cfg.ema_mode)
+        )
+        sync_every_steps = (
+            int(cfg.sync_every_steps)
+            if "sync_every_steps" in explicit
+            else max(1, int(policy.get("sync_every_steps") or cfg.sync_every_steps))
+        )
+        max_round_seconds = (
+            float(cfg.max_round_seconds)
+            if "max_round_seconds" in explicit
+            else max(0.0, float(policy.get("max_round_seconds", cfg.max_round_seconds)))
+        )
+        min_round_steps = (
+            int(cfg.min_round_steps)
+            if "min_round_steps" in explicit
+            else max(1, int(policy.get("min_round_steps") or cfg.min_round_steps))
+        )
+        stagger_offset = (
+            int(cfg.stagger_offset)
+            if "stagger_offset" in explicit
+            else max(0, int(policy.get("stagger_offset", cfg.stagger_offset)))
+        )
+        heartbeat_interval = (
+            float(cfg.heartbeat_interval)
+            if "heartbeat_interval" in explicit
+            else max(0.05, float(reg.heartbeat_interval or cfg.heartbeat_interval))
+        )
+        return {
+            "merge_rule": merge_rule,
+            "payload_kind": payload_kind,
+            "wire_dtype": wire_dtype,
+            "sync_optimizer_state": sync_optimizer_state,
+            "ema_mode": ema_mode,
+            "sync_every_steps": sync_every_steps,
+            "max_round_seconds": max_round_seconds,
+            "min_round_steps": min_round_steps,
+            "stagger_offset": stagger_offset,
+            "heartbeat_interval": heartbeat_interval,
+        }
+
     def run(self) -> dict[str, Any]:
         started = time.monotonic()
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -150,102 +484,230 @@ class FederatedWorkerRunner:
         client = FederatedClient(
             cfg.master,
             token=cfg.token,
+            tls_pin=cfg.tls_pin,
             connect_timeout=cfg.connect_timeout,
             sync_timeout=cfg.sync_timeout,
             max_payload_bytes=cfg.max_payload_bytes,
+            reconnect_max_backoff=cfg.reconnect_max_backoff,
         )
 
         worker_id: int | None = None
+        session_id: str = ""
+        coordinator_epoch: str = ""
         total_local_steps = 0
         sync_count = 0
         rejected_count = 0
+        re_register_count = 0
+        stream_epoch = 0
+        preemption_flushed = False
+        flushed_deregistered = False
         bytes_sent = 0
         bytes_received = 0
         round_steps_history: list[int] = []
         exit_reason = "completed"
+        eff_merge_rule = cfg.merge_rule
+        eff_payload_kind = self._payload_kind
         info: dict[str, Any] = {
             "config_sha256": "",
+            "model_contract_sha256": "",
+            "data_contract_sha256": "",
             "frozen_sha256": "",
+            "gpu_name": "CPU",
+            "gpu_count": 0,
+            "island_world_size": 1,
+            "batch_size": 0,
+            "precision": "float32",
             "trainable_param_count": 0,
             "frozen_param_count": 0,
             "trainable_bytes": 0,
             "excluded_frozen_bytes": 0,
         }
+        hb_thread: _WorkerHeartbeatThread | None = None
 
-        with GracefulStop() as stop:
-            try:
-                island.start()
-                info = island.federated_info()
-                spec = island.state_spec
+        with GracefulStop(timeout=float(cfg.preemption_flush_timeout) + 10.0) as stop:
 
-                # Signal-aware registration retry loop up to cfg.connect_timeout so SIGTERM/SIGINT
-                # interrupts connection retries promptly instead of hanging until connect_timeout.
-                reg = None
-                reg_deadline = time.monotonic() + float(cfg.connect_timeout)
+            def _should_stop() -> bool:
+                return bool(stop.reason) or _deadline_exceeded()
+
+            def _register_once(timeout_budget: float, *, raise_on_timeout: bool) -> RegisterResponse | None:
+                nonlocal exit_reason
+                reg_deadline = time.monotonic() + max(0.05, float(timeout_budget))
                 last_reg_err: TransportError | None = None
+                attempt = 0
+                capabilities = {
+                    "gpu_name": info.get("gpu_name"),
+                    "gpu_count": int(info.get("gpu_count", 0)),
+                    "island_world_size": int(info.get("island_world_size", 1)),
+                    "batch_size": int(info.get("batch_size", 0)) or None,
+                    "precision": str(info.get("precision", "float32")),
+                }
+                metadata = {
+                    "pid": os.getpid(),
+                    "trainable_bytes": int(info["trainable_bytes"]),
+                    "excluded_frozen_bytes": int(info["excluded_frozen_bytes"]),
+                }
                 while True:
                     if stop.reason:
                         exit_reason = f"signal:{stop.reason}"
-                        break
+                        return None
                     if _deadline_exceeded():
                         exit_reason = "max_seconds"
-                        break
+                        return None
                     remaining = reg_deadline - time.monotonic()
                     if remaining <= 0:
-                        if last_reg_err is not None:
-                            raise last_reg_err
-                        raise TransportError(f"Failed to register with {cfg.master} within {cfg.connect_timeout}s")
+                        if raise_on_timeout:
+                            if last_reg_err is not None:
+                                raise last_reg_err
+                            raise TransportError(
+                                f"Failed to register with {cfg.master} within {timeout_budget}s"
+                            )
+                        exit_reason = "master_disconnected"
+                        return None
                     probe_client = FederatedClient(
                         cfg.master,
                         token=cfg.token,
-                        connect_timeout=min(0.5, max(0.05, remaining)),
+                        tls_pin=cfg.tls_pin,
+                        connect_timeout=min(1.0, max(0.05, remaining)),
                         sync_timeout=cfg.sync_timeout,
                         max_payload_bytes=cfg.max_payload_bytes,
+                        reconnect_max_backoff=cfg.reconnect_max_backoff,
                     )
                     try:
-                        reg = probe_client.register(
+                        return probe_client.register(
                             info["config_sha256"],
                             info["frozen_sha256"],
                             requested_worker_id=cfg.node_id,
-                            metadata={
-                                "pid": os.getpid(),
-                                "trainable_bytes": int(info["trainable_bytes"]),
-                                "excluded_frozen_bytes": int(info["excluded_frozen_bytes"]),
-                            },
+                            metadata=metadata,
+                            model_contract_sha256=info.get("model_contract_sha256") or None,
+                            data_contract_sha256=info.get("data_contract_sha256") or None,
+                            capabilities=capabilities,
+                            label=cfg.label,
+                            hostname=self._hostname,
+                            stop_check=_should_stop,
                         )
-                        break
                     except (AuthenticationError, HandshakeMismatchError):
                         raise
+                    except WorkerQuarantinedError:
+                        exit_reason = "quarantined"
+                        return None
                     except TransportError as exc:
                         last_reg_err = exc
-                        if time.monotonic() >= reg_deadline:
-                            raise
-                        time.sleep(min(0.1, max(0.0, reg_deadline - time.monotonic())))
+                        rem_after = reg_deadline - time.monotonic()
+                        if rem_after <= 0:
+                            if raise_on_timeout:
+                                raise
+                            exit_reason = "master_disconnected"
+                            return None
+                        cap = min(float(cfg.reconnect_max_backoff), 0.1 * (2 ** min(attempt, 16)))
+                        attempt += 1
+                        delay = min(rem_after, max(min(0.02, cap), random.uniform(0.0, cap)))
+                        if _sleep_interruptible(delay, _should_stop):
+                            exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                            return None
 
-                init_payload: Any = None
-                base_version = 0
-                master_step = 0
-                if reg is not None:
+            def _bootstrap_session(
+                *,
+                is_reregister: bool,
+                budget_seconds: float,
+            ) -> tuple[TrainableState, int, int, int, dict[str, Any]] | None:
+                nonlocal worker_id, session_id, coordinator_epoch, bytes_sent, bytes_received
+                nonlocal exit_reason, eff_merge_rule, eff_payload_kind, hb_thread, stream_epoch
+
+                if is_reregister:
+                    stream_epoch += 1
+
+                reg_deadline = time.monotonic() + max(0.05, float(budget_seconds))
+                while True:
+                    remaining_budget = max(0.05, reg_deadline - time.monotonic())
+                    reg = _register_once(remaining_budget, raise_on_timeout=(not is_reregister))
+                    if reg is None:
+                        return None
+
                     worker_id = int(reg.worker_id)
+                    session_id = str(reg.session_id)
+                    coordinator_epoch = str(reg.coordinator_epoch)
                     bytes_sent += int(reg.bytes_sent)
                     bytes_received += int(reg.bytes_received)
-                    base_version = int(reg.master_version)
-                    master_step = int(reg.master_step)
+                    adopted = self._adopt_swarm_policy(reg)
+                    eff_merge_rule = adopted["merge_rule"]
+                    eff_payload_kind = adopted["payload_kind"]
+
+                    if hb_thread is None:
+                        hb_thread = _WorkerHeartbeatThread(
+                            client,
+                            worker_id=worker_id,
+                            session_id=session_id,
+                            coordinator_epoch=coordinator_epoch,
+                            heartbeat_interval=adopted["heartbeat_interval"],
+                        )
+                        hb_thread.update_progress(state="warmup" if reg.phase == "warmup" else "training")
+                        hb_thread.start()
+                    else:
+                        hb_thread.update_session(
+                            worker_id,
+                            session_id,
+                            coordinator_epoch,
+                            heartbeat_interval=adopted["heartbeat_interval"],
+                            phase=reg.phase,
+                        )
 
                     if reg.phase in ("cooldown", "stopped"):
                         exit_reason = f"master_{reg.phase}"
+                        return None
+
+                    init_payload: Any = None
+                    base_ver = int(reg.master_version)
+                    m_step = int(reg.master_step)
+
+                    if reg.phase == "active":
+                        init_payload = reg.state_payload
                     elif reg.phase == "warmup":
-                        try:
-                            active = client.wait_for_active(
-                                worker_id,
-                                poll_interval=min(1.0, cfg.connect_timeout),
-                                stop_check=lambda: bool(stop.reason) or _deadline_exceeded(),
-                            )
-                        except (AuthenticationError, HandshakeMismatchError):
-                            raise
-                        except TransportError:
-                            exit_reason = "master_disconnected"
-                        else:
+                        hb_thread.update_progress(state="warmup")
+                        poll_reconnect_deadline = (
+                            time.monotonic() + float(cfg.reconnect_max_seconds)
+                            if cfg.reconnect_max_seconds > 0.0
+                            else time.monotonic()
+                        )
+                        poll_attempt = 0
+                        need_rereg = False
+                        while True:
+                            if _should_stop():
+                                exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                                return None
+                            try:
+                                active = client.wait_for_active(
+                                    worker_id,
+                                    poll_interval=min(1.0, cfg.connect_timeout),
+                                    stop_check=_should_stop,
+                                    session_id=session_id,
+                                    coordinator_epoch=coordinator_epoch,
+                                )
+                            except (AuthenticationError, HandshakeMismatchError):
+                                raise
+                            except WorkerQuarantinedError:
+                                exit_reason = "quarantined"
+                                return None
+                            except ReRegisterRequiredError:
+                                need_rereg = True
+                                break
+                            except TransportError:
+                                if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                                    exit_reason = f"master_{hb_thread.master_phase}"
+                                    return None
+                                if cfg.reconnect_max_seconds <= 0.0 or time.monotonic() >= poll_reconnect_deadline:
+                                    exit_reason = "master_disconnected"
+                                    return None
+                                cap = min(float(cfg.reconnect_max_backoff), 0.25 * (2 ** min(poll_attempt, 16)))
+                                poll_attempt += 1
+                                delay = min(
+                                    max(0.0, poll_reconnect_deadline - time.monotonic()),
+                                    max(min(0.05, cap), random.uniform(0.0, cap)),
+                                )
+                                if _sleep_interruptible(delay, _should_stop):
+                                    exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                                    return None
+                                continue
+
                             bytes_sent += int(active.bytes_sent)
                             bytes_received += int(active.bytes_received)
                             if active.phase != "active":
@@ -255,29 +717,59 @@ class FederatedWorkerRunner:
                                     exit_reason = "max_seconds"
                                 else:
                                     exit_reason = f"master_{active.phase}"
-                            else:
-                                init_payload = active.state_payload
-                                base_version = int(active.master_version)
-                                master_step = int(active.master_step)
-                    elif reg.phase == "active":
-                        init_payload = reg.state_payload
+                                return None
+                            init_payload = active.state_payload
+                            base_ver = int(active.master_version)
+                            m_step = int(active.master_step)
+                            if active.coordinator_epoch:
+                                coordinator_epoch = active.coordinator_epoch
+                            break
 
-                if init_payload is not None:
+                        if need_rereg:
+                            stream_epoch += 1
+                            continue
+
+                    if init_payload is None:
+                        return None
+
                     v0 = TrainableState.from_wire_dict(init_payload)
-                    island.seed_island(worker_id)
+                    island.seed_island(worker_id, stream_epoch=stream_epoch)
+                    opt_mode = adopted["sync_optimizer_state"]
+                    bootstrap_opt_mode = "master" if (opt_mode == "local" and v0.optimizers is not None) else opt_mode
                     island.apply_trainable_state(
                         v0,
-                        sync_step=master_step,
-                        sync_optimizer_mode=cfg.sync_optimizer_state,
-                        apply_ema=(cfg.ema_mode == "merge"),
+                        sync_step=m_step,
+                        sync_optimizer_mode=bootstrap_opt_mode,
+                        apply_ema=(adopted["ema_mode"] == "merge"),
                     )
-                    base_state = v0
+                    hb_thread.update_progress(state="training", local_step=total_local_steps)
+                    eff_sync_every = adopted["sync_every_steps"]
+                    stagger_steps = (
+                        int(reg.initial_stagger_steps) % eff_sync_every if eff_sync_every > 1 else 0
+                    )
+                    return v0, base_ver, m_step, stagger_steps, adopted
 
-                    include_opt = cfg.sync_optimizer_state == "merge"
-                    include_ema = cfg.ema_mode == "merge"
+            try:
+                island.start()
+                info = island.federated_info()
+                spec = island.state_spec
+
+                boot = _bootstrap_session(
+                    is_reregister=False,
+                    budget_seconds=float(cfg.connect_timeout),
+                )
+                if boot is not None:
+                    base_state, base_version, base_master_step, initial_stagger, adopted = boot
                     round_idx = 0
+                    round_seq = 0
 
                     while True:
+                        if hb_thread is not None and hb_thread.quarantined.is_set():
+                            exit_reason = "quarantined"
+                            break
+                        if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                            exit_reason = f"master_{hb_thread.master_phase}"
+                            break
                         if stop.reason:
                             exit_reason = f"signal:{stop.reason}"
                             break
@@ -288,10 +780,32 @@ class FederatedWorkerRunner:
                             exit_reason = "stop_after_steps"
                             break
 
+                        if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                            re_register_count += 1
+                            reboot = _bootstrap_session(
+                                is_reregister=True,
+                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
+                            )
+                            if reboot is None:
+                                break
+                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            round_idx = 0
+                            round_seq = 0
+                            continue
+
+                        eff_sync_every = int(adopted["sync_every_steps"])
+                        eff_max_round_s = float(adopted["max_round_seconds"])
+                        eff_min_round_steps = int(adopted["min_round_steps"])
+                        eff_opt_sync = str(adopted["sync_optimizer_state"])
+                        eff_ema_mode = str(adopted["ema_mode"])
+                        eff_wire_dtype = str(adopted["wire_dtype"])
+                        include_opt = eff_opt_sync in ("merge", "moments_only")
+                        include_ema = eff_ema_mode == "merge"
+
                         if round_idx == 0:
-                            round_target = int(cfg.sync_every_steps) + (worker_id - 1) * int(cfg.stagger_offset)
+                            round_target = eff_sync_every + initial_stagger
                         else:
-                            round_target = int(cfg.sync_every_steps)
+                            round_target = eff_sync_every
                         if self.stop_after_steps is not None:
                             round_target = min(round_target, self.stop_after_steps - total_local_steps)
                         if round_target <= 0:
@@ -299,14 +813,104 @@ class FederatedWorkerRunner:
                             break
 
                         local_steps_done = 0
-                        for _ in range(round_target):
+                        round_start = time.monotonic()
+                        d_losses: list[float] = []
+                        g_losses: list[float] = []
+                        gp_max = 0.0
+                        has_gp = False
+                        grad_norm_d_max = 0.0
+                        grad_norm_g_max = 0.0
+                        nan_steps = 0
+
+                        if hb_thread is not None:
+                            hb_thread.update_progress(
+                                state="training",
+                                local_step=total_local_steps,
+                                round_steps_done=0,
+                                round_target=round_target,
+                            )
+
+                        while local_steps_done < round_target:
                             if stop.reason or _deadline_exceeded():
                                 break
                             if self.stop_after_steps is not None and total_local_steps >= self.stop_after_steps:
                                 break
-                            island.update()
+                            if hb_thread is not None and (
+                                hb_thread.quarantined.is_set()
+                                or hb_thread.re_register_needed.is_set()
+                                or hb_thread.master_phase in ("cooldown", "stopped")
+                            ):
+                                break
+
+                            completed = island.update()
                             local_steps_done += 1
                             total_local_steps += 1
+
+                            row = completed.metrics if isinstance(completed.metrics, Mapping) else {}
+                            step_nonfinite = False
+                            d_loss = row.get("d_loss")
+                            if isinstance(d_loss, (int, float)) and not isinstance(d_loss, bool):
+                                if math.isfinite(float(d_loss)):
+                                    d_losses.append(float(d_loss))
+                                else:
+                                    step_nonfinite = True
+                            g_loss = row.get("g_loss")
+                            if isinstance(g_loss, (int, float)) and not isinstance(g_loss, bool):
+                                if math.isfinite(float(g_loss)):
+                                    g_losses.append(float(g_loss))
+                                else:
+                                    step_nonfinite = True
+                            gp_v = row.get("gradient_penalty")
+                            if isinstance(gp_v, (int, float)) and not isinstance(gp_v, bool):
+                                if math.isfinite(float(gp_v)):
+                                    gp_max = max(gp_max, float(gp_v)) if has_gp else float(gp_v)
+                                    has_gp = True
+                                else:
+                                    step_nonfinite = True
+                            gn_d = row.get("grad_norm_critic", row.get("grad_norm/critic"))
+                            if isinstance(gn_d, (int, float)) and not isinstance(gn_d, bool) and math.isfinite(float(gn_d)):
+                                grad_norm_d_max = max(grad_norm_d_max, float(gn_d))
+                            gn_g = row.get("grad_norm_generator", row.get("grad_norm/generator"))
+                            if isinstance(gn_g, (int, float)) and not isinstance(gn_g, bool) and math.isfinite(float(gn_g)):
+                                grad_norm_g_max = max(grad_norm_g_max, float(gn_g))
+                            if step_nonfinite:
+                                nan_steps += 1
+
+                            elapsed_round = max(1e-6, time.monotonic() - round_start)
+                            if hb_thread is not None:
+                                hb_thread.update_progress(
+                                    local_step=total_local_steps,
+                                    round_steps_done=local_steps_done,
+                                    round_target=round_target,
+                                    local_steps_per_second=float(local_steps_done) / elapsed_round,
+                                )
+
+                            if (
+                                eff_max_round_s > 0.0
+                                and elapsed_round >= eff_max_round_s
+                                and local_steps_done >= eff_min_round_steps
+                            ):
+                                break
+
+                        if hb_thread is not None and hb_thread.quarantined.is_set():
+                            exit_reason = "quarantined"
+                            break
+                        if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                            exit_reason = f"master_{hb_thread.master_phase}"
+                            break
+                        if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                            # Session/epoch invalidated mid-round: discard obsolete local delta and re-register.
+                            re_register_count += 1
+                            reboot = _bootstrap_session(
+                                is_reregister=True,
+                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
+                            )
+                            if reboot is None:
+                                break
+                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            round_idx = 0
+                            round_seq = 0
+                            continue
 
                         if local_steps_done == 0:
                             if stop.reason:
@@ -317,21 +921,33 @@ class FederatedWorkerRunner:
                                 exit_reason = "stop_after_steps"
                             break
 
-                        round_steps_history.append(local_steps_done)
-                        cur_state = island.extract_trainable_state(
-                            base_buffers=base_state.buffers,
-                            include_optimizer=include_opt,
-                            include_ema=include_ema,
-                        )
-                        if self._payload_kind == "delta":
-                            delta = compute_delta(
-                                cur_state,
-                                base_state,
-                                spec,
-                                wire_dtype=cfg.wire_dtype,
+                        round_seconds = max(1e-6, time.monotonic() - round_start)
+                        round_metrics: dict[str, Any] = {
+                            "d_loss_mean": (sum(d_losses) / len(d_losses)) if d_losses else 0.0,
+                            "g_loss_mean": (sum(g_losses) / len(g_losses)) if g_losses else 0.0,
+                            "gp_max": gp_max if has_gp else 0.0,
+                            "grad_norm_d_max": grad_norm_d_max,
+                            "grad_norm_g_max": grad_norm_g_max,
+                            "nan_steps": int(nan_steps),
+                            "round_seconds": round(round_seconds, 4),
+                            "local_batch_size": int(info.get("batch_size", 0)),
+                            "precision": str(info.get("precision", "float32")),
+                        }
+
+                        def _build_wire_payload() -> dict[str, Any]:
+                            cur_state = island.extract_trainable_state(
+                                base_buffers=base_state.buffers,
+                                include_optimizer=include_opt,
+                                include_ema=include_ema,
                             )
-                            wire_payload = delta.to_wire_dict()
-                        else:
+                            if eff_payload_kind == "delta":
+                                delta = compute_delta(
+                                    cur_state,
+                                    base_state,
+                                    spec,
+                                    wire_dtype=eff_wire_dtype,
+                                )
+                                return delta.to_wire_dict()
                             # CRITICAL for weight_average: annotate touched prior rows so
                             # untouched particle rows never drag toward stale weights.
                             cur_state.prior_touched_rows = compute_touched_prior_rows(
@@ -339,25 +955,141 @@ class FederatedWorkerRunner:
                                 base_state.params,
                                 spec,
                             )
-                            wire_payload = cur_state.to_wire_dict()
+                            return cur_state.to_wire_dict()
 
-                        try:
-                            reply = client.sync(
-                                worker_id,
-                                base_version=base_version,
-                                local_steps=local_steps_done,
-                                payload_kind=self._payload_kind,
-                                payload=wire_payload,
+                        # Spot preemption fast-flush path on SIGTERM/SIGINT mid-round.
+                        if stop.reason:
+                            if local_steps_done >= int(cfg.min_flush_steps) and worker_id is not None:
+                                round_steps_history.append(local_steps_done)
+                                round_seq += 1
+                                flush_sync_id = f"{session_id}:{round_seq}"
+                                wire_payload = _build_wire_payload()
+                                if hb_thread is not None:
+                                    hb_thread.update_progress(state="syncing")
+                                try:
+                                    flush_reply = client.sync(
+                                        worker_id,
+                                        base_version=base_version,
+                                        local_steps=local_steps_done,
+                                        payload_kind=eff_payload_kind,
+                                        payload=wire_payload,
+                                        sync_id=flush_sync_id,
+                                        session_id=session_id,
+                                        coordinator_epoch=coordinator_epoch,
+                                        base_master_step=base_master_step,
+                                        final_flush=True,
+                                        want_state=False,
+                                        disconnect_reason=f"preempted:{stop.reason}",
+                                        round_metrics=round_metrics,
+                                        io_timeout=float(cfg.preemption_flush_timeout),
+                                    )
+                                except (TransportError, OSError):
+                                    exit_reason = f"signal:{stop.reason}"
+                                else:
+                                    bytes_sent += int(flush_reply.bytes_sent)
+                                    bytes_received += int(flush_reply.bytes_received)
+                                    if flush_reply.merge_status != "phase_ended":
+                                        sync_count += 1
+                                        if str(flush_reply.merge_status).startswith("rejected"):
+                                            rejected_count += 1
+                                        preemption_flushed = True
+                                        flushed_deregistered = True
+                                        exit_reason = f"preempted_flushed:{stop.reason}"
+                                    else:
+                                        exit_reason = f"master_{flush_reply.phase}"
+                            else:
+                                exit_reason = f"signal:{stop.reason}"
+                            break
+
+                        round_steps_history.append(local_steps_done)
+                        wire_payload = _build_wire_payload()
+                        round_seq += 1
+                        sync_id = f"{session_id}:{round_seq}"
+                        if hb_thread is not None:
+                            hb_thread.update_progress(state="syncing")
+
+                        # Resilient full-jitter backoff retry loop reusing the exact same sync_id.
+                        sync_reconnect_deadline = (
+                            time.monotonic() + float(cfg.reconnect_max_seconds)
+                            if cfg.reconnect_max_seconds > 0.0
+                            else time.monotonic()
+                        )
+                        sync_attempt = 0
+                        reply = None
+                        need_reregister = False
+
+                        while True:
+                            assert worker_id is not None
+                            try:
+                                reply = client.sync(
+                                    worker_id,
+                                    base_version=base_version,
+                                    local_steps=local_steps_done,
+                                    payload_kind=eff_payload_kind,
+                                    payload=wire_payload,
+                                    sync_id=sync_id,
+                                    session_id=session_id,
+                                    coordinator_epoch=coordinator_epoch,
+                                    base_master_step=base_master_step,
+                                    round_metrics=round_metrics,
+                                )
+                                break
+                            except (AuthenticationError, HandshakeMismatchError):
+                                raise
+                            except WorkerQuarantinedError:
+                                exit_reason = "quarantined"
+                                break
+                            except ReRegisterRequiredError:
+                                need_reregister = True
+                                break
+                            except TransportError:
+                                if hb_thread is not None and hb_thread.quarantined.is_set():
+                                    exit_reason = "quarantined"
+                                    break
+                                if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                                    exit_reason = f"master_{hb_thread.master_phase}"
+                                    break
+                                if stop.reason:
+                                    exit_reason = f"signal:{stop.reason}"
+                                    break
+                                if _deadline_exceeded():
+                                    exit_reason = "max_seconds"
+                                    break
+                                if cfg.reconnect_max_seconds <= 0.0 or time.monotonic() >= sync_reconnect_deadline:
+                                    exit_reason = "master_disconnected"
+                                    break
+                                cap = min(float(cfg.reconnect_max_backoff), 0.25 * (2 ** min(sync_attempt, 16)))
+                                sync_attempt += 1
+                                delay = min(
+                                    max(0.0, sync_reconnect_deadline - time.monotonic()),
+                                    max(min(0.05, cap), random.uniform(0.0, cap)),
+                                )
+                                if _sleep_interruptible(delay, _should_stop):
+                                    exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                                    break
+
+                        if need_reregister:
+                            re_register_count += 1
+                            reboot = _bootstrap_session(
+                                is_reregister=True,
+                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
                             )
-                        except (AuthenticationError, HandshakeMismatchError):
-                            raise
-                        except TransportError:
-                            exit_reason = "master_disconnected"
+                            if reboot is None:
+                                break
+                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            round_idx = 0
+                            round_seq = 0
+                            continue
+
+                        if reply is None:
                             break
 
                         bytes_sent += int(reply.bytes_sent)
                         bytes_received += int(reply.bytes_received)
 
+                        if reply.merge_status == "quarantined":
+                            exit_reason = "quarantined"
+                            break
                         if reply.phase in ("cooldown", "stopped") or reply.merge_status == "phase_ended":
                             exit_reason = f"master_{reply.phase}"
                             break
@@ -371,40 +1103,253 @@ class FederatedWorkerRunner:
                             island.apply_trainable_state(
                                 new_state,
                                 sync_step=int(reply.master_step),
-                                sync_optimizer_mode=cfg.sync_optimizer_state,
-                                apply_ema=(cfg.ema_mode == "merge"),
+                                sync_optimizer_mode=eff_opt_sync,
+                                apply_ema=include_ema,
                             )
                             base_state = new_state
                             base_version = int(reply.master_version)
+                            base_master_step = int(reply.master_step)
 
+                        if hb_thread is not None:
+                            hb_thread.update_progress(state="training", round_steps_done=0)
                         round_idx += 1
             finally:
-                if worker_id is not None:
-                    client.deregister(worker_id)
+                if hb_thread is not None:
+                    hb_thread.stop()
+                if worker_id is not None and not flushed_deregistered:
+                    client.deregister(
+                        worker_id,
+                        session_id=session_id or None,
+                        coordinator_epoch=coordinator_epoch or None,
+                        reason=exit_reason,
+                    )
                 island.shutdown()
 
         receipt = {
             "role": "worker",
             "worker_id": worker_id,
+            "session_id": session_id,
+            "coordinator_epoch": coordinator_epoch,
+            "label": cfg.label,
             "pid": os.getpid(),
             "master": cfg.master,
-            "merge_rule": cfg.merge_rule,
-            "payload_kind": self._payload_kind,
+            "merge_rule": eff_merge_rule,
+            "payload_kind": eff_payload_kind,
             "total_local_steps": int(total_local_steps),
             "sync_count": int(sync_count),
             "rejected_count": int(rejected_count),
+            "re_register_count": int(re_register_count),
+            "stream_epoch": int(stream_epoch),
+            "preemption_flushed": bool(preemption_flushed),
             "round_steps_history": round_steps_history,
             "bytes_sent": int(bytes_sent),
             "bytes_received": int(bytes_received),
             "trainable_bytes": int(info["trainable_bytes"]),
             "excluded_frozen_bytes": int(info["excluded_frozen_bytes"]),
             "config_sha256": info["config_sha256"],
+            "model_contract_sha256": info.get("model_contract_sha256", ""),
+            "data_contract_sha256": info.get("data_contract_sha256", ""),
             "frozen_sha256": info["frozen_sha256"],
             "exit_reason": exit_reason,
             "seconds": round(time.monotonic() - started, 4),
         }
         atomic_json(self.run_dir / "worker_receipt.json", receipt)
         return receipt
+
+
+def _parse_join_devices(
+    devices: str | list[str] | None,
+    device: str | None,
+    contract_cfg: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve local worker device & optional replicated profile for ``join_federated_swarm``."""
+    tokens: list[str] = []
+    if devices is not None:
+        if isinstance(devices, str):
+            tokens = [tok.strip().lower() for tok in devices.split(",") if tok.strip()]
+        elif isinstance(devices, (list, tuple)):
+            for item in devices:
+                tokens.extend(tok.strip().lower() for tok in str(item).split(",") if tok.strip())
+        else:
+            raise ValueError(f"devices must be a string or list of strings, got {type(devices).__name__}")
+
+    if len(tokens) > 1:
+        all_cpu = all(t == "cpu" for t in tokens)
+        any_cpu = any(t == "cpu" for t in tokens)
+        if any_cpu and not all_cpu:
+            raise ValueError(f"Cannot mix 'cpu' and GPU devices in join devices: {devices!r}")
+        if all_cpu:
+            dev_str = "cpu"
+            profile_name = "cpu-replicated-gloo"
+        else:
+            norm_ids = [t.removeprefix("cuda:").removeprefix("gpu") for t in tokens]
+            os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(norm_ids)
+            dev_str = "cuda"
+            profile_name = "cuda-replicated-nccl"
+        inner_profile: dict[str, Any] = {
+            "schema_version": 1,
+            "execution": {
+                "name": profile_name,
+                "world_size": len(tokens),
+                "nodes": 1,
+                "node_rank": 0,
+                "ranks_per_node": len(tokens),
+                "accumulation_steps": 1,
+            },
+        }
+        return dev_str, inner_profile
+
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if tok == "cpu":
+            return "cpu", None
+        gpu_id = tok.removeprefix("cuda:").removeprefix("gpu")
+        if gpu_id.isdigit():
+            return f"cuda:{gpu_id}", None
+        return tok, None
+
+    if device is not None:
+        return str(device), None
+
+    existing = str((contract_cfg.get("training") or {}).get("device") or "cpu")
+    if existing.startswith("cuda"):
+        import torch
+
+        if not torch.cuda.is_available():
+            return "cpu", None
+    return existing, None
+
+
+def join_federated_swarm(
+    master_uri: str,
+    run_dir: str | Path,
+    *,
+    token: str | None = None,
+    tls_pin: str | None = None,
+    devices: str | list[str] | None = None,
+    device: str | None = None,
+    batch_size: int | None = None,
+    precision: str | None = None,
+    data_root: str | Path | None = None,
+    label: str | None = None,
+    max_round_seconds: float | None = None,
+    sync_every_steps: int | None = None,
+    federated_overrides: Mapping[str, Any] | None = None,
+    trust_remote_config: bool = False,
+    max_seconds: float | None = None,
+    stop_after_steps: int | None = None,
+    connect_timeout: float = 30.0,
+    sync_timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Fetch contract from Master, validate factory safety, apply local hardware overrides, and join."""
+    eff_token = token
+    if eff_token is None:
+        env_tok = os.environ.get(DEFAULT_TOKEN_ENV)
+        if env_tok and env_tok.strip():
+            eff_token = env_tok
+
+    client = FederatedClient(
+        master_uri,
+        token=eff_token,
+        tls_pin=tls_pin,
+        connect_timeout=connect_timeout,
+        sync_timeout=sync_timeout,
+    )
+    fetched = client.fetch_contract(retry_connect=True)
+    raw_contract = fetched.get("contract")
+    if not isinstance(raw_contract, Mapping):
+        raise TransportError(
+            f"Master at {master_uri} did not publish a remote contract payload for FETCH_CONTRACT"
+        )
+
+    contract_cfg = validate_remote_contract_config(
+        raw_contract,
+        trust_remote_config=trust_remote_config,
+    )
+    contract_cfg.pop("federated", None)
+
+    training_tbl = contract_cfg.setdefault("training", {})
+    dev_str, inner_profile = _parse_join_devices(devices, device, contract_cfg)
+    training_tbl["device"] = dev_str
+    prior_args = (contract_cfg.get("prior") or {}).get("args")
+    if isinstance(prior_args, dict) and "device" in prior_args:
+        prior_args["device"] = dev_str
+
+    if batch_size is not None:
+        training_tbl["batch_size"] = int(batch_size)
+        recipe_tbl = contract_cfg.get("recipe")
+        if isinstance(recipe_tbl, dict) and "batch_size" in recipe_tbl:
+            recipe_tbl["batch_size"] = int(batch_size)
+    if precision is not None:
+        training_tbl["precision"] = str(precision)
+        recipe_tbl = contract_cfg.get("recipe")
+        if isinstance(recipe_tbl, dict) and "training_precision" in recipe_tbl:
+            recipe_tbl["training_precision"] = str(precision)
+    if data_root is not None:
+        data_tbl = contract_cfg.setdefault("data", {})
+        data_args = data_tbl.setdefault("args", {})
+        if isinstance(data_args, dict):
+            data_args["root"] = str(Path(data_root).resolve())
+
+    resolved_cfg = resolve_config(contract_cfg)
+
+    swarm_policy = fetched.get("swarm_policy") if isinstance(fetched.get("swarm_policy"), Mapping) else {}
+    fed_dict: dict[str, Any] = {
+        "role": "worker",
+        "master": master_uri,
+        "token": eff_token,
+        "connect_timeout": float(connect_timeout),
+        "sync_timeout": float(sync_timeout),
+    }
+    if tls_pin is not None and "?pin=" not in master_uri:
+        fed_dict["tls_pin"] = tls_pin
+
+    # Seed defaults from Master's swarm_policy (explicit user overrides take precedence).
+    for policy_key in (
+        "merge_rule",
+        "wire_dtype",
+        "sync_optimizer_state",
+        "ema_mode",
+        "sync_every_steps",
+        "max_round_seconds",
+        "min_round_steps",
+        "stagger_offset",
+        "step_scale_mode",
+    ):
+        if policy_key in swarm_policy and swarm_policy[policy_key] is not None:
+            fed_dict[policy_key] = swarm_policy[policy_key]
+
+    explicit_keys: set[str] = set()
+    if federated_overrides is not None:
+        for k, v in federated_overrides.items():
+            if v is not None:
+                fed_dict[k] = v
+                explicit_keys.add(str(k))
+    if label is not None:
+        fed_dict["label"] = str(label)
+        explicit_keys.add("label")
+    if max_round_seconds is not None:
+        fed_dict["max_round_seconds"] = float(max_round_seconds)
+        explicit_keys.add("max_round_seconds")
+    if sync_every_steps is not None:
+        fed_dict["sync_every_steps"] = int(sync_every_steps)
+        explicit_keys.add("sync_every_steps")
+
+    fed_cfg = resolve_federated_config(fed_dict)
+    if fed_cfg is None:
+        raise ValueError("Failed to resolve worker federated configuration for join_federated_swarm")
+
+    runner = FederatedWorkerRunner(
+        resolved_cfg,
+        run_dir,
+        federated_config=fed_cfg,
+        inner_profile=inner_profile,
+        max_seconds=max_seconds,
+        stop_after_steps=stop_after_steps,
+        explicit_keys=explicit_keys,
+    )
+    return runner.run()
 
 
 def run_federated_worker(
@@ -419,7 +1364,7 @@ def run_federated_worker(
     stop_after_steps: int | None = None,
 ) -> dict[str, Any]:
     """Run a federated Worker island until Master enters cooldown/stopped or a budget ends."""
-    fed_cfg = _normalize_worker_federated_config(federated_config)
+    fed_cfg, explicit = _normalize_worker_federated_config(federated_config)
     config = load_config(config_path)
     if steps is not None:
         config = load_config({**config, "training": {**config["training"], "steps": steps}})
@@ -443,11 +1388,14 @@ def run_federated_worker(
         service_policy=service_policy,
         max_seconds=max_seconds,
         stop_after_steps=stop_after_steps,
+        explicit_keys=explicit,
     )
     return runner.run()
 
 
 __all__ = [
     "FederatedWorkerRunner",
+    "join_federated_swarm",
     "run_federated_worker",
+    "validate_remote_contract_config",
 ]

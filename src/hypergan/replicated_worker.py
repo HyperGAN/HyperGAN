@@ -371,8 +371,15 @@ def handle_command(state, operation, payload):
         worker_id = payload.get('worker_id') if isinstance(payload, dict) else None
         if type(worker_id) is not int or worker_id < 0:
             raise ValueError(f'fed-seed requires a non-negative integer worker_id, got {worker_id!r}')
-        trainer._agree('federated seed worker_id', worker_id, force=True)
-        trainer._phase('federated seed', lambda: seed_trainer_streams(trainer, worker_id, rank=int(trainer.rank)), force=True)
+        stream_epoch = payload.get('stream_epoch', 0) if isinstance(payload, dict) else 0
+        if type(stream_epoch) is not int or stream_epoch < 0:
+            raise ValueError(f'fed-seed requires a non-negative integer stream_epoch, got {stream_epoch!r}')
+        trainer._agree('federated seed worker_id', (worker_id, stream_epoch), force=True)
+        trainer._phase(
+            'federated seed',
+            lambda: seed_trainer_streams(trainer, worker_id, rank=int(trainer.rank), stream_epoch=stream_epoch),
+            force=True,
+        )
         return _ready(state)
     if operation == 'init-transfer':
         def validate():

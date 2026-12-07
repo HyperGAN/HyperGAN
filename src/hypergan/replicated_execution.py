@@ -518,11 +518,16 @@ class ReplicatedExecution:
             except BaseException as error:
                 self._fail(error)
 
-    def fed_seed(self, worker_id):
+    def fed_seed(self, worker_id, *, stream_epoch=0):
         """Deterministically seed all island ranks for federated ``worker_id``."""
         if type(worker_id) is not int or worker_id < 0:
             raise ValueError(f'worker_id must be a non-negative integer, got {worker_id!r}')
-        self._results(self._command('fed-seed', {'worker_id': int(worker_id)}), expected_step=self.step)
+        if type(stream_epoch) is not int or stream_epoch < 0:
+            raise ValueError(f'stream_epoch must be a non-negative integer, got {stream_epoch!r}')
+        self._results(
+            self._command('fed-seed', {'worker_id': int(worker_id), 'stream_epoch': int(stream_epoch)}),
+            expected_step=self.step,
+        )
         try:
             self.service.assert_healthy()
         except BaseException as error:

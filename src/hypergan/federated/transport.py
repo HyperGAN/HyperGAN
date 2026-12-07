@@ -2208,7 +2208,15 @@ class FederatedCoordinatorServer:
         should_send_state: tuple[dict[str, Any], memoryview] | None = None
 
         with self._cond:
-            use_legacy = self._strict_config_parity or not self._model_contract_sha256
+            use_legacy = (
+                self._strict_config_parity
+                or not self._model_contract_sha256
+                or (
+                    "model_contract_sha256" not in header
+                    and "data_contract_sha256" not in header
+                    and bool(req_cfg)
+                )
+            )
             if use_legacy:
                 cfg_ok = hmac.compare_digest(
                     req_cfg.encode("utf-8"),
@@ -2419,7 +2427,8 @@ class FederatedCoordinatorServer:
             stagger = self._stagger_offset
             if stagger == 0 and self._swarm_policy and isinstance(self._swarm_policy.get("stagger_offset"), int):
                 stagger = max(0, int(self._swarm_policy["stagger_offset"]))
-            initial_stagger_steps = active_before * stagger
+            stagger_slot = (worker_id - 1) if requested_id is not None else active_before
+            initial_stagger_steps = stagger_slot * stagger
 
             should_send_state = (
                 self._latest_state_packed if self._phase == "active" else None

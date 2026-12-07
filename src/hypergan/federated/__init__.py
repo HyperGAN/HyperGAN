@@ -18,9 +18,12 @@ from .config import (
     FEDERATED_LAUNCH_KEYS,
     MERGE_RULES,
     OPT_SYNC_MODES,
+    QUORUM_AGGREGATORS,
     ROLES,
     STALENESS_MODES,
+    STEP_SCALE_MODES,
     STOP_ON_MODES,
+    TLS_MODES,
     WIRE_DTYPES,
     FederatedConfig,
     parse_island_spec,
@@ -31,6 +34,7 @@ from .config import (
 )
 
 _RUNTIME_SUBMODULES: tuple[str, ...] = (
+    "guard",
     "state",
     "merge",
     "transport",
@@ -40,6 +44,17 @@ _RUNTIME_SUBMODULES: tuple[str, ...] = (
     "local",
 )
 
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "GuardDecision": ("guard", "GuardDecision"),
+    "StrikeResult": ("guard", "StrikeResult"),
+    "SwarmSubmissionGuard": ("guard", "SwarmSubmissionGuard"),
+    "ReRegisterRequiredError": ("transport", "ReRegisterRequiredError"),
+    "WorkerQuarantinedError": ("transport", "WorkerQuarantinedError"),
+    "parse_master_uri_full": ("transport", "parse_master_uri_full"),
+    "join_federated_swarm": ("worker", "join_federated_swarm"),
+    "validate_remote_contract_config": ("worker", "validate_remote_contract_config"),
+}
+
 __all__ = [
     "ROLES",
     "MERGE_RULES",
@@ -48,6 +63,9 @@ __all__ = [
     "EMA_MODES",
     "WIRE_DTYPES",
     "STOP_ON_MODES",
+    "STEP_SCALE_MODES",
+    "QUORUM_AGGREGATORS",
+    "TLS_MODES",
     "FEDERATED_LAUNCH_KEYS",
     "FEDERATED_FIELDS",
     "DEFAULT_MASTER_BIND",
@@ -59,10 +77,22 @@ __all__ = [
     "parse_island_spec",
     "register_federated_merge_rule_name",
     "registered_federated_merge_rule_names",
+    "GuardDecision",
+    "StrikeResult",
+    "SwarmSubmissionGuard",
+    "ReRegisterRequiredError",
+    "WorkerQuarantinedError",
+    "parse_master_uri_full",
+    "join_federated_swarm",
+    "validate_remote_contract_config",
 ]
 
 
 def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        submod_name, attr_name = _LAZY_EXPORTS[name]
+        mod = importlib.import_module(f".{submod_name}", __name__)
+        return getattr(mod, attr_name)
     if name in _RUNTIME_SUBMODULES:
         try:
             return importlib.import_module(f".{name}", __name__)

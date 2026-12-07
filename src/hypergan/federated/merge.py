@@ -30,6 +30,8 @@ from .state import (
     FederatedStateSpec,
     TrainableDelta,
     TrainableState,
+    _NON_PARTICLE_SUBTREE_KEYS,
+    _NON_PARTICLE_TENSOR_KEYS,
     _normalize_row_indices,
     _to_cpu_clone,
     merge_nested_state,
@@ -316,23 +318,22 @@ def _merge_optimizers_and_prior_reg(
             merged_opts = []
             for opt_idx, (m_opt, w_opt) in enumerate(zip(master_state.optimizers, worker_optimizers)):
                 prior_pids = spec.optimizer_prior_param_ids.get(opt_idx)
-                has_prior_pids = bool(prior_pids)
-                # Use narrow param-ID masking inside state[pid] when known, and still
-                # pass prior_num_particles so regularizer['latent']['history'] is masked too.
-                if spec.prior_num_particles is not None:
-                    if spec.optimizer_prior_param_ids:
-                        opt_prior_pids = prior_pids if has_prior_pids else frozenset()
-                    else:
-                        opt_prior_pids = None
-                else:
+                is_non_prior_opt = bool(spec.optimizer_prior_param_ids) and not prior_pids
+                if spec.prior_num_particles is None or is_non_prior_opt:
+                    opt_touched = None
+                    opt_num_particles = None
                     opt_prior_pids = None
+                else:
+                    opt_touched = union_touched
+                    opt_num_particles = spec.prior_num_particles
+                    opt_prior_pids = prior_pids if spec.optimizer_prior_param_ids else None
                 merged_opts.append(
                     merge_nested_state(
                         m_opt,
                         w_opt,
                         alpha,
-                        prior_touched_idx=union_touched,
-                        prior_num_particles=spec.prior_num_particles,
+                        prior_touched_idx=opt_touched,
+                        prior_num_particles=opt_num_particles,
                         prior_state_param_ids=opt_prior_pids,
                     )
                 )
@@ -496,13 +497,16 @@ def _combine_worker_nested_batch(
                         out_dict[kk] = _to_cpu_clone(m_val[kk])
                     continue
                 child_m = m_val.get(kk) if isinstance(m_val, dict) else None
+                kk_str = kk if isinstance(kk, str) else None
                 child_allow_mask = allow_row_mask
-                if is_opt_state_map and prior_state_param_ids is not None and isinstance(kk, int):
+                if kk_str in _NON_PARTICLE_SUBTREE_KEYS or kk_str in _NON_PARTICLE_TENSOR_KEYS:
+                    child_allow_mask = False
+                elif is_opt_state_map and prior_state_param_ids is not None and isinstance(kk, int):
                     child_allow_mask = kk in prior_state_param_ids
                 out_dict[kk] = _agg(
                     child_m,
                     child_items,
-                    key=kk if isinstance(kk, str) else None,
+                    key=kk_str,
                     in_opt_state=is_opt_state_map,
                     allow_row_mask=child_allow_mask,
                 )
@@ -1342,14 +1346,17 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                     combined_opts = []
                     for opt_idx, m_opt in enumerate(master_state.optimizers):
                         prior_pids = spec.optimizer_prior_param_ids.get(opt_idx)
-                        if spec.prior_num_particles is not None:
-                            opt_prior_pids = (
-                                (prior_pids if prior_pids else frozenset())
-                                if spec.optimizer_prior_param_ids
-                                else None
-                            )
-                        else:
+                        is_non_prior_opt = bool(spec.optimizer_prior_param_ids) and not prior_pids
+                        if spec.prior_num_particles is None or is_non_prior_opt:
+                            opt_batch_touched: list[torch.Tensor | None] = [None] * len(batch)
+                            opt_union_touched = None
+                            opt_num_particles = None
                             opt_prior_pids = None
+                        else:
+                            opt_batch_touched = per_worker_union_touched
+                            opt_union_touched = union_touched
+                            opt_num_particles = spec.prior_num_particles
+                            opt_prior_pids = prior_pids if spec.optimizer_prior_param_ids else None
                         worker_opt_i = [
                             sub.payload.optimizers[opt_idx]
                             if (
@@ -1364,8 +1371,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                             m_opt,
                             worker_opt_i,
                             norm_weights,
-                            per_worker_union_touched,
-                            prior_num_particles=spec.prior_num_particles,
+                            opt_batch_touched,
+                            prior_num_particles=opt_num_particles,
                             prior_state_param_ids=opt_prior_pids,
                         )
                         combined_opts.append(
@@ -1373,8 +1380,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                                 m_opt,
                                 batch_mean_opt,
                                 blend_alpha,
-                                prior_touched_idx=union_touched,
-                                prior_num_particles=spec.prior_num_particles,
+                                prior_touched_idx=opt_union_touched,
+                                prior_num_particles=opt_num_particles,
                                 prior_state_param_ids=opt_prior_pids,
                             )
                         )

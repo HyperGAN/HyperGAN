@@ -193,6 +193,8 @@ _ROW_STATE_KEYS: tuple[str, ...] = ("row_m", "row_v", "row_n", "row_init")
 _LEDGER_STATE_KEYS: tuple[str, ...] = ("row_pos", "row_tgt_pos", "row_valid")
 _CHART_KEYS: tuple[str, ...] = ("chart_sum", "chart_count", "chart_sq_dev", "chart_fake_mass")
 _EMPF_PROTO_KEYS: tuple[str, ...] = ("proto_sum", "proto_count")
+_NON_PARTICLE_SUBTREE_KEYS: frozenset[str] = frozenset({"ema", "chart_state", "atlas", "record"})
+_NON_PARTICLE_TENSOR_KEYS: frozenset[str] = frozenset((*_QUANTIZER_KEYS, *_CHART_KEYS, *_EMPF_PROTO_KEYS))
 
 
 def _get_pretrained_cls() -> type | None:
@@ -1165,7 +1167,7 @@ def _merge_coherent_group(
                 key=k,
                 prior_touched_idx=prior_touched_idx,
                 prior_num_particles=prior_num_particles,
-                allow_row_mask=True,
+                allow_row_mask=particle_group,
             )
         else:
             out[k] = _to_cpu_clone(mv)
@@ -1360,7 +1362,9 @@ def merge_nested_state(
                     continue
                 k_str = k if isinstance(k, str) else None
                 child_allow_mask = allow_row_mask
-                if is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
+                if k_str in _NON_PARTICLE_SUBTREE_KEYS or k_str in _NON_PARTICLE_TENSOR_KEYS:
+                    child_allow_mask = False
+                elif is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
                     child_allow_mask = k in prior_state_param_ids
                 out[k] = _walk(
                     mv,
@@ -1376,13 +1380,16 @@ def merge_nested_state(
                 for k, wv in w_val.items():
                     if k in out:
                         continue
+                    k_str = k if isinstance(k, str) else None
                     child_allow_mask = allow_row_mask
-                    if is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
+                    if k_str in _NON_PARTICLE_SUBTREE_KEYS or k_str in _NON_PARTICLE_TENSOR_KEYS:
+                        child_allow_mask = False
+                    elif is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
                         child_allow_mask = k in prior_state_param_ids
                     out[k] = _adopt_worker_leaf(
                         wv,
                         alpha_f,
-                        key=k if isinstance(k, str) else None,
+                        key=k_str,
                         prior_touched_idx=norm_idx,
                         prior_num_particles=prior_num_particles,
                         allow_row_mask=child_allow_mask,

@@ -1214,3 +1214,190 @@ def test_step_scale_deltas_and_weights_only_checkpoint_portability(tmp_path) -> 
     restored.load_state_dict(loaded)
     assert torch.equal(restored.velocity["prior.z"], nesterov.velocity["prior.z"])
 
+
+@pytest.mark.parametrize("rule_name", ["delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"])
+def test_critic_ema_not_masked_when_hidden_dim_equals_num_particles(rule_name: str) -> None:
+    """Critic EMA weights with shape[0] == prior_num_particles must blend densely, never row-masked."""
+    raw = {
+        "schema_version": 1,
+        "defaults": "particlegan:ka2",
+        "training": {"steps": 10, "batch_size": 8, "device": "cpu", "seed": 31},
+        "prior": {"kind": "particles", "args": {"num_particles": 64, "z_dim": 4}},
+        "components": {
+            "generator": {
+                "factory": "mlp",
+                "inputs": {"x": "latent"},
+                "args": {"input_dim": 4, "output_dim": 2, "hidden": [64, 64]},
+            },
+            "discriminator": {
+                "factory": "mlp",
+                "inputs": {"x": "candidate"},
+                "args": {"input_dim": 2, "output_dim": 1, "hidden": [64, 64]},
+            },
+        },
+        "data": {"factory": "gaussian_grid", "args": {"side": 4}},
+    }
+    trainer = ReferenceTrainer(resolve_config(raw))
+    trainer.update()
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    base = extract_trainable_state(trainer, spec, include_optimizer=True)
+    master = base.clone()
+    worker1 = base.clone()
+    worker2 = base.clone()
+
+    # Verify critic EMA has tensors with shape[0] == 64 == prior_num_particles.
+    m_ema = master.optimizers[1]["regularizer"]["ema"]
+    w1_ema = worker1.optimizers[1]["regularizer"]["ema"]
+    w2_ema = worker2.optimizers[1]["regularizer"]["ema"]
+    ema_64_keys = [k for k, v in m_ema.items() if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == 64]
+    assert len(ema_64_keys) >= 2
+
+    for k in ema_64_keys:
+        m_ema[k].fill_(2.0)
+        w1_ema[k].fill_(6.0)
+        w2_ema[k].fill_(6.0)
+
+    touched = torch.tensor([1, 5, 17], dtype=torch.int64)
+    untouched = torch.tensor([i for i in range(64) if i not in (1, 5, 17)], dtype=torch.int64)
+    worker1.params["prior.z"][touched] += 0.5
+    worker2.params["prior.z"][touched] += 0.5
+    prior_pid = next(iter(spec.optimizer_prior_param_ids[0]))
+    master.optimizers[0]["state"][prior_pid]["exp_avg"].fill_(2.0)
+    worker1.optimizers[0]["state"][prior_pid]["exp_avg"].fill_(6.0)
+    worker2.optimizers[0]["state"][prior_pid]["exp_avg"].fill_(6.0)
+
+    # Direct merge_nested_state call on critic optimizer must ALSO blend all 64 rows of regularizer['ema'].
+    direct_merged = merge_nested_state(
+        master.optimizers[1],
+        worker1.optimizers[1],
+        alpha=0.5,
+        prior_touched_idx=touched,
+        prior_num_particles=64,
+    )
+    for k in ema_64_keys:
+        assert torch.allclose(direct_merged["regularizer"]["ema"][k], torch.full_like(m_ema[k], 4.0))
+
+    # Full merge rule check (including quorum=2 for quorum_diloco).
+    quorum = 2 if rule_name == "quorum_diloco" else 1
+    rule = create_federated_merge_rule(
+        rule_name,
+        outer_lr=0.5,
+        outer_momentum=0.0,
+        mix_alpha=0.5,
+        staleness_decay="constant",
+        quorum=quorum,
+        sync_optimizer_state="merge",
+    )
+    workers = [worker1, worker2] if quorum == 2 else [worker1]
+    outcome = None
+    for idx_w, w_st in enumerate(workers, start=1):
+        if rule.payload_kind == "delta":
+            payload = compute_delta(w_st, base, spec)
+        else:
+            payload = w_st.clone()
+            payload.prior_touched_rows = compute_touched_prior_rows(w_st.params, base.params, spec)
+        outcome = rule.merge(
+            master,
+            WorkerSubmission(idx_w, 0, 5, rule.payload_kind, payload),
+            spec,
+            master_version=0,
+        )
+    assert outcome is not None and outcome.accepted and outcome.new_state is not None
+
+    # Every row of every critic EMA weight (including untouched particle indices) MUST be blended to 4.0!
+    merged_ema = outcome.new_state.optimizers[1]["regularizer"]["ema"]
+    for k in ema_64_keys:
+        assert torch.allclose(merged_ema[k], torch.full_like(m_ema[k], 4.0))
+
+    # Meanwhile prior.z weights and opt[0] prior exp_avg STILL keep untouched rows bit-for-bit unchanged!
+    assert torch.equal(outcome.new_state.params["prior.z"][untouched], master.params["prior.z"][untouched])
+    assert torch.equal(
+        outcome.new_state.optimizers[0]["state"][prior_pid]["exp_avg"][untouched],
+        master.optimizers[0]["state"][prior_pid]["exp_avg"][untouched],
+    )
+
+
+def test_non_particle_coherent_groups_not_masked_when_num_prototypes_equals_num_particles() -> None:
+    """When K prototypes == N particles (64 == 64), quantizer/chart/proto blend densely while row_m/row_v/row_n stay masked."""
+    n = 64
+    d = 4
+    touched = torch.tensor([1, 5, 17], dtype=torch.int64)
+    untouched = torch.tensor([i for i in range(n) if i not in (1, 5, 17)], dtype=torch.int64)
+
+    def _make_pr(fill_val: float, proto_w_val: torch.Tensor) -> dict:
+        eye = torch.eye(d).unsqueeze(0).expand(n, d, d).clone()
+        return {
+            "schema": 3,
+            "quantizer_initialized": True,
+            "proto_c": torch.full((n, d), fill_val),
+            "proto_var": torch.full((n,), fill_val),
+            "proto_cov": eye * fill_val,
+            "push_cov": eye * fill_val,
+            "proto_w": proto_w_val.clone(),
+            "proto_hits": torch.full((n,), fill_val),
+            "v_push": torch.full((n, d), fill_val),
+            "psi": torch.full((n,), fill_val),
+            "w_fake_ema": proto_w_val.clone(),
+            "phase": 0.1,
+            "iso_initialized": True,
+            "iso_ema": 1.0,
+            "res_ema": 1.0,
+            "iso_err_ema": 0.0,
+            "rows_initialized": True,
+            "row_m": torch.full((n, d), fill_val),
+            "row_v": torch.full((n, 1), fill_val),
+            "row_n": torch.full((n, 1), fill_val),
+            "ledger_initialized": False,
+            "row_pos": None,
+            "row_tgt_pos": None,
+            "row_valid": None,
+            # Also exercise chart & empf_proto groups with K == N == 64:
+            "chart_initialized": True,
+            "chart_sum": torch.full((n, 2), fill_val),
+            "chart_count": torch.full((n,), fill_val),
+            "chart_sq_dev": torch.full((n,), fill_val),
+            "chart_fake_mass": torch.full((n,), fill_val),
+            "proto_initialized": True,
+            "proto_sum": torch.full((n, 2), fill_val),
+            "proto_count": torch.full((n,), fill_val),
+        }
+
+    w_uniform = torch.full((n,), 1.0 / n)
+    w_skewed = torch.linspace(1.0, 2.0, n)
+    w_skewed = w_skewed / w_skewed.sum()
+
+    master_pr = _make_pr(2.0, w_uniform)
+    worker_pr = _make_pr(6.0, w_skewed)
+
+    # 1. Direct merge_nested_state check.
+    merged = merge_nested_state(master_pr, worker_pr, alpha=0.5, prior_touched_idx=touched, prior_num_particles=n)
+    for dense_k in ("proto_c", "proto_var", "proto_hits", "v_push", "psi", "chart_sum", "chart_count", "proto_sum", "proto_count"):
+        assert torch.allclose(merged[dense_k], torch.full_like(master_pr[dense_k], 4.0))
+    assert float(merged["proto_w"].sum().item()) == pytest.approx(1.0, abs=1e-5)
+    assert torch.allclose(merged["proto_w"], 0.5 * w_uniform + 0.5 * w_skewed, atol=1e-6)
+    for row_k in ("row_m", "row_v", "row_n"):
+        assert torch.equal(merged[row_k][untouched], master_pr[row_k][untouched])
+        assert torch.allclose(merged[row_k][touched], torch.full_like(master_pr[row_k][touched], 4.0))
+
+    # 2. QuorumDiLoCoMergeRule (quorum=2) batch check via _combine_worker_nested_batch + merge_nested_state.
+    spec, base, master_st, worker1_st, _, _, _ = _build_prior_participation_fixture()
+    master_st.prior_regularizer = copy.deepcopy(master_pr)
+    worker1_st.prior_regularizer = copy.deepcopy(worker_pr)
+    worker2_st = worker1_st.clone()
+    worker2_st.prior_regularizer = copy.deepcopy(worker_pr)
+
+    d1 = compute_delta(worker1_st, base, spec)
+    d2 = compute_delta(worker2_st, base, spec)
+    rule = QuorumDiLoCoMergeRule(quorum=2, outer_lr=0.5, outer_momentum=0.0, staleness_decay="constant", sync_optimizer_state="merge")
+    rule.merge(master_st, WorkerSubmission(1, 0, 5, "delta", d1), spec, master_version=0)
+    out = rule.merge(master_st, WorkerSubmission(2, 0, 5, "delta", d2), spec, master_version=0)
+    assert out.accepted and out.new_state is not None
+    q_pr = out.new_state.prior_regularizer
+    for dense_k in ("proto_c", "proto_var", "proto_hits", "v_push", "psi", "chart_sum", "chart_count", "proto_sum", "proto_count"):
+        assert torch.allclose(q_pr[dense_k], torch.full_like(master_pr[dense_k], 4.0))
+    for row_k in ("row_m", "row_v", "row_n"):
+        assert torch.equal(q_pr[row_k][untouched], master_pr[row_k][untouched])
+        assert torch.allclose(q_pr[row_k][touched], torch.full_like(master_pr[row_k][touched], 4.0))
+
+

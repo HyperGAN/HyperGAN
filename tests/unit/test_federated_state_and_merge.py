@@ -1,0 +1,1216 @@
+"""Unit tests for frozen-aware federated state codec and pluggable merge rules."""
+from __future__ import annotations
+
+import copy
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from hndl.operators.pretrained import Pretrained
+from particlegan import MoGParticlePrior, ParticlePrior
+
+from hypergan import recipes as hg_recipes
+from hypergan.config import resolve_config
+from hypergan.federated.merge import (
+    DelayedNesterovMergeRule,
+    DeltaSGDMergeRule,
+    FederatedMergeRule,
+    MergeOutcome,
+    QuorumDiLoCoMergeRule,
+    WeightAverageMergeRule,
+    WorkerSubmission,
+    create_federated_merge_rule,
+    get_federated_merge_rule,
+    register_federated_merge_rule,
+    staleness_weight,
+    validate_payload_finite,
+)
+from hypergan.federated.state import (
+    FederatedStateSpec,
+    TrainableDelta,
+    TrainableState,
+    apply_trainable_state,
+    compute_delta,
+    compute_frozen_digest,
+    compute_touched_prior_rows,
+    extract_trainable_state,
+    merge_nested_state,
+)
+from hypergan.training import ReferenceTrainer
+
+
+# ==============================================================================
+# Fixtures & Helpers
+# ==============================================================================
+
+
+class _ImageGenerator(nn.Module):
+    """Tiny trainable conv generator emitting 3x8x8 images."""
+
+    def __init__(self, z_dim: int = 4) -> None:
+        super().__init__()
+        self.proj = nn.Linear(z_dim, 4 * 8 * 8)
+        self.conv = nn.Conv2d(4, 3, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.proj(x).view(x.shape[0], 4, 8, 8)
+        return self.conv(torch.relu(h))
+
+
+class _FrozenTrunkDiscriminator(nn.Module):
+    """Discriminator with a frozen Conv2d+BatchNorm2d trunk, a frozen Pretrained block, and a trainable head."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.frozen_trunk = nn.Sequential(
+            nn.Conv2d(3, 6, kernel_size=3, padding=1),
+            nn.BatchNorm2d(6),
+        )
+        # Freeze entire conv+BN trunk (parameters + eval mode BN buffers).
+        for p in self.frozen_trunk.parameters():
+            p.requires_grad_(False)
+        self.frozen_trunk.eval()
+
+        # Also embed a real HNDL Pretrained node with frozen weights and buffers.
+        pt = Pretrained.__new__(Pretrained)
+        nn.Module.__init__(pt)
+        pt.model = nn.Sequential(nn.Conv2d(6, 6, kernel_size=1), nn.BatchNorm2d(6))
+        pt.register_buffer("const_pos_embed", torch.linspace(-1.0, 1.0, 6).view(1, 6, 1, 1))
+        for p in pt.parameters():
+            p.requires_grad_(False)
+        pt.eval()
+        self.pretrained_block = pt
+
+        # Trainable projection head with its own mutable BatchNorm buffer.
+        self.head_bn = nn.BatchNorm2d(6)
+        self.head = nn.Linear(6, 1)
+
+    def train(self, mode: bool = True) -> "_FrozenTrunkDiscriminator":
+        super().train(mode)
+        self.frozen_trunk.eval()
+        self.pretrained_block.eval()
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.frozen_trunk(x)
+        h = self.pretrained_block.model(h) + self.pretrained_block.const_pos_embed
+        h = torch.relu(self.head_bn(h))
+        pooled = h.mean(dim=(-2, -1))
+        return self.head(pooled)
+
+
+class _TinyImageData:
+    def __init__(self, channels: int = 3, side: int = 8) -> None:
+        self.channels = channels
+        self.side = side
+
+    def __call__(self, batch_size: int, *, generator: torch.Generator) -> dict[str, torch.Tensor]:
+        real = torch.randn(batch_size, self.channels, self.side, self.side, generator=generator)
+        return {"real": real}
+
+
+def _make_2d_config(
+    defaults: str | None = "particlegan:unified_v18",
+    *,
+    num_particles: int = 64,
+    z_dim: int = 4,
+    batch_size: int = 8,
+    seed: int = 7,
+    steps: int = 20,
+    prior_kind: str = "particles",
+) -> dict:
+    prior_args: dict = {"num_particles": num_particles, "z_dim": z_dim}
+    if prior_kind == "mog":
+        prior_args["sigma"] = 0.05
+    raw: dict = {
+        "schema_version": 1,
+        "training": {"steps": steps, "batch_size": batch_size, "device": "cpu", "seed": seed},
+        "prior": {"kind": prior_kind, "args": prior_args},
+        "components": {
+            "generator": {
+                "factory": "mlp",
+                "inputs": {"x": "latent"},
+                "args": {"input_dim": z_dim, "output_dim": 2, "hidden": [16]},
+            },
+            "discriminator": {
+                "factory": "mlp",
+                "inputs": {"x": "candidate"},
+                "args": {"input_dim": 2, "output_dim": 1, "hidden": [16]},
+            },
+        },
+        "data": {"factory": "gaussian_grid", "args": {"side": 4}},
+    }
+    if defaults is not None:
+        raw["defaults"] = defaults
+    return resolve_config(raw)
+
+
+def _make_frozen_trunk_trainer(monkeypatch: pytest.MonkeyPatch, defaults: str, seed: int = 11) -> ReferenceTrainer:
+    mod = types.ModuleType("_test_fed_frozen_components")
+    mod.ImageGenerator = _ImageGenerator
+    mod.FrozenTrunkDiscriminator = _FrozenTrunkDiscriminator
+    mod.TinyImageData = _TinyImageData
+    monkeypatch.setitem(sys.modules, "_test_fed_frozen_components", mod)
+    raw = {
+        "schema_version": 1,
+        "defaults": defaults,
+        "training": {"steps": 20, "batch_size": 4, "device": "cpu", "seed": seed},
+        "prior": {"kind": "particles", "args": {"num_particles": 64, "z_dim": 4}},
+        "components": {
+            "generator": {
+                "factory": "_test_fed_frozen_components:ImageGenerator",
+                "inputs": {"x": "latent"},
+                "args": {"z_dim": 4},
+            },
+            "discriminator": {
+                "factory": "_test_fed_frozen_components:FrozenTrunkDiscriminator",
+                "inputs": {"x": "candidate"},
+                "args": {},
+            },
+        },
+        "data": {"factory": "_test_fed_frozen_components:TinyImageData", "args": {"channels": 3, "side": 8}},
+    }
+    return ReferenceTrainer(resolve_config(raw))
+
+
+def _collect_all_tensor_keys_and_bytes(obj: object) -> tuple[list[str], int]:
+    """Walk nested dicts/lists/tuples and return (paths, total_bytes) of all tensors."""
+    paths: list[str] = []
+    total_bytes = 0
+
+    def _walk(val: object, prefix: str) -> None:
+        nonlocal total_bytes
+        if isinstance(val, torch.Tensor):
+            paths.append(prefix)
+            total_bytes += int(val.numel()) * int(val.element_size())
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                _walk(v, f"{prefix}.{k}" if prefix else str(k))
+        elif isinstance(val, (list, tuple)):
+            for i, v in enumerate(val):
+                _walk(v, f"{prefix}[{i}]")
+
+    _walk(obj, "")
+    return paths, total_bytes
+
+
+def _clone_dict_tensors(d: dict) -> dict:
+    return copy.deepcopy(d)
+
+
+# ==============================================================================
+# 1. Zero Frozen Weights & Frozen Digest Tests
+# ==============================================================================
+
+
+@pytest.mark.parametrize("defaults", ["particlegan:unified_v18", "particlegan", "particlegan:ka2"])
+def test_zero_frozen_weights_on_wire_and_digest_sensitivity(
+    monkeypatch: pytest.MonkeyPatch,
+    defaults: str,
+) -> None:
+    trainer = _make_frozen_trunk_trainer(monkeypatch, defaults=defaults, seed=13)
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    assert len(spec.frozen_param_keys) > 0
+    assert len(spec.frozen_buffer_keys) > 0
+    assert len(spec.trainable_param_keys) > 0
+    assert len(spec.mutable_buffer_keys) > 0
+    assert "prior.z" in spec.prior_particle_keys
+    assert spec.prior_num_particles == 64
+
+    frozen_param_canons = set(spec.canonical_frozen_param_keys)
+    frozen_buf_canons = set(spec.canonical_frozen_buffer_keys)
+    assert any("frozen_trunk" in k for k in frozen_param_canons)
+    assert any("pretrained_block" in k for k in frozen_param_canons)
+    assert any("frozen_trunk.1.running_mean" in k for k in frozen_buf_canons)
+    assert any("pretrained_block.const_pos_embed" in k for k in frozen_buf_canons)
+    assert any("head_bn.running_mean" in k for k in spec.canonical_mutable_buffer_keys)
+
+    # Run 2 training steps so optimizer state, EMA critic, and head_bn buffers are active.
+    trainer.update()
+    base_state = extract_trainable_state(trainer, spec, include_optimizer=True, include_ema=True)
+    trainer.update()
+    cur_state = extract_trainable_state(trainer, spec, include_optimizer=True, include_ema=True)
+    delta = compute_delta(cur_state, base_state, spec, wire_dtype="float32")
+
+    # Verify ZERO frozen params or buffers in TrainableState and TrainableDelta.
+    assert frozen_param_canons.isdisjoint(cur_state.params.keys())
+    assert frozen_buf_canons.isdisjoint(cur_state.buffers.keys())
+    assert cur_state.ema_params is not None
+    assert frozen_param_canons.isdisjoint(cur_state.ema_params.keys())
+    assert frozen_param_canons.isdisjoint(delta.delta_params.keys())
+    assert frozen_param_canons.isdisjoint(delta.sparse_delta_params.keys())
+    assert frozen_buf_canons.isdisjoint(delta.buffers.keys())
+    assert cur_state.stats["excluded_frozen_bytes"] > 0
+    assert delta.stats["excluded_frozen_bytes"] > 0
+    assert cur_state.stats["frozen_param_count"] > 0
+
+    # Verify frozen backbone keys are ALSO stripped from KA2 critic EMA inside optimizer.state_dict()['regularizer']['ema'].
+    assert cur_state.optimizers is not None
+    for opt_sd in cur_state.optimizers:
+        reg = opt_sd.get("regularizer")
+        if isinstance(reg, dict) and isinstance(reg.get("ema"), dict):
+            ema_keys = set(reg["ema"].keys())
+            assert not any("frozen_trunk" in k or "pretrained_block" in k for k in ema_keys)
+            assert any("head" in k for k in ema_keys)
+
+    # Verify apply_trainable_state restores cleanly (including re-attaching frozen EMA critic keys)
+    # and trainer.update() continues without error.
+    disc = trainer.graph.models["discriminator"]
+    frozen_conv_before = disc.frozen_trunk[0].weight.detach().clone()
+    frozen_bn_mean_before = disc.frozen_trunk[1].running_mean.detach().clone()
+    apply_trainable_state(trainer, spec, cur_state, sync_step=99, sync_optimizer_mode="merge", apply_ema=True)
+    assert trainer.step == 99
+    assert torch.equal(disc.frozen_trunk[0].weight, frozen_conv_before)
+    assert torch.equal(disc.frozen_trunk[1].running_mean, frozen_bn_mean_before)
+    trainer.update()
+
+    # Verify compute_frozen_digest is deterministic and detects a 1-element perturbation in frozen weights or buffers.
+    digest_0 = compute_frozen_digest(trainer, spec)
+    assert len(digest_0) == 64
+    assert digest_0 == compute_frozen_digest(trainer, spec)
+
+    with torch.no_grad():
+        disc.frozen_trunk[0].weight.view(-1)[0] += 1e-4
+    digest_1 = compute_frozen_digest(trainer, spec)
+    assert digest_1 != digest_0
+
+    with torch.no_grad():
+        disc.frozen_trunk[0].weight.copy_(frozen_conv_before)
+    assert compute_frozen_digest(trainer, spec) == digest_0
+
+    with torch.no_grad():
+        disc.pretrained_block.const_pos_embed.view(-1)[0] += 1e-4
+    digest_2 = compute_frozen_digest(trainer, spec)
+    assert digest_2 != digest_0
+
+
+def test_frozen_particle_prior_excluded_from_wire_and_hashed() -> None:
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    trainer = ReferenceTrainer(cfg)
+    # Replace prior with a frozen ParticlePrior(learnable=False) where z is a buffer.
+    trainer.prior = ParticlePrior(num_particles=64, z_dim=4, learnable=False)
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    assert spec.prior_particle_keys == set()
+    assert spec.prior_num_particles is None
+    assert ("prior", "z") in spec.frozen_buffer_keys
+    assert ("prior", "z") not in spec.mutable_buffer_keys
+
+    state = extract_trainable_state(trainer, spec, include_optimizer=False)
+    assert "prior.z" not in state.params
+    assert "prior.z" not in state.buffers
+    assert state.stats["excluded_frozen_bytes"] >= 64 * 4 * 4
+
+    d0 = compute_frozen_digest(trainer, spec)
+    with torch.no_grad():
+        trainer.prior.z[3, 1] += 0.25
+    assert compute_frozen_digest(trainer, spec) != d0
+
+
+def test_mog_particle_prior_detected() -> None:
+    cfg = _make_2d_config("particlegan:ka2", num_particles=64, z_dim=4, prior_kind="mog")
+    trainer = ReferenceTrainer(cfg)
+    assert isinstance(trainer.prior, MoGParticlePrior)
+    spec = FederatedStateSpec.from_trainer(trainer)
+    assert "prior.z" in spec.prior_particle_keys
+    assert spec.prior_num_particles == 64
+
+
+# ==============================================================================
+# 2. Multi-Preset Round-Trip (unified_v18, unified_v17, ka2) & Memory Format
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        "particlegan:unified_v18",
+        "particlegan",  # unified_v17
+        "particlegan:ka2",
+        "particlegan:axiom",
+        "particlegan:empf",
+    ],
+)
+def test_presets_extract_delta_merge_apply_roundtrip(defaults: str) -> None:
+    cfg = _make_2d_config(defaults=defaults, num_particles=64, z_dim=4, batch_size=8, seed=5)
+    master = ReferenceTrainer(cfg)
+    worker = ReferenceTrainer(cfg)
+
+    spec = FederatedStateSpec.from_trainer(master)
+    assert "prior.z" in spec.prior_particle_keys
+    assert spec.prior_num_particles == 64
+
+    # Advance both trainers so optimizer / regularizer state is populated.
+    master.update()
+    base = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    apply_trainable_state(worker, spec, base, sync_step=master.step, sync_optimizer_mode="master", apply_ema=True)
+
+    # Diverge worker for 2 steps.
+    worker.update()
+    worker.update()
+    worker_state = extract_trainable_state(worker, spec, include_optimizer=True, include_ema=True)
+    delta = compute_delta(worker_state, base, spec, wire_dtype="float32")
+
+    # Wire-dict round-trip check.
+    delta_rt = TrainableDelta.from_wire_dict(delta.to_wire_dict())
+    state_rt = TrainableState.from_wire_dict(worker_state.to_wire_dict())
+    assert set(delta_rt.delta_params.keys()) == set(delta.delta_params.keys())
+    assert set(delta_rt.sparse_delta_params.keys()) == set(delta.sparse_delta_params.keys())
+    assert set(state_rt.params.keys()) == set(worker_state.params.keys())
+
+    # Merge into master using DelayedNesterovMergeRule and apply back to master.
+    rule = create_federated_merge_rule("delayed_nesterov", outer_lr=0.5, outer_momentum=0.9, ema_mode="merge")
+    sub = WorkerSubmission(
+        worker_id=1, base_version=0, local_steps=2, payload_kind="delta", payload=delta_rt
+    )
+    outcome = rule.merge(base, sub, spec, master_version=0)
+    assert outcome.accepted
+    assert outcome.new_state is not None
+    assert outcome.delta_norm > 0.0
+
+    apply_trainable_state(master, spec, outcome.new_state, sync_step=3, sync_optimizer_mode="merge", apply_ema=True)
+    assert master.step == 3
+    # Verify master can execute further training steps cleanly with restored optimizer & prior_regularizer state.
+    master.update()
+
+
+def test_apply_preserves_requires_grad_and_channels_last() -> None:
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4)
+    trainer = ReferenceTrainer(cfg)
+    # Attach a 4D Conv2d in channels_last memory format onto generator.
+    conv = nn.Conv2d(3, 4, kernel_size=3, padding=1).to(memory_format=torch.channels_last)
+    assert conv.weight.is_contiguous(memory_format=torch.channels_last)
+    trainer.graph.models["generator"].extra_conv = conv
+
+    spec = FederatedStateSpec.from_trainer(trainer)
+    state = extract_trainable_state(trainer, spec, include_optimizer=False)
+    conv_key = "graph.models.generator.extra_conv.weight"
+    state.params[conv_key] = state.params[conv_key] + 0.5
+
+    apply_trainable_state(trainer, spec, state, sync_optimizer_mode="local")
+    assert conv.weight.requires_grad is True
+    assert conv.weight.is_contiguous(memory_format=torch.channels_last)
+    assert torch.allclose(conv.weight.contiguous(), state.params[conv_key])
+
+
+# ==============================================================================
+# 3. CRITICAL PRIOR PARTICIPATION RULE (ALL 4 MERGE RULES)
+# ==============================================================================
+
+
+def _build_prior_participation_fixture():
+    """Create a 64-particle prior fixture where:
+    - Master updated rows [0, 2, 3, ..., 63] (all rows outside [1, 5, 17]) since base,
+      AND has non-zero per-row optimizer moments & prior_regularizer rows across ALL 64 rows.
+    - Worker updated ONLY rows [1, 5, 17] from base, leaving all other rows at stale base values.
+    """
+    cfg = _make_2d_config("particlegan:ka2", num_particles=64, z_dim=4, batch_size=8, seed=101)
+    trainer = ReferenceTrainer(cfg)
+    trainer.update()
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    base = extract_trainable_state(trainer, spec, include_optimizer=True, include_ema=True)
+
+    # Inject realistic populated UnifiedV18-style per-row prior_regularizer state into base/master/worker.
+    n_rows, z_dim = 64, 4
+    gen = torch.Generator().manual_seed(4242)
+    base_pr = {
+        "schema": 3,
+        "quantizer_initialized": False,
+        "proto_c": None,
+        "proto_var": None,
+        "proto_cov": None,
+        "push_cov": None,
+        "proto_w": None,
+        "proto_hits": None,
+        "v_push": None,
+        "psi": None,
+        "w_fake_ema": None,
+        "phase": 0.25,
+        "iso_initialized": True,
+        "iso_ema": 1.0,
+        "res_ema": 0.9,
+        "iso_err_ema": 0.1,
+        "rows_initialized": True,
+        "row_m": torch.randn((n_rows, z_dim), generator=gen),
+        "row_v": torch.rand((n_rows, 1), generator=gen) + 0.1,
+        "row_n": torch.rand((n_rows, 1), generator=gen) + 1.0,
+        "ledger_initialized": True,
+        "row_pos": torch.randn((n_rows, 2), generator=gen),
+        "row_tgt_pos": torch.randn((n_rows, 2), generator=gen),
+        "row_valid": torch.ones((n_rows, 2), dtype=torch.bool),
+    }
+    base.prior_regularizer = copy.deepcopy(base_pr)
+
+    touched_rows = [1, 5, 17]
+    untouched_rows = [i for i in range(n_rows) if i not in touched_rows]
+    touched_t = torch.tensor(touched_rows, dtype=torch.int64)
+    untouched_t = torch.tensor(untouched_rows, dtype=torch.int64)
+
+    # Master diverges from base on untouched rows [0, 2, 3, ...] (and generator/critic weights).
+    master = base.clone()
+    master.params["prior.z"][untouched_t] += 3.5
+    for k in master.params:
+        if k != "prior.z":
+            master.params[k] += 0.2
+    # Populate distinct master per-row optimizer tensors (exp_avg, exp_avg_sq, latent.history) & prior_regularizer.
+    prior_pid = next(iter(spec.optimizer_prior_param_ids[0]))
+    master_opt_prior = master.optimizers[0]["state"][prior_pid]
+    master_opt_prior["exp_avg"] = torch.randn((n_rows, z_dim), generator=gen) + 2.0
+    master_opt_prior["exp_avg_sq"] = torch.rand((n_rows, z_dim), generator=gen) + 1.0
+    master_opt_prior["m_prior"] = torch.randn((n_rows, z_dim), generator=gen) - 1.5
+    master.optimizers[0]["regularizer"]["latent"]["history"] = torch.randn((n_rows, z_dim), generator=gen) + 5.0
+    master.prior_regularizer["row_m"][untouched_t] += 4.0
+    master.prior_regularizer["row_v"][untouched_t] += 2.0
+    master.prior_regularizer["row_n"][untouched_t] += 10.0
+    master.prior_regularizer["row_pos"][untouched_t] += 1.25
+    master.prior_regularizer["row_valid"][0, 0] = False
+
+    # Worker starts from base and updates ONLY rows [1, 5, 17] (leaving untouched rows at stale base values!).
+    worker = base.clone()
+    worker.params["prior.z"][touched_t] += 1.75
+    for k in worker.params:
+        if k != "prior.z":
+            worker.params[k] -= 0.15
+    worker_opt_prior = worker.optimizers[0]["state"][prior_pid]
+    worker_opt_prior["exp_avg"] = torch.full((n_rows, z_dim), -7.0)
+    worker_opt_prior["exp_avg_sq"] = torch.full((n_rows, z_dim), 9.0)
+    worker_opt_prior["m_prior"] = torch.full((n_rows, z_dim), 8.0)
+    worker.optimizers[0]["regularizer"]["latent"]["history"] = torch.full((n_rows, z_dim), -4.0)
+    worker.prior_regularizer["row_m"] = torch.full((n_rows, z_dim), -3.0)
+    worker.prior_regularizer["row_v"] = torch.full((n_rows, 1), 6.0)
+    worker.prior_regularizer["row_n"] = torch.full((n_rows, 1), 25.0)
+    worker.prior_regularizer["row_pos"] = torch.full((n_rows, 2), -2.5)
+    worker.prior_regularizer["row_valid"] = torch.zeros((n_rows, 2), dtype=torch.bool)
+
+    return spec, base, master, worker, touched_t, untouched_t, prior_pid
+
+
+@pytest.mark.parametrize("rule_name", ["delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"])
+def test_prior_participation_rule_bit_exact_untouched_rows_all_four_rules(rule_name: str) -> None:
+    spec, base, master, worker, touched_t, untouched_t, prior_pid = _build_prior_participation_fixture()
+
+    rule = create_federated_merge_rule(
+        rule_name,
+        outer_lr=0.5,
+        outer_momentum=0.9,
+        mix_alpha=0.4,
+        staleness_decay="constant",
+        quorum=1,
+        sync_optimizer_state="merge",
+        ema_mode="merge",
+    )
+
+    # Pre-seed non-zero outer velocity on ALL rows (including untouched rows!) for momentum rules
+    # to prove untouched velocity rows experience ZERO decay and ZERO drift.
+    vel_before = None
+    if hasattr(rule, "velocity"):
+        rule.velocity["prior.z"] = torch.linspace(-2.0, 2.0, 64 * 4).reshape(64, 4).clone()
+        vel_before = rule.velocity["prior.z"].clone()
+
+    if rule.payload_kind == "delta":
+        payload = compute_delta(worker, base, spec, wire_dtype="float32")
+        # 3 / 64 < 50% => MUST use sparse representation!
+        assert "prior.z" in payload.sparse_delta_params
+        assert "prior.z" not in payload.delta_params
+        assert torch.equal(payload.prior_touched_rows["prior.z"], touched_t)
+    else:
+        payload = worker.clone()
+        payload.prior_touched_rows = compute_touched_prior_rows(worker.params, base.params, spec)
+        assert torch.equal(payload.prior_touched_rows["prior.z"], touched_t)
+
+    sub = WorkerSubmission(
+        worker_id=7,
+        base_version=0,
+        local_steps=10,
+        payload_kind=rule.payload_kind,
+        payload=payload,
+    )
+    outcome = rule.merge(master, sub, spec, master_version=2)
+    assert outcome.accepted
+    assert outcome.new_state is not None
+    new_state = outcome.new_state
+
+    # 1. Particle weights: untouched rows MUST be BIT-FOR-BIT identical; touched rows MUST update!
+    assert torch.equal(new_state.params["prior.z"][untouched_t], master.params["prior.z"][untouched_t])
+    assert not torch.allclose(new_state.params["prior.z"][touched_t], master.params["prior.z"][touched_t])
+
+    # 2. Outer velocity (for delayed_nesterov and quorum_diloco): untouched rows BIT-FOR-BIT unchanged!
+    if vel_before is not None:
+        assert torch.equal(rule.velocity["prior.z"][untouched_t], vel_before[untouched_t])
+        assert not torch.allclose(rule.velocity["prior.z"][touched_t], vel_before[touched_t])
+
+    # 3. Per-row optimizer state (exp_avg, exp_avg_sq, m_prior, latent.history): untouched rows BIT-FOR-BIT identical!
+    m_opt_p = master.optimizers[0]["state"][prior_pid]
+    n_opt_p = new_state.optimizers[0]["state"][prior_pid]
+    for tkey in ("exp_avg", "exp_avg_sq", "m_prior"):
+        assert torch.equal(n_opt_p[tkey][untouched_t], m_opt_p[tkey][untouched_t])
+        assert not torch.allclose(n_opt_p[tkey][touched_t], m_opt_p[tkey][touched_t])
+
+    m_hist = master.optimizers[0]["regularizer"]["latent"]["history"]
+    n_hist = new_state.optimizers[0]["regularizer"]["latent"]["history"]
+    assert torch.equal(n_hist[untouched_t], m_hist[untouched_t])
+    assert not torch.allclose(n_hist[touched_t], m_hist[touched_t])
+
+    # 4. Per-row prior_regularizer state (row_m, row_v, row_n, row_pos): untouched rows BIT-FOR-BIT identical!
+    for pr_key in ("row_m", "row_v", "row_n", "row_pos"):
+        assert torch.equal(
+            new_state.prior_regularizer[pr_key][untouched_t],
+            master.prior_regularizer[pr_key][untouched_t],
+        )
+        assert not torch.allclose(
+            new_state.prior_regularizer[pr_key][touched_t],
+            master.prior_regularizer[pr_key][touched_t],
+        )
+
+    # 5. Master-owned discrete row_valid ledger stays bit-for-bit identical everywhere!
+    assert torch.equal(new_state.prior_regularizer["row_valid"], master.prior_regularizer["row_valid"])
+
+
+def test_quorum_diloco_sparse_union_and_no_cross_worker_dilution() -> None:
+    """Verify QuorumDiLoCo masks strictly to union of touched rows and never dilutes rows touched by 1 worker."""
+    spec, base, master, worker1, _, _, prior_pid = _build_prior_participation_fixture()
+    # Worker 1 touches [1, 5, 17] with +1.75; Worker 2 touches [5, 20] with +3.25.
+    worker2 = base.clone()
+    w2_touched = torch.tensor([5, 20], dtype=torch.int64)
+    worker2.params["prior.z"][w2_touched] += 3.25
+    worker2.optimizers[0]["state"][prior_pid]["exp_avg"] = torch.full((64, 4), 11.0)
+    worker2.prior_regularizer["row_m"] = torch.full((64, 4), 13.0)
+
+    d1 = compute_delta(worker1, base, spec, wire_dtype="float32")
+    d2 = compute_delta(worker2, base, spec, wire_dtype="float32")
+
+    rule = QuorumDiLoCoMergeRule(
+        quorum=2,
+        outer_lr=0.5,
+        outer_momentum=0.0,  # Pure outer SGD for exact analytic check
+        staleness_decay="constant",
+        sync_optimizer_state="merge",
+    )
+    rule.velocity["prior.z"] = torch.ones((64, 4)) * 5.0
+    vel_before = rule.velocity["prior.z"].clone()
+
+    # First submission queues without mutating Master.
+    out1 = rule.merge(
+        master,
+        WorkerSubmission(worker_id=1, base_version=0, local_steps=10, payload_kind="delta", payload=d1, received_at=1.0),
+        spec,
+        master_version=0,
+    )
+    assert out1.accepted and out1.new_state is None and "queued" in out1.reason
+    assert rule.pending_count == 1
+    assert rule.oldest_pending_at == 1.0
+
+    # Second submission triggers quorum merge.
+    out2 = rule.merge(
+        master,
+        WorkerSubmission(worker_id=2, base_version=0, local_steps=10, payload_kind="delta", payload=d2, received_at=2.0),
+        spec,
+        master_version=0,
+    )
+    assert out2.accepted and out2.new_state is not None
+    assert out2.merged_workers == (1, 2)
+    assert out2.merged_steps == 20
+    assert rule.pending_count == 0
+
+    union_rows = {1, 5, 17, 20}
+    untouched = torch.tensor([i for i in range(64) if i not in union_rows], dtype=torch.int64)
+    ns = out2.new_state
+
+    # Untouched rows: bit-for-bit identical in weights, velocity, optimizer, prior_regularizer!
+    assert torch.equal(ns.params["prior.z"][untouched], master.params["prior.z"][untouched])
+    assert torch.equal(rule.velocity["prior.z"][untouched], vel_before[untouched])
+    assert torch.equal(
+        ns.optimizers[0]["state"][prior_pid]["exp_avg"][untouched],
+        master.optimizers[0]["state"][prior_pid]["exp_avg"][untouched],
+    )
+    assert torch.equal(
+        ns.prior_regularizer["row_m"][untouched],
+        master.prior_regularizer["row_m"][untouched],
+    )
+
+    # Row 1 touched ONLY by Worker 1 -> NO dilution from Worker 2: exact delta = +1.75 * 0.5 = +0.875!
+    assert torch.allclose(ns.params["prior.z"][1], master.params["prior.z"][1] + 0.5 * 1.75, atol=1e-6)
+    # Row 20 touched ONLY by Worker 2 -> NO dilution from Worker 1: exact delta = +3.25 * 0.5 = +1.625!
+    assert torch.allclose(ns.params["prior.z"][20], master.params["prior.z"][20] + 0.5 * 3.25, atol=1e-6)
+    # Row 5 touched by BOTH with equal weight -> mean delta = (1.75 + 3.25) / 2 = 2.5 -> +1.25!
+    assert torch.allclose(ns.params["prior.z"][5], master.params["prior.z"][5] + 0.5 * 2.5, atol=1e-6)
+
+
+def test_quorum_diloco_explicit_flush() -> None:
+    spec, base, master, worker, _, _, _ = _build_prior_participation_fixture()
+    d = compute_delta(worker, base, spec)
+    rule = QuorumDiLoCoMergeRule(quorum=3, outer_lr=0.5, outer_momentum=0.5, staleness_decay="constant")
+
+    assert not rule.flush(master, spec, master_version=0).accepted
+    out_q = rule.merge(
+        master,
+        WorkerSubmission(worker_id=1, base_version=0, local_steps=5, payload_kind="delta", payload=d),
+        spec,
+        master_version=0,
+    )
+    assert out_q.accepted and out_q.new_state is None
+    out_f = rule.flush(master, spec, master_version=0)
+    assert out_f.accepted and out_f.new_state is not None
+    assert out_f.merged_workers == (1,)
+    assert rule.pending_count == 0
+
+
+# ==============================================================================
+# 4. Sparse vs Dense Threshold, Unchanged Buffers, Wire Dtypes (bf16 / fp16)
+# ==============================================================================
+
+
+@pytest.mark.parametrize("wire_dtype,torch_dt", [("float32", torch.float32), ("bfloat16", torch.bfloat16), ("float16", torch.float16)])
+def test_wire_dtypes_and_sparse_vs_dense_and_unchanged_buffers(wire_dtype: str, torch_dt: torch.dtype) -> None:
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    trainer = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    base = extract_trainable_state(trainer, spec, include_optimizer=False)
+    cur_sparse = base.clone()
+    cur_sparse.params["prior.z"][:10] += 0.25  # 10 / 64 < 50% -> sparse
+    for k in cur_sparse.params:
+        if k != "prior.z":
+            cur_sparse.params[k] += 0.1
+    # Buffers unchanged -> delta.buffers must skip all constant buffers!
+    delta_sparse = compute_delta(cur_sparse, base, spec, wire_dtype=wire_dtype)
+    assert delta_sparse.wire_dtype == wire_dtype
+    assert "prior.z" in delta_sparse.sparse_delta_params
+    assert "prior.z" not in delta_sparse.delta_params
+    sp_idx, sp_rows = delta_sparse.sparse_delta_params["prior.z"]
+    assert sp_idx.dtype == torch.int64 and sp_idx.numel() == 10
+    assert sp_rows.dtype == torch_dt
+    assert all(t.dtype == torch_dt for t in delta_sparse.delta_params.values())
+    assert delta_sparse.buffers == {}
+    assert delta_sparse.stats["changed_buffer_count"] == 0
+
+    # When >= 50% rows touched (32 / 64), switch to dense delta_params while still recording prior_touched_rows.
+    cur_dense = base.clone()
+    cur_dense.params["prior.z"][:32] += 0.25
+    # Mutate one mutable buffer to confirm only changed buffers are sent.
+    buf_key = next(iter(cur_dense.buffers))
+    cur_dense.buffers[buf_key] = cur_dense.buffers[buf_key] + 1
+    delta_dense = compute_delta(cur_dense, base, spec, wire_dtype=wire_dtype)
+    assert "prior.z" in delta_dense.delta_params
+    assert "prior.z" not in delta_dense.sparse_delta_params
+    assert delta_dense.delta_params["prior.z"].dtype == torch_dt
+    assert delta_dense.prior_touched_rows["prior.z"].numel() == 32
+    assert set(delta_dense.buffers.keys()) == {buf_key}
+
+    # Verify bf16/fp16 bytes are strictly smaller than fp32 bytes.
+    if wire_dtype != "float32":
+        delta_fp32 = compute_delta(cur_dense, base, spec, wire_dtype="float32")
+        assert delta_dense.stats["trainable_bytes"] < delta_fp32.stats["trainable_bytes"]
+
+    # Verify merge works cleanly with reduced-precision wire delta and preserves untouched rows.
+    rule = DeltaSGDMergeRule(outer_lr=0.5, staleness_decay="constant")
+    out = rule.merge(
+        base,
+        WorkerSubmission(worker_id=0, base_version=0, local_steps=5, payload_kind="delta", payload=delta_sparse),
+        spec,
+        master_version=0,
+    )
+    assert out.accepted and out.new_state is not None
+    assert torch.equal(out.new_state.params["prior.z"][10:], base.params["prior.z"][10:])
+    assert torch.allclose(out.new_state.params["prior.z"][:10], base.params["prior.z"][:10] + 0.125, atol=1e-2)
+
+
+# ==============================================================================
+# 5. sync_optimizer_state Modes ("merge", "master", "local")
+# ==============================================================================
+
+
+@pytest.mark.parametrize("opt_mode", ["merge", "master", "local"])
+def test_sync_optimizer_state_modes(opt_mode: str) -> None:
+    cfg = _make_2d_config("particlegan:ka2", num_particles=32, z_dim=4)
+    master_tr = ReferenceTrainer(cfg)
+    worker_tr = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master_tr)
+
+    master_tr.update()
+    worker_tr.update()
+    master_state = extract_trainable_state(master_tr, spec, include_optimizer=True)
+    worker_state = extract_trainable_state(worker_tr, spec, include_optimizer=True)
+
+    # Make worker optimizer state clearly distinct from master.
+    worker_state.optimizers[0]["state"][0]["exp_avg"] = master_state.optimizers[0]["state"][0]["exp_avg"] + 10.0
+    worker_state.params["graph.models.generator.network.nodes.n_n0.weight"] += 0.5
+    delta = compute_delta(worker_state, master_state, spec)
+
+    rule = DeltaSGDMergeRule(outer_lr=0.5, staleness_decay="constant", sync_optimizer_state=opt_mode)
+    out = rule.merge(
+        master_state,
+        WorkerSubmission(worker_id=1, base_version=0, local_steps=5, payload_kind="delta", payload=delta),
+        spec,
+        master_version=0,
+    )
+    assert out.accepted and out.new_state is not None
+    m_exp = master_state.optimizers[0]["state"][0]["exp_avg"]
+    n_exp = out.new_state.optimizers[0]["state"][0]["exp_avg"]
+
+    if opt_mode == "merge":
+        # Blended (0.5 * m + 0.5 * (m + 10) = m + 5)
+        assert torch.allclose(n_exp, m_exp + 5.0, atol=1e-5)
+    else:
+        # "master" and "local" leave Master's optimizer state unmodified!
+        assert torch.equal(n_exp, m_exp)
+
+    # Verify apply_trainable_state behavior on worker for sync_optimizer_mode="local" vs "master"/"merge".
+    worker_local_before = worker_tr.opt_g.state[list(worker_tr.opt_g.param_groups[0]["params"])[0]]["exp_avg"].clone()
+    target_state = master_state.clone()
+    target_state.optimizers[0]["state"][0]["exp_avg"] = worker_local_before + 42.0
+    apply_trainable_state(worker_tr, spec, target_state, sync_optimizer_mode=opt_mode)
+    worker_after = worker_tr.opt_g.state[list(worker_tr.opt_g.param_groups[0]["params"])[0]]["exp_avg"]
+    if opt_mode == "local":
+        assert torch.equal(worker_after, worker_local_before)
+    else:
+        assert torch.allclose(worker_after, worker_local_before + 42.0)
+
+
+# ==============================================================================
+# 6. Finite Guard (NaN / Inf Rejection) & Norm Clipping
+# ==============================================================================
+
+
+@pytest.mark.parametrize("rule_name", ["delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("corrupt_target", ["param", "sparse_prior", "buffer", "optimizer", "prior_regularizer"])
+def test_non_finite_submissions_rejected_without_mutating_master(
+    rule_name: str,
+    bad_value: float,
+    corrupt_target: str,
+) -> None:
+    spec, base, master, worker, _, _, prior_pid = _build_prior_participation_fixture()
+    master_snapshot = master.clone()
+    rule = create_federated_merge_rule(rule_name, outer_lr=0.5, outer_momentum=0.9, quorum=2)
+
+    if rule.payload_kind == "delta":
+        payload = compute_delta(worker, base, spec)
+        if corrupt_target == "param":
+            k = next(iter(payload.delta_params))
+            payload.delta_params[k].view(-1)[0] = bad_value
+        elif corrupt_target == "sparse_prior":
+            idx, rows = payload.sparse_delta_params["prior.z"]
+            rows.view(-1)[0] = bad_value
+            payload.sparse_delta_params["prior.z"] = (idx, rows)
+        elif corrupt_target == "buffer":
+            payload.buffers["graph.dummy_buf"] = torch.tensor([bad_value])
+        elif corrupt_target == "optimizer":
+            payload.optimizers[0]["state"][prior_pid]["exp_avg"][0, 0] = bad_value
+        elif corrupt_target == "prior_regularizer":
+            payload.prior_regularizer["row_m"][0, 0] = bad_value
+    else:
+        payload = worker.clone()
+        payload.prior_touched_rows = compute_touched_prior_rows(worker.params, base.params, spec)
+        if corrupt_target == "param":
+            k = next(k for k in payload.params if k != "prior.z")
+            payload.params[k].view(-1)[0] = bad_value
+        elif corrupt_target == "sparse_prior":
+            payload.params["prior.z"][1, 0] = bad_value
+        elif corrupt_target == "buffer":
+            payload.buffers["graph.dummy_buf"] = torch.tensor([bad_value])
+        elif corrupt_target == "optimizer":
+            payload.optimizers[0]["state"][prior_pid]["exp_avg"][0, 0] = bad_value
+        elif corrupt_target == "prior_regularizer":
+            payload.prior_regularizer["row_m"][0, 0] = bad_value
+
+    ok, _ = validate_payload_finite(payload, spec=spec)
+    assert not ok
+
+    sub = WorkerSubmission(
+        worker_id=9, base_version=0, local_steps=5, payload_kind=rule.payload_kind, payload=payload
+    )
+    outcome = rule.merge(master, sub, spec, master_version=1)
+    assert not outcome.accepted
+    assert outcome.new_state is None
+    assert "non_finite" in outcome.reason
+    assert rule.merges_rejected == 1
+    assert rule.merges_applied == 0
+
+    # Master state and rule internal state (velocity / quorum queue) must be untouched!
+    for k in master.params:
+        assert torch.equal(master.params[k], master_snapshot.params[k])
+    if hasattr(rule, "velocity"):
+        assert rule.velocity == {}
+    if isinstance(rule, QuorumDiLoCoMergeRule):
+        assert rule.pending_count == 0
+
+
+def test_max_delta_norm_clipping() -> None:
+    spec, base, master, worker, _, _, _ = _build_prior_participation_fixture()
+    delta = compute_delta(worker, base, spec)
+    clip_bound = 0.25
+
+    rule = DeltaSGDMergeRule(outer_lr=1.0, staleness_decay="constant", max_delta_norm=clip_bound)
+    out = rule.merge(
+        master,
+        WorkerSubmission(worker_id=0, base_version=0, local_steps=5, payload_kind="delta", payload=delta),
+        spec,
+        master_version=0,
+    )
+    assert out.accepted and out.new_state is not None
+    assert out.delta_norm == pytest.approx(clip_bound, rel=1e-5, abs=1e-5)
+
+    # Actual global L2 parameter movement must equal clip_bound * outer_lr.
+    sq_diff = 0.0
+    for k in master.params:
+        sq_diff += float((out.new_state.params[k] - master.params[k]).double().pow(2).sum().item())
+    assert sq_diff ** 0.5 == pytest.approx(clip_bound, rel=1e-5, abs=1e-5)
+
+
+# ==============================================================================
+# 7. Merge Rule state_dict / load_state_dict Round-Trip, Staleness, Registry
+# ==============================================================================
+
+
+@pytest.mark.parametrize("rule_cls_name", ["delayed_nesterov", "quorum_diloco"])
+def test_state_dict_roundtrip_nesterov_and_quorum_diloco(rule_cls_name: str) -> None:
+    spec, base, master, worker, _, _, _ = _build_prior_participation_fixture()
+    d1 = compute_delta(worker, base, spec)
+
+    rule_a = create_federated_merge_rule(
+        rule_cls_name,
+        outer_lr=0.4,
+        outer_momentum=0.85,
+        staleness_decay="polynomial",
+        staleness_exponent=0.5,
+        quorum=1,
+    )
+    sub1 = WorkerSubmission(worker_id=1, base_version=0, local_steps=10, payload_kind="delta", payload=d1)
+    out1 = rule_a.merge(master, sub1, spec, master_version=1)
+    assert out1.accepted and out1.new_state is not None
+
+    sd = rule_a.state_dict()
+    assert sd["rule"] == rule_cls_name
+    assert sd["merges_applied"] == 1
+    assert "velocity" in sd and "prior.z" in sd["velocity"]
+
+    # Restore into a freshly instantiated rule and confirm identical next step bit-for-bit!
+    rule_b = create_federated_merge_rule(rule_cls_name)
+    rule_b.load_state_dict(copy.deepcopy(sd))
+
+    assert rule_b.outer_lr == rule_a.outer_lr
+    assert rule_b.outer_momentum == rule_a.outer_momentum
+    assert rule_b.merges_applied == 1
+    for k, v in rule_a.velocity.items():
+        assert torch.equal(rule_b.velocity[k], v)
+
+    sub2 = WorkerSubmission(worker_id=2, base_version=1, local_steps=10, payload_kind="delta", payload=d1)
+    out_a = rule_a.merge(out1.new_state, sub2, spec, master_version=2)
+    out_b = rule_b.merge(out1.new_state, sub2, spec, master_version=2)
+    assert out_a.accepted and out_b.accepted
+    for k in out_a.new_state.params:
+        assert torch.equal(out_a.new_state.params[k], out_b.new_state.params[k])
+    for k in rule_a.velocity:
+        assert torch.equal(rule_a.velocity[k], rule_b.velocity[k])
+
+
+def test_staleness_weight_modes_and_validation() -> None:
+    assert staleness_weight(0, "constant") == 1.0
+    assert staleness_weight(10, "constant") == 1.0
+
+    assert staleness_weight(0, "polynomial", exponent=0.5) == pytest.approx(1.0)
+    assert staleness_weight(3, "polynomial", exponent=0.5) == pytest.approx(0.5)
+    assert staleness_weight(8, "polynomial", exponent=0.5) < staleness_weight(3, "polynomial", exponent=0.5)
+
+    assert staleness_weight(0, "hinge", exponent=0.5, hinge=2) == 1.0
+    assert staleness_weight(2, "hinge", exponent=0.5, hinge=2) == 1.0
+    assert staleness_weight(5, "hinge", exponent=0.5, hinge=2) == pytest.approx(0.5)
+
+    with pytest.raises(ValueError):
+        staleness_weight(1, "unknown_mode")
+
+
+def test_pluggable_merge_rule_registry_and_duck_typed_config() -> None:
+    for builtin in ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"):
+        cls = get_federated_merge_rule(builtin)
+        assert issubclass(cls, FederatedMergeRule)
+
+    # Create from duck-typed config object (no import of hypergan.federated.config required).
+    duck_cfg = SimpleNamespace(
+        merge_rule="delayed_nesterov",
+        outer_lr=0.33,
+        outer_momentum=0.75,
+        staleness_decay="hinge",
+        staleness_hinge=4,
+    )
+    rule = create_federated_merge_rule(duck_cfg)
+    assert isinstance(rule, DelayedNesterovMergeRule)
+    assert rule.outer_lr == pytest.approx(0.33)
+    assert rule.outer_momentum == pytest.approx(0.75)
+    assert rule.staleness_decay == "hinge"
+    assert rule.staleness_hinge == 4
+
+    class _CustomTestRule(DeltaSGDMergeRule):
+        name = "_test_custom_rule"
+
+    register_federated_merge_rule("_test_custom_rule", _CustomTestRule)
+    assert get_federated_merge_rule("_test_custom_rule") is _CustomTestRule
+    inst = create_federated_merge_rule("_test_custom_rule", outer_lr=0.2)
+    assert isinstance(inst, _CustomTestRule)
+    assert inst.outer_lr == pytest.approx(0.2)
+
+
+# ==============================================================================
+# 8. merge_nested_state Detailed Invariants (Sketches, Clamps, Master-Only Keys)
+# ==============================================================================
+
+
+def test_merge_nested_state_sketches_clamps_and_master_owned_fields() -> None:
+    master_obj = {
+        "schema": 2,
+        "family": "unified_v18_equil",
+        "step": 50,
+        "calls": 50,
+        "observed_steps": 50,
+        "chord_phase": 0.123,
+        "revival_phase": 0.456,
+        "revivals": 2,
+        "sampled_rows": [None, None],
+        "param_groups": [{"lr": 1e-3, "params": [0]}],
+        "cond_fiber_bank": {"schema": 1, "strata": ["master_stratum"]},
+        "atomic_ledger": {"schema": 2, "row_comp": torch.tensor([0, 1, 2, 3])},
+        "row_valid": torch.tensor([[True, False], [True, True]]),
+        "thermal_scale": 0.8,
+        "_thermal_scale": 0.5,
+        "ema_func_gain": 0.9,
+        "peak_rms_val": 0.4,
+        "prev_flip_sketch": [1.0, 0.0, 0.0],
+        "prev_tensor_sketch": torch.tensor([1.0, 0.0, 0.0]),
+        "per_particle_buf": torch.arange(16, dtype=torch.float32).reshape(4, 4),
+    }
+    worker_obj = {
+        "schema": 999,
+        "family": "other",
+        "step": 999,
+        "calls": 999,
+        "observed_steps": 999,
+        "chord_phase": 0.999,
+        "revival_phase": 0.888,
+        "revivals": 99,
+        "sampled_rows": [[1, 2], None],
+        "param_groups": [{"lr": 9.0, "params": [0]}],
+        "cond_fiber_bank": {"schema": 1, "strata": ["worker_stratum"]},
+        "atomic_ledger": {"schema": 2, "row_comp": torch.tensor([9, 9, 9, 9])},
+        "row_valid": torch.tensor([[False, False], [False, False]]),
+        "thermal_scale": 5.0,  # out of range -> must clamp to <= 1.0
+        "_thermal_scale": -2.0,  # out of range -> must clamp to >= 1e-6
+        "ema_func_gain": -1.0,  # out of range -> must clamp to >= 1e-6
+        "peak_rms_val": -10.0,  # non-negative -> must clamp to >= 0.0
+        "prev_flip_sketch": [0.0, 1.0, 0.0],
+        "prev_tensor_sketch": torch.tensor([0.0, 1.0, 0.0]),
+        "per_particle_buf": torch.full((4, 4), 100.0),
+    }
+
+    merged = merge_nested_state(
+        master_obj,
+        worker_obj,
+        alpha=0.5,
+        prior_touched_idx=torch.tensor([1, 3], dtype=torch.int64),
+        prior_num_particles=4,
+    )
+
+    # Master-owned counters, phases, schemas, discrete ledgers stay exact Master values.
+    for key in (
+        "schema",
+        "family",
+        "step",
+        "calls",
+        "observed_steps",
+        "chord_phase",
+        "revival_phase",
+        "revivals",
+        "sampled_rows",
+        "param_groups",
+        "cond_fiber_bank",
+    ):
+        assert merged[key] == master_obj[key]
+    assert torch.equal(merged["atomic_ledger"]["row_comp"], master_obj["atomic_ledger"]["row_comp"])
+    assert torch.equal(merged["row_valid"], master_obj["row_valid"])
+
+    # Safe range clamps.
+    assert 1e-6 <= merged["thermal_scale"] <= 1.0
+    assert 1e-6 <= merged["_thermal_scale"] <= 1.0
+    assert 1e-6 <= merged["ema_func_gain"] <= 1.0
+    assert merged["peak_rms_val"] >= 0.0
+
+    # Unit-vector re-normalization for both list and Tensor sketches.
+    list_sk = torch.tensor(merged["prev_flip_sketch"], dtype=torch.float64)
+    assert float(list_sk.norm().item()) == pytest.approx(1.0, abs=1e-6)
+    assert float(merged["prev_tensor_sketch"].norm().item()) == pytest.approx(1.0, abs=1e-6)
+
+    # Particle-shaped tensor: rows [0, 2] bit-for-bit identical, rows [1, 3] blended.
+    assert torch.equal(merged["per_particle_buf"][0], master_obj["per_particle_buf"][0])
+    assert torch.equal(merged["per_particle_buf"][2], master_obj["per_particle_buf"][2])
+    assert torch.allclose(merged["per_particle_buf"][1], 0.5 * master_obj["per_particle_buf"][1] + 50.0)
+    assert torch.allclose(merged["per_particle_buf"][3], 0.5 * master_obj["per_particle_buf"][3] + 50.0)
+
+
+# ==============================================================================
+# 9. Adversarial Edge Cases (Step-0 Master, Dim Collision, NaN Sparse Row,
+#    Step Scaling, Base Buffers, weights_only=True Checkpoint Portability)
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        "particlegan:unified_v18",
+        "particlegan",
+        "particlegan:ka2",
+        "particlegan:axiom",
+        "particlegan:empf",
+    ],
+)
+def test_step_zero_master_first_merge_single_and_quorum(defaults: str) -> None:
+    """Step-0 Master (empty optimizer.state / uninitialized records) merges cleanly and trains."""
+    cfg = _make_2d_config(defaults=defaults, num_particles=64, z_dim=4, batch_size=8, seed=19)
+    master = ReferenceTrainer(cfg)
+    worker1 = ReferenceTrainer(cfg)
+    worker2 = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master)
+
+    # Master has NOT stepped yet (step == 0, empty opt.state).
+    base_v0 = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    apply_trainable_state(worker1, spec, base_v0, sync_step=0, sync_optimizer_mode="master", apply_ema=True)
+    apply_trainable_state(worker2, spec, base_v0, sync_step=0, sync_optimizer_mode="master", apply_ema=True)
+
+    worker1.update()
+    worker1.update()
+    worker2.update()
+    worker2.update()
+
+    w1_state = extract_trainable_state(worker1, spec, include_optimizer=True, include_ema=True)
+    w2_state = extract_trainable_state(worker2, spec, include_optimizer=True, include_ema=True)
+    d1 = compute_delta(w1_state, base_v0, spec)
+    d2 = compute_delta(w2_state, base_v0, spec)
+
+    rule = QuorumDiLoCoMergeRule(quorum=2, outer_lr=0.5, outer_momentum=0.9, sync_optimizer_state="merge", ema_mode="merge")
+    o1 = rule.merge(base_v0, WorkerSubmission(1, 0, 2, "delta", d1), spec, master_version=0)
+    assert o1.accepted and o1.new_state is None
+    o2 = rule.merge(base_v0, WorkerSubmission(2, 0, 2, "delta", d2), spec, master_version=0)
+    assert o2.accepted and o2.new_state is not None
+
+    apply_trainable_state(master, spec, o2.new_state, sync_step=4, sync_optimizer_mode="merge", apply_ema=True)
+    assert master.step == 4
+    master.update()
+
+
+def test_hidden_dim_equals_num_particles_does_not_mask_generator_weights() -> None:
+    """When generator hidden width == num_particles (16 == 16), generator exp_avg still blends densely."""
+    cfg = _make_2d_config("particlegan:ka2", num_particles=16, z_dim=4, batch_size=4, seed=23)
+    trainer = ReferenceTrainer(cfg)
+    trainer.update()
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    base = extract_trainable_state(trainer, spec, include_optimizer=True)
+    master = base.clone()
+    worker = base.clone()
+
+    # Param 0 in opt_g is generator first layer weight with shape (16, 4) — same row count as prior.z!
+    assert master.optimizers[0]["state"][0]["exp_avg"].shape == (16, 4)
+    prior_pid = next(iter(spec.optimizer_prior_param_ids[0]))
+    assert prior_pid != 0
+
+    master.optimizers[0]["state"][0]["exp_avg"].fill_(2.0)
+    worker.optimizers[0]["state"][0]["exp_avg"].fill_(6.0)
+    master.optimizers[0]["state"][prior_pid]["exp_avg"].fill_(2.0)
+    worker.optimizers[0]["state"][prior_pid]["exp_avg"].fill_(6.0)
+    worker.params["prior.z"][[1, 3]] += 0.5
+
+    delta = compute_delta(worker, base, spec)
+    rule = DeltaSGDMergeRule(outer_lr=0.5, staleness_decay="constant", sync_optimizer_state="merge")
+    out = rule.merge(master, WorkerSubmission(0, 0, 5, "delta", delta), spec, master_version=0)
+    assert out.accepted and out.new_state is not None
+
+    # Generator weight exp_avg (16, 4) MUST blend across ALL 16 rows -> 0.5 * 2 + 0.5 * 6 = 4.0!
+    assert torch.allclose(out.new_state.optimizers[0]["state"][0]["exp_avg"], torch.full((16, 4), 4.0))
+    # Prior exp_avg (16, 4) MUST blend ONLY on touched rows [1, 3], leaving untouched rows bit-for-bit 2.0!
+    untouched = torch.tensor([i for i in range(16) if i not in (1, 3)], dtype=torch.int64)
+    assert torch.equal(out.new_state.optimizers[0]["state"][prior_pid]["exp_avg"][untouched], torch.full((14, 4), 2.0))
+    assert torch.allclose(out.new_state.optimizers[0]["state"][prior_pid]["exp_avg"][[1, 3]], torch.full((2, 4), 4.0))
+
+
+def test_nan_in_particle_row_captured_by_touched_rows_and_rejected() -> None:
+    """NaN injected into a particle row must be marked touched so sparse delta cannot hide it."""
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    trainer = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    base = extract_trainable_state(trainer, spec, include_optimizer=False)
+    cur = base.clone()
+    cur.params["prior.z"][7, 2] = float("nan")
+
+    touched = compute_touched_prior_rows(cur.params, base.params, spec)
+    assert 7 in touched["prior.z"].tolist()
+
+    delta = compute_delta(cur, base, spec)
+    assert "prior.z" in delta.sparse_delta_params
+    rule = DeltaSGDMergeRule(outer_lr=0.5)
+    out = rule.merge(base, WorkerSubmission(1, 0, 1, "delta", delta), spec, master_version=0)
+    assert not out.accepted and out.new_state is None
+
+
+def test_weight_average_none_touched_rows_leaves_prior_bit_identical() -> None:
+    spec, base, master, worker, _, _, _ = _build_prior_participation_fixture()
+    worker_no_touched = worker.clone()
+    worker_no_touched.prior_touched_rows = None
+    rule = WeightAverageMergeRule(mix_alpha=0.5, staleness_decay="constant")
+    out = rule.merge(
+        master,
+        WorkerSubmission(1, 0, 10, "weights", worker_no_touched),
+        spec,
+        master_version=1,
+    )
+    assert out.accepted and out.new_state is not None
+    assert torch.equal(out.new_state.params["prior.z"], master.params["prior.z"])
+
+
+def test_extract_trainable_state_base_buffers_skips_unchanged() -> None:
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4)
+    trainer = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    full = extract_trainable_state(trainer, spec, include_optimizer=False)
+    assert len(full.buffers) > 0
+    filtered_same = extract_trainable_state(trainer, spec, base_buffers=full.buffers, include_optimizer=False)
+    assert filtered_same.buffers == {}
+
+    with torch.no_grad():
+        trainer.prior.moment_tether_mean.add_(1.0)
+    filtered_diff = extract_trainable_state(trainer, spec, base_buffers=full.buffers, include_optimizer=False)
+    assert set(filtered_diff.buffers.keys()) == {"prior.moment_tether_mean"}
+
+
+def test_step_scale_deltas_and_weights_only_checkpoint_portability(tmp_path) -> None:
+    spec, base, master, worker, _, _, _ = _build_prior_participation_fixture()
+    delta = compute_delta(worker, base, spec)
+
+    rule_scaled = DeltaSGDMergeRule(
+        outer_lr=0.8, staleness_decay="constant", step_scale_deltas=True, sync_every_steps=100
+    )
+    rule_unscaled = DeltaSGDMergeRule(
+        outer_lr=0.8, staleness_decay="constant", step_scale_deltas=False, sync_every_steps=100
+    )
+    sub = WorkerSubmission(1, 0, 25, "delta", delta)
+    o_scaled = rule_scaled.merge(master, sub, spec, master_version=0)
+    o_unscaled = rule_unscaled.merge(master, sub, spec, master_version=0)
+    assert o_scaled.effective_scale == pytest.approx(0.2)
+    assert o_unscaled.effective_scale == pytest.approx(0.8)
+
+    # Verify torch.save / torch.load(weights_only=True) portability for merge rule state_dict.
+    nesterov = DelayedNesterovMergeRule(outer_lr=0.5, outer_momentum=0.9)
+    nesterov.merge(master, sub, spec, master_version=0)
+    ckpt_path = tmp_path / "merge_rule_state.pt"
+    torch.save(nesterov.state_dict(), ckpt_path)
+    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    restored = DelayedNesterovMergeRule()
+    restored.load_state_dict(loaded)
+    assert torch.equal(restored.velocity["prior.z"], nesterov.velocity["prior.z"])
+

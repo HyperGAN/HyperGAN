@@ -618,7 +618,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "warmup_steps": {
                     "type": "integer",
-                    "description": "Number of initial local training steps per island before its first federated synchronization (>= 0).",
+                    "description": "Number of initial master-only training steps (>= 0) executed before publishing active state so worker islands begin syncing.",
                     "default": _FED_DEFAULTS.warmup_steps,
                 },
                 "sync_every_steps": {
@@ -633,7 +633,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "cooldown_steps": {
                     "type": "integer",
-                    "description": "Number of final local-only refinement steps (>= 0) after federated merging completes.",
+                    "description": "Number of final master-only refinement steps (>= 0) executed after federated merging completes.",
                     "default": _FED_DEFAULTS.cooldown_steps,
                 },
                 "stop_on": {

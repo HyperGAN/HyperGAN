@@ -367,11 +367,13 @@ def test_resolve_federated_config_token_env_and_cli_overrides(monkeypatch):
     assert overridden.token == "cli-token"
     assert overridden.sync_every_steps == 50
 
-    # Empty env var is treated as absent
-    monkeypatch.setenv("HYPERGAN_FED_TOKEN", "")
-    no_token = resolve_federated_config({"role": "master"})
-    assert no_token is not None
-    assert no_token.token is None
+    # Empty and whitespace-only env vars are treated as absent (consistent with explicit token validation)
+    for blank_env in ("", "   ", "\t\n"):
+        monkeypatch.setenv("HYPERGAN_FED_TOKEN", blank_env)
+        no_token = resolve_federated_config({"role": "master"})
+        assert no_token is not None
+        assert no_token.token is None
+        assert validate_federated_table(no_token.to_dict())["token"] is None
 
     # CLI-only enablement from raw=None
     cli_only = resolve_federated_config(
@@ -710,6 +712,8 @@ def test_schema_info_federated_section_and_cli(capsys):
     # Every field has a clear description
     for field_name, meta in fields_doc.items():
         assert isinstance(meta.get("description"), str) and meta["description"].strip(), field_name
+    assert "master-only" in fields_doc["warmup_steps"]["description"]
+    assert "master-only" in fields_doc["cooldown_steps"]["description"]
 
     # CLI integration: `hypergan schema --section federated --json`
     from hypergan.cli import main

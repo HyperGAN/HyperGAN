@@ -554,7 +554,7 @@ def resolve_federated_config(
     token = validated["token"]
     if token is None:
         env_token = os.environ.get(DEFAULT_TOKEN_ENV)
-        if env_token:
+        if env_token and env_token.strip():
             token = env_token
 
     return FederatedConfig(

@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Fix false-positive `FatalExecutionError` in `main_guard.py` when a running guarded script or `cli.py` is edited on disk (`main_guard.py`, `tests/foundation/test_main_guard.py`).**
+  - Exempted HyperGAN's own guarded CLI entrypoint (`__spec__.name == 'hypergan.cli'`, alongside `.__main__`) and cached parsed `if __name__ == "__main__":` line ranges per live `<module>` code object in a `WeakKeyDictionary`, preventing mid-run edits that shift line numbers on disk from breaking subsequent preview or interval evaluation main-guard checks while keeping unguarded script detection intact.
+
 - Training captures an initial EMA sample at step 0, including with `--no-previews`. Periodic samples default to about one per five seconds of training. Set `--preview-every N` for a fixed step interval or `--preview-every auto` to restore automatic sampling. When a sample or scalar metric coincides with an interval evaluation, its result is published before the evaluation takes its snapshot.
 
 - **Add opt-in `--allow-dependency-change` flag to `hypergan resume` / `hg.resume` (`checkpoint_compatibility.py`, `single_execution.py`, `distributed_checkpoints.py`, `replicated_worker.py`, `replicated_execution.py`, `run_controller.py`, `training.py`, `execution.py`, `api.py`, `cli.py`).**

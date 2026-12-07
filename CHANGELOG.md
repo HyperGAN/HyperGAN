@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- The sample history slider keeps its focus and responds to an ongoing drag or arrow-key navigation when new samples arrive.
+
 - **Add frozen DINOv3 ViT-S/16 + zero-norm 2D-RoPE Transformer critic example (`examples/cifar10-pure-transformer-dinov3-nonorm.toml`).**
   - Pairs the exact knob-driven `10.90M` pure zero-norm 2D-RoPE Transformer generator (`5` blocks @ `8×8×384` + `2` blocks @ `16×16×128`) with a frozen `21.60M` DINOv3 ViT-S/16 `multidepth` backbone (`blocks 2, 5, 8, 11` + `8×8` patch mean RGB) topped by a simple knob-driven `5.05M` (`3`-block, `dim=384`, `heads=6`) zero-norm 2D-RoPE Transformer head (`pool_tokens(mean) → linear(1)`), running in `float32` (TF32) to preserve exact `fwAD` R1 gradients through the frozen ViT backbone (`ema = 0.995`, `batch_size = 64`).
 

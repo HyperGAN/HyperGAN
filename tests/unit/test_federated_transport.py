@@ -2018,8 +2018,8 @@ def test_preemption_final_flush_want_state_false_and_quarantine() -> None:
                 session_id=r2.session_id,
                 coordinator_epoch=r2.coordinator_epoch,
             )
-        # HEARTBEAT for quarantined worker returns re_register_required
-        with pytest.raises(ReRegisterRequiredError):
+        # HEARTBEAT for quarantined worker returns quarantined (never re_register_required, preventing bypass)
+        with pytest.raises(WorkerQuarantinedError, match="repeated_mad_outlier"):
             client.heartbeat(
                 r2.worker_id,
                 session_id=r2.session_id,

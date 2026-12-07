@@ -678,8 +678,10 @@ class FederatedMasterExecution:
             if int(outcome.batch_normalized_steps) > 0
             else int(outcome.merged_steps)
         )
+        trimmed_idx_set = set(outcome.trimmed_indices)
+        merged_count = sum(1 for i in range(len(batch)) if i not in trimmed_idx_set)
         self._federated_merged_steps += credited_steps
-        self._syncs_applied += len(batch)
+        self._syncs_applied += merged_count
         if outcome.staleness_values:
             self._last_staleness = float(sum(outcome.staleness_values) / len(outcome.staleness_values))
         if math.isfinite(float(outcome.delta_norm)):
@@ -695,6 +697,7 @@ class FederatedMasterExecution:
         )
 
         workers_map = self._coordinator.workers
+        merged_pos = 0
         for idx, pending in enumerate(batch):
             norm_pair = batch_norms.get(id(pending)) if batch_norms is not None else None
             if norm_pair is not None:
@@ -702,19 +705,55 @@ class FederatedMasterExecution:
             else:
                 c_norms = dict(outcome.component_delta_norms)
                 p_delta_norm = float(outcome.delta_norm)
+            w_rec = workers_map.get(pending.worker_id)
+            if idx in trimmed_idx_set:
+                # Trimmed outlier: do NOT feed into guard MAD baseline or clear strikes,
+                # and do NOT consume an entry from outcome.staleness_values.
+                tau_trimmed = max(0, (self._master_version - 1) - int(pending.base_version))
+                self._syncs_rejected += 1
+                self._coordinator.record_worker_sync_metrics(
+                    pending.worker_id,
+                    staleness=tau_trimmed,
+                    delta_norm=p_delta_norm,
+                    rejected=True,
+                )
+                self._record_swarm_event(
+                    "sync_rejected",
+                    master_step=master_step,
+                    worker_id=pending.worker_id,
+                    worker_label=w_rec.label if w_rec is not None else None,
+                    gpu_name=w_rec.gpu_name if w_rec is not None else None,
+                    gpu_count=w_rec.gpu_count if w_rec is not None else None,
+                    staleness=tau_trimmed,
+                    local_steps=pending.local_steps,
+                    delta_norm=p_delta_norm,
+                    effective_scale=0.0,
+                    rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
+                    reason="trimmed_mean",
+                )
+                self._coordinator.complete_sync(
+                    pending,
+                    merge_status="rejected:trimmed_mean",
+                    master_version=self._master_version,
+                    master_step=master_step,
+                    effective_steps=eff_steps,
+                    reply_state_payload=reply_wire,
+                )
+                continue
+
             self._guard.record_accepted(c_norms, pending.local_steps, worker_id=pending.worker_id)
             tau_i = (
-                int(outcome.staleness_values[idx])
-                if idx < len(outcome.staleness_values)
+                int(outcome.staleness_values[merged_pos])
+                if merged_pos < len(outcome.staleness_values)
                 else int(round(self._last_staleness))
             )
+            merged_pos += 1
             self._coordinator.record_worker_sync_metrics(
                 pending.worker_id,
                 staleness=tau_i,
                 delta_norm=p_delta_norm,
                 rejected=False,
             )
-            w_rec = workers_map.get(pending.worker_id)
             self._record_swarm_event(
                 "sync_merged",
                 master_step=master_step,

@@ -29,7 +29,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import functools
 import math
+import threading
 from typing import Any
 
 COMPONENT_GROUPS: tuple[str, ...] = ("generator", "critic", "prior", "other")
@@ -161,6 +163,17 @@ class _WorkerGuardState:
         )
 
 
+def _locked(fn: Any) -> Any:
+    """Acquire ``self._lock`` (RLock) around ``SwarmSubmissionGuard`` public methods."""
+
+    @functools.wraps(fn)
+    def _wrapper(self: "SwarmSubmissionGuard", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return _wrapper
+
+
 class SwarmSubmissionGuard:
     """Byzantine / flaky-GPU outlier guard, GP spike gate, and worker strike tracker."""
 
@@ -197,6 +210,7 @@ class SwarmSubmissionGuard:
         if not math.isfinite(self.eps) or self.eps <= 0.0:
             raise ValueError("eps must be a finite float > 0.0")
 
+        self._lock = threading.RLock()
         self._windows: dict[str, deque[float]] = {}
         self._master_windows: dict[str, deque[float]] = {}
         self._workers: dict[int, _WorkerGuardState] = {}
@@ -279,6 +293,7 @@ class SwarmSubmissionGuard:
     # Stage 1: Pre-unpack round_metrics gate
     # ------------------------------------------------------------------
 
+    @_locked
     def observe_master_gp(self, gp_value: float, *, decay: float = 0.9) -> None:
         """Optionally track Master's own exponential moving average gradient penalty."""
         if isinstance(gp_value, bool) or not isinstance(gp_value, (int, float)):
@@ -292,6 +307,7 @@ class SwarmSubmissionGuard:
             d = max(0.0, min(0.9999, float(decay)))
             self._master_ema_gp = d * self._master_ema_gp + (1.0 - d) * val
 
+    @_locked
     def check_round_metrics(
         self,
         worker_id: int,
@@ -388,6 +404,7 @@ class SwarmSubmissionGuard:
     # Stage 2: Per-component step-normalized rolling MAD outlier guard
     # ------------------------------------------------------------------
 
+    @_locked
     def observe_master_baseline(
         self,
         component_norms: Mapping[str, float],
@@ -406,6 +423,7 @@ class SwarmSubmissionGuard:
                 self._master_windows[comp] = win
             win.append(math.log(val + self.eps))
 
+    @_locked
     def check_delta_norms(
         self,
         worker_id: int,
@@ -508,6 +526,7 @@ class SwarmSubmissionGuard:
             details={"z_scores": comp_z_scores},
         )
 
+    @_locked
     def record_accepted(
         self,
         component_norms: Mapping[str, float],
@@ -535,6 +554,7 @@ class SwarmSubmissionGuard:
     # Stage 3: Per-worker strike counter, probation & auto-quarantine
     # ------------------------------------------------------------------
 
+    @_locked
     def record_rejection(self, worker_id: int, reason: str) -> StrikeResult:
         """Record a rejected submission for ``worker_id``, updating probation & quarantine."""
         wid = int(worker_id)
@@ -568,6 +588,7 @@ class SwarmSubmissionGuard:
             trust_weight=self.trust_weight(wid),
         )
 
+    @_locked
     def record_acceptance(self, worker_id: int) -> None:
         """Record an accepted submission for ``worker_id``, decaying probation."""
         wid = int(worker_id)
@@ -577,6 +598,7 @@ class SwarmSubmissionGuard:
         if st.probation_remaining > 0:
             st.probation_remaining -= 1
 
+    @_locked
     def trust_weight(self, worker_id: int) -> float:
         """Return effective trust weight in ``[0.0, 1.0]`` for ``worker_id``."""
         st = self._workers.get(int(worker_id))
@@ -588,11 +610,13 @@ class SwarmSubmissionGuard:
             return float(self.probation_trust_weight)
         return 1.0
 
+    @_locked
     def is_quarantined(self, worker_id: int) -> bool:
         """Return whether ``worker_id`` has been auto-quarantined."""
         st = self._workers.get(int(worker_id))
         return bool(st.quarantined) if st is not None else False
 
+    @_locked
     def worker_state(self, worker_id: int) -> dict[str, Any]:
         """Return a JSON-serializable summary of strike/probation state for ``worker_id``."""
         wid = int(worker_id)
@@ -618,6 +642,7 @@ class SwarmSubmissionGuard:
     # Stage 4: Observability snapshot & portable checkpoint state_dict
     # ------------------------------------------------------------------
 
+    @_locked
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of MAD thresholds and quarantined workers."""
         all_stats = self._component_stats("all")
@@ -690,6 +715,7 @@ class SwarmSubmissionGuard:
             "workers": {wid: self.worker_state(wid) for wid in sorted(self._workers.keys())},
         }
 
+    @_locked
     def state_dict(self) -> dict[str, Any]:
         """Serialize guard state into pure Python primitives (JSON / weights_only=True safe)."""
         return {
@@ -711,6 +737,7 @@ class SwarmSubmissionGuard:
             "workers": {str(wid): st.to_dict() for wid, st in self._workers.items()},
         }
 
+    @_locked
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore guard state from a dict produced by ``state_dict()``."""
         if "outlier_mad_sigma" in state:

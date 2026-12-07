@@ -101,6 +101,8 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
 _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "unified_v18_equil",
     "unified_v18",
+    "unified_v17_equil",
+    "unified_v17",
     "regularizer",
     "ema_func_gain",
     "_ema_func_gain",

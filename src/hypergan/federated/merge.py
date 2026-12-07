@@ -78,6 +78,8 @@ class MergeOutcome:
     component_delta_norms: dict[str, float] = field(default_factory=dict)
     batch_normalized_steps: int = 0
     soft_clipped: bool = False
+    trimmed_indices: tuple[int, ...] = ()
+    trimmed_workers: tuple[int, ...] = ()
 
 
 def staleness_weight(
@@ -1625,6 +1627,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         master_step: int | None = None,
     ) -> MergeOutcome:
         raw_batch = list(self._pending)
+        trimmed_indices: tuple[int, ...] = ()
+        trimmed_workers: tuple[int, ...] = ()
         if self.quorum_aggregator == "trimmed_mean" and len(raw_batch) >= 3:
             sub_norms: list[float] = []
             for sub in raw_batch:
@@ -1632,6 +1636,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 g_norm = math.sqrt(sum(v * v for v in c_norms.values())) * float(sub.soft_clip_scale)
                 sub_norms.append(g_norm)
             drop_idx = max(range(len(raw_batch)), key=lambda idx: sub_norms[idx])
+            trimmed_indices = (drop_idx,)
+            trimmed_workers = (int(raw_batch[drop_idx].worker_id),)
             batch = [sub for idx, sub in enumerate(raw_batch) if idx != drop_idx]
         else:
             batch = raw_batch
@@ -1976,6 +1982,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 for s in batch
             ),
             soft_clipped=any(float(s.soft_clip_scale) < 1.0 for s in batch),
+            trimmed_indices=trimmed_indices,
+            trimmed_workers=trimmed_workers,
         )
 
     def state_dict(self) -> dict[str, Any]:

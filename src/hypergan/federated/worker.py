@@ -55,8 +55,65 @@ _BUILTIN_COMPONENT_FACTORIES: frozenset[str] = frozenset({"hndl", "mlp", "linear
 _BUILTIN_OBJECTIVE_FACTORIES: frozenset[str] = frozenset({"mse", "l1"})
 _BUILTIN_DATA_FACTORIES: frozenset[str] = frozenset({"gaussian_grid", "paired_linear", "image_folder"})
 
+# Explicit safe built-in HyperGAN (module, symbol) allowlists for trust_remote_config=False.
+# Never allow wildcard module attributes, dotted attribute chains (e.g. `subprocess.run`),
+# or wrapper factories that perform dynamic `import_object(...)` (`item_data`, `plugin_functions`).
+_TRUSTED_DATA_SYMBOLS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("hypergan.data", "GaussianGrid"),
+        ("hypergan.data", "ImageFolder"),
+        ("hypergan.recipes", "GaussianGrid"),
+        ("hypergan.recipes", "PairedLinear"),
+        ("hypergan.image_data", "CIFAR10Data"),
+        ("hypergan.colorization_data", "ColorizationData"),
+        ("hypergan.color_words", "ColorWords"),
+    }
+)
+_TRUSTED_COMPONENT_SYMBOLS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("hypergan.recipes", "MLP"),
+        ("hypergan.recipes", "Identity"),
+        ("hypergan.recipes", "linear"),
+        ("hypergan.color_words", "ColorGenerator"),
+        ("hypergan.color_words", "ImageCritic"),
+        ("hypergan.color_words", "ImageEncoder"),
+        ("hypergan.color_words", "JointCritic"),
+        ("hypergan.color_words", "TextCritic"),
+        ("hypergan.color_words", "TextEncoder"),
+        ("hypergan.color_words", "ZEmbedding"),
+        ("hypergan.image_components", "CIFARDiscriminator"),
+        ("hypergan.image_components", "CIFARGenerator"),
+        ("hypergan.image_components", "CIFARRoutingEncoder"),
+        ("hypergan.image_components", "SAGANAttention"),
+        ("hypergan.colorization_components", "ColorizationGenerator"),
+        ("hypergan.colorization_components", "DCGANDiscriminator256"),
+        ("hypergan.colorization_components", "GrayscaleImage"),
+        ("hypergan.colorization_components", "GrayscaleRoutingEncoder"),
+        ("hypergan.autoencoder_components", "ParticleAEEncoder256"),
+    }
+)
+_TRUSTED_OBJECTIVE_SYMBOLS: frozenset[tuple[str, str]] = frozenset()
+_TRUSTED_METRIC_SYMBOLS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("hypergan.image_metrics", "InceptionFID"),
+        ("hypergan.image_metrics", "InceptionSuite"),
+        ("hypergan.image_metrics", "DINOv2FD"),
+        ("hypergan.image_metrics", "DINOv2Suite"),
+        ("hypergan.colorization_metrics", "ChromaDistributionDistance"),
+        ("hypergan.colorization_metrics", "GrayscaleStructureDistance"),
+        ("hypergan.colorization_metrics", "RepeatedConditionChromaDiversity"),
+        ("hypergan.colorization_metrics", "SampleDiversityRatio"),
+        ("hypergan.color_words", "color_word_metrics"),
+    }
+)
+_TRUST_HINT = "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
 
-def _is_trusted_factory(factory: Any, builtins: frozenset[str]) -> bool:
+
+def _is_trusted_factory(
+    factory: Any,
+    builtins: frozenset[str],
+    allowed_symbols: frozenset[tuple[str, str]] = frozenset(),
+) -> bool:
     if not isinstance(factory, str) or not factory:
         return False
     if factory in builtins:
@@ -66,13 +123,116 @@ def _is_trusted_factory(factory: Any, builtins: frozenset[str]) -> bool:
     mod_name, sep, attr_name = factory.partition(":")
     if not sep or ":" in attr_name or not mod_name or not attr_name:
         return False
-    if mod_name != "hypergan" and not mod_name.startswith("hypergan."):
+    # Disallow dotted attribute chains (blocks `hypergan.<mod>:subprocess.run` gadgets).
+    if "." in attr_name or not attr_name.isidentifier():
         return False
     if not all(part.isidentifier() for part in mod_name.split(".")):
         return False
-    if not all(part.isidentifier() for part in attr_name.split(".")):
-        return False
-    return True
+    return (mod_name, attr_name) in allowed_symbols
+
+
+def _validate_data_table(data_tbl: Any, location: str, *, trust_remote_config: bool) -> None:
+    if not isinstance(data_tbl, Mapping):
+        raise ValueError(f"Remote contract config is missing a valid {location!r} table")
+    if trust_remote_config:
+        return
+    if "dataset" in data_tbl and data_tbl["dataset"] is not None:
+        raise ValueError(
+            f"Remote contract uses untrusted {location}.dataset {data_tbl['dataset']!r}; {_TRUST_HINT}"
+        )
+    data_factory = data_tbl.get("factory")
+    if not _is_trusted_factory(data_factory, _BUILTIN_DATA_FACTORIES, _TRUSTED_DATA_SYMBOLS):
+        raise ValueError(
+            f"Remote contract uses untrusted {location}.factory {data_factory!r}; {_TRUST_HINT}"
+        )
+    args = data_tbl.get("args")
+    if isinstance(args, Mapping):
+        for dangerous_key in ("dataset", "fn", "factory"):
+            if dangerous_key in args and args[dangerous_key] is not None:
+                raise ValueError(
+                    f"Remote contract uses untrusted {location}.args.{dangerous_key} {args[dangerous_key]!r}; "
+                    f"{_TRUST_HINT}"
+                )
+
+
+def _validate_component_mapping(
+    comp_map: Mapping[str, Any],
+    section: str,
+    *,
+    trust_remote_config: bool,
+) -> None:
+    for comp_name, comp_spec in comp_map.items():
+        if not isinstance(comp_spec, Mapping):
+            raise ValueError(f"Remote contract {section}.{comp_name} must be a mapping")
+        if trust_remote_config:
+            continue
+        if "file" in comp_spec and comp_spec["file"] is not None:
+            raise ValueError(
+                f"Remote contract uses local file reference {section}.{comp_name}.file {comp_spec['file']!r}; "
+                f"{_TRUST_HINT}"
+            )
+        comp_factory = (
+            "reuse"
+            if "reuse" in comp_spec and "factory" not in comp_spec
+            else comp_spec.get("factory")
+        )
+        if not _is_trusted_factory(
+            comp_factory,
+            _BUILTIN_COMPONENT_FACTORIES,
+            _TRUSTED_COMPONENT_SYMBOLS,
+        ):
+            raise ValueError(
+                f"Remote contract uses untrusted {section}.{comp_name}.factory {comp_factory!r}; {_TRUST_HINT}"
+            )
+        args = comp_spec.get("args")
+        if isinstance(args, Mapping):
+            if "file" in args and args["file"] is not None:
+                raise ValueError(
+                    f"Remote contract uses local file reference {section}.{comp_name}.args.file {args['file']!r}; "
+                    f"{_TRUST_HINT}"
+                )
+            if "pretrained_providers" in args and args["pretrained_providers"]:
+                raise ValueError(
+                    f"Remote contract uses untrusted {section}.{comp_name}.args.pretrained_providers; {_TRUST_HINT}"
+                )
+            if "source_path" in args and args["source_path"] is not None:
+                raise ValueError(
+                    f"Remote contract uses untrusted local code path {section}.{comp_name}.args.source_path; "
+                    f"{_TRUST_HINT}"
+                )
+            for dangerous_key in ("fn", "factory"):
+                if dangerous_key in args and args[dangerous_key] is not None:
+                    raise ValueError(
+                        f"Remote contract uses untrusted {section}.{comp_name}.args.{dangerous_key}; {_TRUST_HINT}"
+                    )
+
+
+def _validate_custom_metric_spec(name: str, spec: Any, location: str, *, trust_remote_config: bool) -> None:
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"Remote contract {location}.{name} must be a mapping")
+    if trust_remote_config:
+        return
+    if "fn" in spec and spec["fn"] is not None:
+        raise ValueError(
+            f"Remote contract uses untrusted {location}.{name}.fn {spec['fn']!r}; {_TRUST_HINT}"
+        )
+    m_factory = spec.get("factory")
+    if not _is_trusted_factory(m_factory, frozenset(), _TRUSTED_METRIC_SYMBOLS):
+        raise ValueError(
+            f"Remote contract uses untrusted {location}.{name}.factory {m_factory!r}; {_TRUST_HINT}"
+        )
+    args = spec.get("args")
+    if isinstance(args, Mapping):
+        for dangerous_key in ("fn", "factory", "dataset"):
+            if dangerous_key in args and args[dangerous_key] is not None:
+                raise ValueError(
+                    f"Remote contract uses untrusted {location}.{name}.args.{dangerous_key}; {_TRUST_HINT}"
+                )
+    eval_tbl = spec.get("evaluation")
+    if isinstance(eval_tbl, Mapping) and "data" in eval_tbl and eval_tbl["data"] is not None:
+        _validate_data_table(eval_tbl["data"], f"{location}.{name}.evaluation.data", trust_remote_config=False)
+    if "data" in spec and spec["data"] is not None:
+        _validate_data_table(spec["data"], f"{location}.{name}.data", trust_remote_config=False)
 
 
 def validate_remote_contract_config(
@@ -82,36 +242,34 @@ def validate_remote_contract_config(
 ) -> dict[str, Any]:
     """Validate a contract config fetched from a Master coordinator before running locally.
 
-    Allows HyperGAN's builtin component/objective/data IDs and ``hypergan.*`` trusted
-    builtins by default. Rejects arbitrary ``module:object`` factory paths unless
-    ``trust_remote_config=True`` is explicitly passed.
+    Allows HyperGAN's builtin component/objective/data IDs and an explicit allowlist of
+    safe built-in HyperGAN ``module:Symbol`` factories by default. Rejects arbitrary
+    ``module:object`` paths, dotted attribute chains, dynamic wrapper factories
+    (``ItemData``, ``FunctionLoss``, ``ScalarFunction``, ``SnapshotFunction``), and
+    local file/code-load arguments (``args.file``, ``args.pretrained_providers``,
+    ``args.source_path``) unless ``trust_remote_config=True`` is explicitly passed.
     """
     if not isinstance(config, Mapping):
         raise ValueError(f"Remote contract config must be a mapping, got {type(config).__name__}")
     copied = copy.deepcopy(dict(config))
 
-    data_tbl = copied.get("data")
-    if not isinstance(data_tbl, Mapping):
-        raise ValueError("Remote contract config is missing a valid 'data' table")
-    data_factory = data_tbl.get("factory")
-    if not trust_remote_config and not _is_trusted_factory(data_factory, _BUILTIN_DATA_FACTORIES):
-        raise ValueError(
-            f"Remote contract uses untrusted data.factory {data_factory!r}; "
-            "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
-        )
+    _validate_data_table(copied.get("data"), "data", trust_remote_config=trust_remote_config)
 
     components = copied.get("components")
     if not isinstance(components, Mapping) or not components:
         raise ValueError("Remote contract config is missing a valid 'components' table")
-    for comp_name, comp_spec in components.items():
-        if not isinstance(comp_spec, Mapping):
-            raise ValueError(f"Remote contract components.{comp_name} must be a mapping")
-        comp_factory = "reuse" if "reuse" in comp_spec and "factory" not in comp_spec else comp_spec.get("factory")
-        if not trust_remote_config and not _is_trusted_factory(comp_factory, _BUILTIN_COMPONENT_FACTORIES):
-            raise ValueError(
-                f"Remote contract uses untrusted components.{comp_name}.factory {comp_factory!r}; "
-                "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
-            )
+    _validate_component_mapping(components, "components", trust_remote_config=trust_remote_config)
+
+    networks = copied.get("networks")
+    if isinstance(networks, Mapping):
+        _validate_component_mapping(networks, "networks", trust_remote_config=trust_remote_config)
+
+    if not trust_remote_config:
+        for top_file_key in ("network_files", "model_file"):
+            if copied.get(top_file_key):
+                raise ValueError(
+                    f"Remote contract uses local file reference {top_file_key!r}; {_TRUST_HINT}"
+                )
 
     objectives = copied.get("objectives", ())
     if objectives is not None:
@@ -120,12 +278,77 @@ def validate_remote_contract_config(
         for idx, obj_spec in enumerate(objectives):
             if not isinstance(obj_spec, Mapping):
                 raise ValueError(f"Remote contract objectives[{idx}] must be a mapping")
-            obj_factory = obj_spec.get("factory")
-            if not trust_remote_config and not _is_trusted_factory(obj_factory, _BUILTIN_OBJECTIVE_FACTORIES):
+            if trust_remote_config:
+                continue
+            if "fn" in obj_spec and obj_spec["fn"] is not None:
                 raise ValueError(
-                    f"Remote contract uses untrusted objectives[{idx}].factory {obj_factory!r}; "
-                    "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+                    f"Remote contract uses untrusted objectives[{idx}].fn {obj_spec['fn']!r}; {_TRUST_HINT}"
                 )
+            obj_factory = obj_spec.get("factory")
+            if not _is_trusted_factory(
+                obj_factory,
+                _BUILTIN_OBJECTIVE_FACTORIES,
+                _TRUSTED_OBJECTIVE_SYMBOLS,
+            ):
+                raise ValueError(
+                    f"Remote contract uses untrusted objectives[{idx}].factory {obj_factory!r}; {_TRUST_HINT}"
+                )
+            obj_args = obj_spec.get("args")
+            if isinstance(obj_args, Mapping):
+                for dangerous_key in ("fn", "factory"):
+                    if dangerous_key in obj_args and obj_args[dangerous_key] is not None:
+                        raise ValueError(
+                            f"Remote contract uses untrusted objectives[{idx}].args.{dangerous_key}; {_TRUST_HINT}"
+                        )
+
+    losses = copied.get("losses")
+    if not trust_remote_config and isinstance(losses, (list, tuple)):
+        for idx, loss_spec in enumerate(losses):
+            if not isinstance(loss_spec, Mapping):
+                continue
+            loss_ref = loss_spec.get("fn") if loss_spec.get("fn") is not None else loss_spec.get("factory")
+            if loss_ref is not None and not _is_trusted_factory(
+                loss_ref,
+                _BUILTIN_OBJECTIVE_FACTORIES,
+                _TRUSTED_OBJECTIVE_SYMBOLS,
+            ):
+                raise ValueError(
+                    f"Remote contract uses untrusted losses[{idx}] {loss_ref!r}; {_TRUST_HINT}"
+                )
+
+    metrics_tbl = copied.get("metrics")
+    if isinstance(metrics_tbl, Mapping):
+        custom_metrics = metrics_tbl.get("custom")
+        if custom_metrics is not None:
+            if not isinstance(custom_metrics, Mapping):
+                raise ValueError("Remote contract metrics.custom must be a mapping")
+            for m_name, m_spec in custom_metrics.items():
+                _validate_custom_metric_spec(
+                    str(m_name),
+                    m_spec,
+                    "metrics.custom",
+                    trust_remote_config=trust_remote_config,
+                )
+        if not trust_remote_config:
+            # Also catch authoring-format `[metrics.<id>]` entries with `fn` / `factory`.
+            for m_key, m_val in metrics_tbl.items():
+                if m_key != "custom" and isinstance(m_val, Mapping) and ("factory" in m_val or "fn" in m_val):
+                    _validate_custom_metric_spec(
+                        str(m_key),
+                        m_val,
+                        "metrics",
+                        trust_remote_config=False,
+                    )
+
+    evaluations = copied.get("evaluations")
+    if isinstance(evaluations, Mapping):
+        for ev_name, ev_spec in evaluations.items():
+            _validate_custom_metric_spec(
+                str(ev_name),
+                ev_spec,
+                "evaluations",
+                trust_remote_config=trust_remote_config,
+            )
 
     samplers = copied.get("samplers")
     if isinstance(samplers, Mapping):
@@ -133,10 +356,9 @@ def validate_remote_contract_config(
             if not isinstance(s_spec, Mapping):
                 continue
             s_factory = s_spec.get("fn") or s_spec.get("factory")
-            if s_factory is not None and not trust_remote_config and not _is_trusted_factory(s_factory, frozenset()):
+            if s_factory is not None and not trust_remote_config:
                 raise ValueError(
-                    f"Remote contract uses untrusted samplers.{s_name} factory {s_factory!r}; "
-                    "pass trust_remote_config=True (--trust-remote-config) only if you trust the master operator"
+                    f"Remote contract uses untrusted samplers.{s_name} factory {s_factory!r}; {_TRUST_HINT}"
                 )
 
     return copied
@@ -324,10 +546,14 @@ class _WorkerHeartbeatThread:
                     timeout=min(5.0, max(1.0, interval)),
                 )
             except WorkerQuarantinedError as exc:
-                self.quarantine_reason = str(exc)
-                self.quarantined.set()
+                with self._lock:
+                    if (self._session_id, self._coordinator_epoch) == (sid, epoch):
+                        self.quarantine_reason = str(exc)
+                        self.quarantined.set()
             except ReRegisterRequiredError:
-                self.re_register_needed.set()
+                with self._lock:
+                    if (self._session_id, self._coordinator_epoch) == (sid, epoch):
+                        self.re_register_needed.set()
             except (AuthenticationError, HandshakeMismatchError):
                 return
             except (TransportError, OSError):
@@ -337,7 +563,8 @@ class _WorkerHeartbeatThread:
                 phase = resp.get("phase")
                 if isinstance(phase, str):
                     with self._lock:
-                        self._master_phase = phase
+                        if (self._session_id, self._coordinator_epoch) == (sid, epoch):
+                            self._master_phase = phase
 
 
 class FederatedWorkerRunner:

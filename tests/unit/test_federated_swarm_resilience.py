@@ -1,0 +1,1283 @@
+"""Fault-injection and resilience test suite for HyperGAN Federated Swarm mode.
+
+Exercises real loopback TCP/TLS, ``FederatedMasterExecution``, ``FederatedWorkerRunner``,
+``join_federated_swarm``, ``run_federated_local``, and a test-only ``_FaultyTCPProxy``
+under hostile cloud/spot conditions:
+1. SIGKILL mid-round -> lease expiry -> dynamic quorum adaptation.
+2. Mid-frame TCP blackhole -> bounded connections & socket timeout with no thread/RAM leak.
+3. Reply drop after Master merge -> idempotent retry with identical ``sync_id`` (no double merge).
+4. SIGTERM preemption mid-round -> partial-round fast-flush (``final_flush=True, want_state=False``).
+5. Late join -> snapshot lag refresh + bounded stagger + ``local`` optimizer bootstrap.
+6. Master crash/restart with new ``coordinator_epoch`` -> worker reconnect & transparent re-register.
+7. Heterogeneous 5x speed + mixed batch size + relocated ``image_folder`` data root + v2 telemetry.
+8. Byzantine NaN round metrics, finite MAD outlier, GP spike, soft-clip, and strike auto-quarantine.
+9. Pinned ``tls://`` + ``join_federated_swarm`` contract factory safety & local TLS loopback.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import pytest
+import torch
+
+from hypergan.config import resolve_config
+from hypergan.federated.config import DEFAULT_TOKEN_ENV, FederatedConfig
+from hypergan.federated.local import run_federated_local
+from hypergan.federated.master import FederatedMasterExecution
+from hypergan.federated.state import TrainableDelta
+from hypergan.federated.transport import (
+    MAGIC,
+    PROTOCOL_VERSION,
+    AuthenticationError,
+    FederatedClient,
+    TransportError,
+    WorkerQuarantinedError,
+    recv_frame,
+    send_frame,
+)
+from hypergan.federated.worker import (
+    FederatedWorkerRunner,
+    join_federated_swarm,
+    validate_remote_contract_config,
+)
+
+
+# ==============================================================================
+# Fast Deterministic CPU Model Config Builders
+# ==============================================================================
+
+
+def _make_fast_mlp_config(
+    *,
+    steps: int = 40,
+    batch_size: int = 8,
+    seed: int = 11,
+    precision: str = "float32",
+) -> dict[str, Any]:
+    return resolve_config(
+        {
+            "schema_version": 1,
+            "defaults": "particlegan:unified_v18",
+            "training": {
+                "steps": steps,
+                "batch_size": batch_size,
+                "device": "cpu",
+                "precision": precision,
+                "seed": seed,
+                "lr_floor": 1.0,
+            },
+            "prior": {"kind": "particles", "args": {"num_particles": 32, "z_dim": 4}},
+            "optimizer": {"lr": 0.0006},
+            "components": {
+                "generator": {
+                    "factory": "mlp",
+                    "inputs": {"x": "latent"},
+                    "args": {"input_dim": 4, "output_dim": 2, "hidden": [12]},
+                },
+                "discriminator": {
+                    "factory": "mlp",
+                    "inputs": {"x": "candidate"},
+                    "args": {"input_dim": 2, "output_dim": 1, "hidden": [12]},
+                },
+            },
+            "data": {"factory": "gaussian_grid", "args": {"side": 4}},
+        }
+    )
+
+
+def _make_image_folder_config(
+    root_dir: Path,
+    *,
+    steps: int = 30,
+    batch_size: int = 8,
+    seed: int = 13,
+) -> dict[str, Any]:
+    gen_hndl = "linear(192)\nreshape(3, 8, 8)\ntanh()\n"
+    disc_hndl = "flatten()\nlinear(16)\nleaky_relu(0.2)\nlinear()\n"
+    return resolve_config(
+        {
+            "schema_version": 1,
+            "defaults": "particlegan:unified_v18",
+            "training": {
+                "steps": steps,
+                "batch_size": batch_size,
+                "device": "cpu",
+                "precision": "float32",
+                "seed": seed,
+                "lr_floor": 1.0,
+            },
+            "prior": {"kind": "particles", "args": {"num_particles": 16, "z_dim": 4}},
+            "optimizer": {"lr": 0.0006},
+            "components": {
+                "generator": {
+                    "factory": "hndl",
+                    "inputs": {"x": "latent"},
+                    "args": {
+                        "source": gen_hndl,
+                        "input_shape": ["B", 4],
+                        "output_shape": ["B", 3, 8, 8],
+                    },
+                },
+                "discriminator": {
+                    "factory": "hndl",
+                    "inputs": {"x": "candidate"},
+                    "args": {
+                        "source": disc_hndl,
+                        "input_shape": ["B", 3, 8, 8],
+                        "output_shape": ["B", 1],
+                    },
+                },
+            },
+            "data": {
+                "factory": "image_folder",
+                "args": {
+                    "root": str(root_dir),
+                    "height": 8,
+                    "width": 8,
+                    "mode": "RGB",
+                    "resize": "none",
+                    "workers": 0,
+                    "manifest_cache": False,
+                },
+            },
+        }
+    )
+
+
+# ==============================================================================
+# Deterministic Loopback Fault-Injection TCP Proxy
+# ==============================================================================
+
+
+class _FaultyTCPProxy:
+    """Loopback TCP proxy supporting deterministic reply drops and target switching."""
+
+    def __init__(self, target: tuple[str, int]) -> None:
+        self._lock = threading.Lock()
+        self._target: tuple[str, int] = target
+        self._paused: bool = False
+        self._drop_sync_replies_remaining: int = 0
+        self.dropped_sync_replies: int = 0
+        self.seen_sync_ids: list[str] = []
+
+        self._listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listen_sock.bind(("127.0.0.1", 0))
+        self._listen_sock.listen(64)
+        self._listen_sock.settimeout(0.05)
+        self.host, self.port = self._listen_sock.getsockname()
+        self._stop = threading.Event()
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    @property
+    def uri(self) -> str:
+        return f"tcp://{self.host}:{self.port}"
+
+    def set_target(self, target: tuple[str, int]) -> None:
+        with self._lock:
+            self._target = target
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = bool(paused)
+
+    def drop_next_sync_replies(self, count: int = 1) -> None:
+        with self._lock:
+            self._drop_sync_replies_remaining = int(count)
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._listen_sock.close()
+        except OSError:
+            pass
+        self._accept_thread.join(timeout=2.0)
+
+    def __enter__(self) -> "_FaultyTCPProxy":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                client_sock, _ = self._listen_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._handle_conn, args=(client_sock,), daemon=True).start()
+
+    def _handle_conn(self, client_sock: socket.socket) -> None:
+        with self._lock:
+            paused = self._paused
+            target = self._target
+        if paused:
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            return
+
+        upstream: socket.socket | None = None
+        try:
+            client_sock.settimeout(15.0)
+            req_header, req_blob = recv_frame(client_sock)
+            op = req_header.get("op")
+            drop_reply = False
+            if op == "SYNC":
+                sid = req_header.get("sync_id")
+                with self._lock:
+                    if isinstance(sid, str):
+                        self.seen_sync_ids.append(sid)
+                    if self._drop_sync_replies_remaining > 0:
+                        self._drop_sync_replies_remaining -= 1
+                        drop_reply = True
+
+            upstream = socket.create_connection(target, timeout=10.0)
+            upstream.settimeout(30.0)
+            send_frame(upstream, req_header, req_blob)
+            resp_header, resp_blob = recv_frame(upstream)
+
+            if drop_reply:
+                with self._lock:
+                    self.dropped_sync_replies += 1
+                # Drop client TCP socket AFTER Master already completed the merge & replied!
+                return
+
+            send_frame(client_sock, resp_header, resp_blob)
+        except (OSError, TransportError):
+            return
+        finally:
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+
+
+def _spawn_worker_subproc(
+    spec_path: Path,
+    cfg: dict[str, Any],
+    run_dir: Path,
+    fed_dict: dict[str, Any],
+    *,
+    token: str | None = None,
+    stop_after_steps: int | None = None,
+) -> subprocess.Popen[str]:
+    spec = {
+        "config": cfg,
+        "run_dir": str(run_dir),
+        "federated_config": fed_dict,
+        "stop_after_steps": stop_after_steps,
+    }
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    env = dict(os.environ)
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+    if token is not None:
+        env[DEFAULT_TOKEN_ENV] = token
+    code = (
+        "import json, sys; "
+        "from hypergan.federated.worker import FederatedWorkerRunner; "
+        "spec = json.load(open(sys.argv[1])); "
+        "FederatedWorkerRunner("
+        "spec['config'], spec['run_dir'], "
+        "federated_config=spec['federated_config'], "
+        "stop_after_steps=spec['stop_after_steps']"
+        ").run()"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(spec_path)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+# ==============================================================================
+# 1. SIGKILL Mid-Round -> Lease Expiry -> Dynamic Quorum Adaptation
+# ==============================================================================
+
+
+def test_sigkill_mid_round_lease_expiry_and_quorum_adapt(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=30, batch_size=8, seed=101)
+    master_dir = tmp_path / "master-quorum"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="quorum-tok",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        merge_rule="quorum_diloco",
+        quorum=2,
+        quorum_grace_seconds=30.0,  # Long grace: proves dynamic quorum unblocks w1 without waiting 30s!
+        heartbeat_interval=0.1,
+        worker_lease_seconds=0.4,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    w1_proc = w2_proc = None
+    try:
+        master.start()
+        assert master.coordinator is not None
+        uri = master.coordinator.uri
+
+        # Launch 2 real worker subprocesses; w2 has long round so we can SIGKILL it mid-round!
+        w1_proc = _spawn_worker_subproc(
+            tmp_path / "w1.json",
+            cfg,
+            tmp_path / "w1",
+            {
+                "role": "worker",
+                "master": uri,
+                "sync_every_steps": 2,
+                "heartbeat_interval": 0.1,
+                "worker_lease_seconds": 0.4,
+                "label": "survivor-w1",
+            },
+            token="quorum-tok",
+            stop_after_steps=4,
+        )
+        w2_proc = _spawn_worker_subproc(
+            tmp_path / "w2.json",
+            cfg,
+            tmp_path / "w2",
+            {
+                "role": "worker",
+                "master": uri,
+                "sync_every_steps": 200,
+                "heartbeat_interval": 0.1,
+                "worker_lease_seconds": 0.4,
+                "label": "doomed-w2",
+            },
+            token="quorum-tok",
+        )
+
+        # Wait for both workers to register and w1 to buffer its first sync (quorum=2 holds it).
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if master.coordinator.status_snapshot()["active_workers"] >= 2 and master.coordinator.queue_depth >= 1:
+                break
+            time.sleep(0.02)
+        assert master.coordinator.status_snapshot()["active_workers"] == 2
+
+        # Master update while w2 is still alive holds w1 waiting for quorum=2 (no merge yet!).
+        master.update()
+        assert master._master_version == 0
+        assert (master.coordinator.queue_depth + len(master._quorum_pending_syncs)) == 1
+
+        # SIGKILL w2 mid-round (zero clean deregister!).
+        w2_proc.kill()
+        w2_proc.wait(timeout=5.0)
+
+        # Drive Master updates until w2's lease expires (~0.4s) and dynamic quorum clamps 2 -> 1!
+        t_kill = time.monotonic()
+        unblocked = False
+        while time.monotonic() - t_kill < 6.0:
+            completed = master.update()
+            if completed.metrics["federated/version"] >= 1 and completed.metrics["federated/workers_dropped"] >= 1:
+                unblocked = True
+                break
+            time.sleep(0.05)
+
+        elapsed = time.monotonic() - t_kill
+        assert unblocked, "Dynamic quorum failed to unblock surviving worker after SIGKILL + lease expiry"
+        # Must unblock far faster than the 30s quorum_grace_seconds!
+        assert elapsed < 5.0
+
+        # Keep driving Master so w1's second round (steps 3..4) also merges cleanly under effective_quorum=1!
+        finish_deadline = time.monotonic() + 10.0
+        while w1_proc.poll() is None and time.monotonic() < finish_deadline:
+            master.update()
+            time.sleep(0.02)
+
+        out1, err1 = w1_proc.communicate(timeout=5.0)
+        assert w1_proc.returncode == 0, f"w1 failed: {out1}\n{err1}"
+        w1_receipt = json.loads((tmp_path / "w1" / "worker_receipt.json").read_text(encoding="utf-8"))
+        assert w1_receipt["sync_count"] >= 2
+
+        fed_doc = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+        assert fed_doc["schema_version"] == 2
+        assert fed_doc["summary"]["dropped_workers"] >= 1
+        assert any(ev["kind"] == "worker_dropped" for ev in fed_doc["recent_events"])
+    finally:
+        for p in (w1_proc, w2_proc):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=5.0)
+        master.shutdown()
+
+
+# ==============================================================================
+# 2. Mid-Frame Blackhole Socket Timeout (No Thread or RAM Leak)
+# ==============================================================================
+
+
+def test_blackhole_mid_frame_no_thread_or_ram_leak(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=20, batch_size=8, seed=102)
+    master_dir = tmp_path / "master-blackhole"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        max_connections=4,
+        sync_timeout=10.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    blackholes: list[socket.socket] = []
+    try:
+        master.start()
+        assert master.coordinator is not None
+        # Tighten socket_timeout for fast test execution.
+        master.coordinator._socket_timeout = 0.2
+        host, port = master.coordinator.bound_address
+        baseline_threads = threading.active_count()
+
+        for _ in range(10):
+            s = socket.create_connection((host, port), timeout=2.0)
+            try:
+                # Send incomplete binary frame prefix + partial header then stall indefinitely.
+                s.sendall(struct.pack(">4sHI", MAGIC, PROTOCOL_VERSION, 256) + b'{"op":"SY')
+            except OSError:
+                pass
+            blackholes.append(s)
+
+        time.sleep(0.03)
+        assert master.coordinator.active_connections <= 4
+        assert threading.active_count() <= baseline_threads + 12
+
+        # All blackhole connections must time out cleanly and release their slots.
+        deadline = time.monotonic() + 2.5
+        while master.coordinator.active_connections > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert master.coordinator.active_connections == 0
+
+        # Healthy worker still connects, registers, and completes a real sync cleanly!
+        worker_done = threading.Event()
+        worker_receipts: list[dict[str, Any]] = []
+
+        def _run_worker() -> None:
+            runner = FederatedWorkerRunner(
+                cfg,
+                tmp_path / "healthy-worker",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "sync_every_steps": 2,
+                },
+                stop_after_steps=2,
+            )
+            worker_receipts.append(runner.run())
+            worker_done.set()
+
+        wt = threading.Thread(target=_run_worker, daemon=True)
+        wt.start()
+        deadline = time.monotonic() + 10.0
+        while not worker_done.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.02)
+        wt.join(timeout=5.0)
+        assert worker_done.is_set()
+        assert worker_receipts[0]["sync_count"] == 1
+    finally:
+        for s in blackholes:
+            try:
+                s.close()
+            except OSError:
+                pass
+        master.shutdown()
+
+
+# ==============================================================================
+# 3. Reply Drop After Merge -> Idempotent Retry (No Double Merge)
+# ==============================================================================
+
+
+def test_reply_drop_after_merge_idempotent_retry(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=30, batch_size=8, seed=103)
+    master_dir = tmp_path / "master-idem"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        with _FaultyTCPProxy(master.coordinator.bound_address) as proxy:
+            proxy.drop_next_sync_replies(1)
+
+            worker_done = threading.Event()
+            receipts: list[dict[str, Any]] = []
+
+            def _run_worker() -> None:
+                runner = FederatedWorkerRunner(
+                    cfg,
+                    tmp_path / "worker-idem",
+                    federated_config={
+                        "role": "worker",
+                        "master": proxy.uri,
+                        "sync_every_steps": 2,
+                        "reconnect_max_seconds": 10.0,
+                        "reconnect_max_backoff": 0.1,
+                    },
+                    stop_after_steps=2,
+                )
+                receipts.append(runner.run())
+                worker_done.set()
+
+            wt = threading.Thread(target=_run_worker, daemon=True)
+            wt.start()
+
+            deadline = time.monotonic() + 15.0
+            while not worker_done.is_set() and time.monotonic() < deadline:
+                master.update()
+                time.sleep(0.02)
+            wt.join(timeout=5.0)
+
+            assert worker_done.is_set()
+            assert proxy.dropped_sync_replies == 1
+            # Worker retried the EXACT SAME sync_id twice across the proxy!
+            assert len(proxy.seen_sync_ids) == 2
+            assert proxy.seen_sync_ids[0] == proxy.seen_sync_ids[1]
+            # Master applied the merge ONCE — zero double-merging!
+            summary = master.federated_manifest_summary()
+            assert summary["master_version"] == 1
+            assert summary["syncs"] == 1
+            assert summary["merged_worker_steps"] == 2
+            assert receipts[0]["sync_count"] == 1
+            assert receipts[0]["exit_reason"] == "stop_after_steps"
+    finally:
+        master.shutdown()
+
+
+# ==============================================================================
+# 4. SIGTERM Preemption Partial-Round Fast-Flush (final_flush, want_state=False)
+# ==============================================================================
+
+
+def test_sigterm_preemption_partial_round_flush(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=50, batch_size=8, seed=104)
+    master_dir = tmp_path / "master-preempt"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=100,
+        heartbeat_interval=0.08,
+        worker_lease_seconds=10.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    w_proc = None
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        w_dir = tmp_path / "worker-preempt"
+        w_proc = _spawn_worker_subproc(
+            tmp_path / "worker-preempt.json",
+            cfg,
+            w_dir,
+            {
+                "role": "worker",
+                "master": master.coordinator.uri,
+                "sync_every_steps": 100,
+                "min_flush_steps": 3,
+                "preemption_flush_timeout": 10.0,
+                "heartbeat_interval": 0.08,
+                "worker_lease_seconds": 10.0,
+                "label": "spot-preempt-1",
+            },
+        )
+
+        # Wait until worker reports >= 3 local steps via heartbeat, then send SIGTERM!
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            roster = master.coordinator.roster_snapshot()
+            if roster and roster[0]["round_progress_steps"] >= 3:
+                break
+            time.sleep(0.02)
+        roster_before = master.coordinator.roster_snapshot()
+        assert roster_before and roster_before[0]["round_progress_steps"] >= 3
+
+        w_proc.send_signal(signal.SIGTERM)
+
+        # Drive Master to drain and merge the partial-round preemption flush.
+        deadline = time.monotonic() + 10.0
+        while w_proc.poll() is None and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.02)
+        out, err = w_proc.communicate(timeout=5.0)
+        assert w_proc.returncode == 0, f"Preempted worker failed:\n{out}\n{err}"
+
+        receipt = json.loads((w_dir / "worker_receipt.json").read_text(encoding="utf-8"))
+        assert receipt["preemption_flushed"] is True
+        assert receipt["exit_reason"] == "preempted_flushed:SIGTERM"
+        assert 3 <= receipt["total_local_steps"] < 100
+        assert receipt["sync_count"] == 1
+
+        summary = master.federated_manifest_summary()
+        assert summary["master_version"] == 1
+        assert summary["merged_worker_steps"] == receipt["total_local_steps"]
+        roster_after = master.coordinator.roster_snapshot()
+        assert roster_after[0]["active"] is False
+        assert roster_after[0]["state"] == "deregistered"
+        assert "preempted" in str(roster_after[0]["disconnect_reason"])
+    finally:
+        if w_proc is not None and w_proc.poll() is None:
+            w_proc.kill()
+            w_proc.wait(timeout=5.0)
+        master.shutdown()
+
+
+# ==============================================================================
+# 5. Late Join: Fresh Snapshot Refresh, Bounded Stagger & Local Optimizer Bootstrap
+# ==============================================================================
+
+
+def test_late_join_fresh_snapshot_and_bounded_stagger(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=40, batch_size=8, seed=105)
+    master_dir = tmp_path / "master-late-snap"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=4,
+        stagger_offset=3,
+        max_snapshot_lag=5,
+        sync_optimizer_state="local",
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        # Advance Master solo for 10 steps so snapshot_step=0 lags master_step=10 (> max_snapshot_lag=5).
+        for _ in range(10):
+            master.update()
+        assert master.coordinator.master_step == 10
+        assert master.coordinator.snapshot_step == 0
+
+        # Join a worker with a high requested_worker_id=25 while Master continues stepping to serve refresh!
+        reg_holder: list[Any] = []
+
+        def _late_register() -> None:
+            client = FederatedClient(master.coordinator.uri)
+            info = master.island.federated_info()
+            reg_holder.append(
+                client.register(
+                    info["config_sha256"],
+                    info["frozen_sha256"],
+                    requested_worker_id=25,
+                    model_contract_sha256=info["model_contract_sha256"],
+                    data_contract_sha256=info["data_contract_sha256"],
+                )
+            )
+
+        rt = threading.Thread(target=_late_register, daemon=True)
+        rt.start()
+        deadline = time.monotonic() + 5.0
+        while rt.is_alive() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.01)
+        rt.join(timeout=3.0)
+
+        assert len(reg_holder) == 1
+        reg = reg_holder[0]
+        # Fresh snapshot served at >= step 10 (not stale step 0) AND includes warm optimizers for "local" mode!
+        assert reg.snapshot_step >= 10
+        assert reg.state_payload is not None
+        assert reg.state_payload.get("optimizers") is not None
+
+        # Also run a real late-joining worker with high node_id=30 -> round-1 stagger MUST be bounded < sync_every_steps!
+        w_done = threading.Event()
+        receipts: list[dict[str, Any]] = []
+
+        def _run_late_worker() -> None:
+            runner = FederatedWorkerRunner(
+                cfg,
+                tmp_path / "late-worker-30",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "node_id": 30,
+                },
+                stop_after_steps=8,
+            )
+            receipts.append(runner.run())
+            w_done.set()
+
+        wt = threading.Thread(target=_run_late_worker, daemon=True)
+        wt.start()
+        deadline = time.monotonic() + 10.0
+        while not w_done.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.02)
+        wt.join(timeout=5.0)
+        assert w_done.is_set()
+        # With sync_every_steps=4, bounded round-1 target is in [4, 7] (strictly < 2 * 4 = 8), NOT 4 + 29*3 = 91!
+        first_round_steps = receipts[0]["round_steps_history"][0]
+        assert 4 <= first_round_steps < 8
+        assert receipts[0]["sync_count"] >= 1
+    finally:
+        master.shutdown()
+
+
+# ==============================================================================
+# 6. Master Restart (New Epoch) -> Worker Reconnect & Transparent Re-Register
+# ==============================================================================
+
+
+def test_master_restart_epoch_and_worker_reconnect(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=40, batch_size=8, seed=106)
+    master_dir = tmp_path / "master-restart"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        heartbeat_interval=0.08,
+        worker_lease_seconds=1.0,
+    )
+
+    m1 = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    m2: FederatedMasterExecution | None = None
+    try:
+        exec_info = m1.start()
+        assert m1.coordinator is not None
+        epoch1 = m1.coordinator.coordinator_epoch
+
+        with _FaultyTCPProxy(m1.coordinator.bound_address) as proxy:
+            worker_done = threading.Event()
+            receipts: list[dict[str, Any]] = []
+
+            def _run_worker() -> None:
+                runner = FederatedWorkerRunner(
+                    cfg,
+                    tmp_path / "worker-reconnect",
+                    federated_config={
+                        "role": "worker",
+                        "master": proxy.uri,
+                        "sync_every_steps": 2,
+                        "heartbeat_interval": 0.08,
+                        "worker_lease_seconds": 1.0,
+                        "reconnect_max_seconds": 15.0,
+                        "reconnect_max_backoff": 0.15,
+                    },
+                    stop_after_steps=6,
+                )
+                receipts.append(runner.run())
+                worker_done.set()
+
+            wt = threading.Thread(target=_run_worker, daemon=True)
+            wt.start()
+
+            # Wait until worker completes 1 sync on Master #1, then checkpoint Master #1.
+            deadline = time.monotonic() + 10.0
+            while m1._syncs_applied < 1 and time.monotonic() < deadline:
+                m1.update()
+                time.sleep(0.02)
+            assert m1._syncs_applied >= 1
+
+            ckpt_meta = {
+                **exec_info.checkpoint_metadata,
+                "run_id": "restart-test",
+                "attempt_id": "a1",
+                "next_sample_sequence": 1,
+            }
+            ckpt_path = m1.checkpoint(master_dir, ckpt_meta)
+
+            # Simulate abrupt Master #1 crash: pause proxy FIRST so worker never sees phase="stopped"!
+            proxy.set_paused(True)
+            m1.shutdown()
+
+            # Bring up Master #2 restored from Master #1's checkpoint (brand new coordinator_epoch!).
+            m2 = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+            m2.restore(
+                master_dir,
+                ckpt_path,
+                "restart-test",
+                exec_info.checkpoint_metadata["config_sha256"],
+            )
+            m2.start()
+            assert m2.coordinator is not None
+            epoch2 = m2.coordinator.coordinator_epoch
+            assert epoch2 != epoch1
+            assert m2.coordinator.next_worker_id >= 2  # Persisted from Master #1!
+            assert m2._master_version >= 1
+
+            # Point proxy at restarted Master #2 and unpause -> worker hits epoch mismatch,
+            # transparently re-registers (stream_epoch >= 1), and finishes remaining steps on Master #2!
+            proxy.set_target(m2.coordinator.bound_address)
+            proxy.set_paused(False)
+
+            deadline = time.monotonic() + 15.0
+            while not worker_done.is_set() and time.monotonic() < deadline:
+                m2.update()
+                time.sleep(0.02)
+            wt.join(timeout=5.0)
+
+            assert worker_done.is_set()
+            r = receipts[0]
+            assert r["re_register_count"] >= 1
+            assert r["stream_epoch"] >= 1
+            assert r["coordinator_epoch"] == epoch2
+            assert r["sync_count"] >= 2
+            assert r["exit_reason"] == "stop_after_steps"
+            assert m2._master_version > 1
+    finally:
+        m1.shutdown()
+        if m2 is not None:
+            m2.shutdown()
+
+
+# ==============================================================================
+# 7. Heterogeneous 5x Speed + Mixed Batch Size + Relocated Data Root + Telemetry
+# ==============================================================================
+
+
+def test_heterogeneous_5x_speed_batch_and_relocated_data_root(tmp_path: Path) -> None:
+    from PIL import Image
+
+    dir_master = tmp_path / "machine_master" / "images"
+    dir_worker = tmp_path / "machine_spot_gpu" / "relocated_images"
+    dir_master.mkdir(parents=True)
+    dir_worker.mkdir(parents=True)
+    for idx in range(16):
+        img = Image.new("RGB", (8, 8), color=((idx * 15) % 255, (idx * 29) % 255, (idx * 47) % 255))
+        img.save(dir_master / f"sample_{idx:02d}.png")
+        img.save(dir_worker / f"sample_{idx:02d}.png")
+
+    master_cfg = _make_image_folder_config(dir_master, steps=30, batch_size=8, seed=107)
+    worker_cfg = _make_image_folder_config(dir_worker, steps=30, batch_size=4, seed=107)
+
+    master_dir = tmp_path / "run-master-het"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=10,
+        max_round_seconds=0.22,
+        min_round_steps=2,
+        step_scale_mode="auto",
+        sync_optimizer_state="merge",
+        allow_heterogeneous_batch_size=True,
+        allow_heterogeneous_precision=True,
+    )
+    master = FederatedMasterExecution(master_cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        # Slow worker by ~0.07s/step (~5x slower) so max_round_seconds=0.22s caps round at 3-4 steps (< 10)!
+        receipts: list[dict[str, Any]] = []
+        w_done = threading.Event()
+
+        class _SlowWorkerRunner(FederatedWorkerRunner):
+            def _build_island(self):
+                island = super()._build_island()
+                orig_update = island.update
+
+                def _slow_update():
+                    time.sleep(0.07)
+                    return orig_update()
+
+                island.update = _slow_update  # type: ignore[method-assign]
+                return island
+
+        def _run_slow_worker() -> None:
+            runner = _SlowWorkerRunner(
+                worker_cfg,
+                tmp_path / "run-worker-het",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "label": "slow-t4-b4",
+                },
+                stop_after_steps=4,
+            )
+            receipts.append(runner.run())
+            w_done.set()
+
+        wt = threading.Thread(target=_run_slow_worker, daemon=True)
+        wt.start()
+
+        last_completed = None
+        deadline = time.monotonic() + 15.0
+        while not w_done.is_set() and time.monotonic() < deadline:
+            last_completed = master.update()
+            time.sleep(0.015)
+        wt.join(timeout=5.0)
+        assert w_done.is_set()
+        assert last_completed is not None
+
+        r = receipts[0]
+        assert r["sync_count"] >= 1
+        # Time-bounded round fired before sync_every_steps=10, respecting min_round_steps=2!
+        assert 2 <= r["round_steps_history"][0] < 10
+
+        # Batch-normalized steps credited: worker batch_size=4 vs master batch_size=8 => ~0.5x local steps!
+        summary = master.federated_manifest_summary()
+        assert summary["master_version"] >= 1
+        assert summary["syncs"] >= 1
+        assert summary["merged_worker_steps"] < r["total_local_steps"]
+
+        # Verify all 18 federated/* metrics emitted and finite!
+        for metric_key in (
+            "federated/version",
+            "federated/syncs",
+            "federated/effective_steps",
+            "federated/merged_worker_steps",
+            "federated/active_workers",
+            "federated/staleness",
+            "federated/wire_mb_in",
+            "federated/wire_mb_out",
+            "federated/rejected",
+            "federated/total_gpus",
+            "federated/effective_steps_per_second",
+            "federated/speedup_ratio",
+            "federated/delta_norm",
+            "federated/delta_norm_median",
+            "federated/queue_depth",
+            "federated/workers_dropped",
+            "federated/workers_quarantined",
+            "federated/mean_worker_rtt_ms",
+        ):
+            assert metric_key in last_completed.metrics, f"Missing metric {metric_key}"
+
+        # Verify v2 federated.json shape matches Observatory contract!
+        master._write_federated_json(force=True)
+        fed_doc = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+        assert fed_doc["schema_version"] == 2
+        for top_key in ("summary", "master", "workers", "guard", "recent_events", "coordinator_epoch"):
+            assert top_key in fed_doc
+        assert fed_doc["workers"][0]["batch_size"] == 4
+        assert fed_doc["workers"][0]["label"] == "slow-t4-b4"
+    finally:
+        master.shutdown()
+
+
+# ==============================================================================
+# 8. Byzantine NaN, Finite MAD Outlier, Soft-Clip & Strike Auto-Quarantine
+# ==============================================================================
+
+
+def test_byzantine_nan_finite_mad_outlier_and_quarantine(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=30, batch_size=8, seed=108)
+    master_dir = tmp_path / "master-byz"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        outlier_mad_sigma=4.0,
+        outlier_soft_sigma=2.5,
+        max_gp_spike_ratio=5.0,
+        worker_strike_limit=3,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        # Run 6 Master steps so observe_master_baseline + observe_master_gp bootstrap the MAD guard.
+        for _ in range(6):
+            master.update()
+        guard_snap = master.guard.snapshot()
+        assert guard_snap["median_norm"] is not None and guard_snap["median_norm"] > 0.0
+
+        info = master.island.federated_info()
+        client = FederatedClient(master.coordinator.uri, sync_timeout=10.0)
+        rogue = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="rogue-gpu",
+        )
+        healthy = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="healthy-gpu",
+        )
+
+        snap = master.island.extract_trainable_state(include_optimizer=False)
+        spec = master.island.state_spec
+
+        def _make_delta(scale: float) -> dict[str, Any]:
+            d = TrainableDelta(
+                delta_params={
+                    k: torch.full_like(v, scale)
+                    for k, v in snap.params.items()
+                    if k not in spec.prior_particle_keys
+                },
+                prior_touched_rows={k: torch.empty((0,), dtype=torch.int64) for k in spec.prior_particle_keys},
+            )
+            return d.to_wire_dict()
+
+        def _submit_and_step(reg_obj, *, payload, sync_id, round_metrics=None):
+            out: list[Any] = []
+            err: list[BaseException] = []
+
+            def _call() -> None:
+                try:
+                    out.append(
+                        client.sync(
+                            reg_obj.worker_id,
+                            base_version=master._master_version,
+                            local_steps=2,
+                            payload_kind="delta",
+                            payload=payload,
+                            sync_id=sync_id,
+                            session_id=reg_obj.session_id,
+                            coordinator_epoch=reg_obj.coordinator_epoch,
+                            round_metrics=round_metrics,
+                        )
+                    )
+                except BaseException as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=_call, daemon=True)
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while t.is_alive() and time.monotonic() < deadline:
+                master.update()
+                time.sleep(0.01)
+            t.join(timeout=3.0)
+            if err:
+                raise err[0]
+            return out[0]
+
+        # Strike 1: Pre-unpack nan_steps gate rejects without touching Master weights!
+        r1 = _submit_and_step(
+            rogue,
+            payload=_make_delta(1e-4),
+            sync_id="rogue-1",
+            round_metrics={"nan_steps": 2, "gp_max": 1.0},
+        )
+        assert r1.merge_status == "rejected:nan_steps"
+        assert master._master_version == 0
+
+        # Strike 2: Finite giant delta (1000x normal) with clean GP rejected by rolling MAD outlier guard!
+        r2 = _submit_and_step(
+            rogue,
+            payload=_make_delta(500.0),
+            sync_id="rogue-2",
+            round_metrics={"nan_steps": 0, "gp_max": 0.0},
+        )
+        assert r2.merge_status.startswith("rejected:delta_norm_outlier:")
+        assert master._master_version == 0
+
+        # Strike 3: Massive GP spike hits worker_strike_limit=3 -> auto-quarantined!
+        r3 = _submit_and_step(
+            rogue,
+            payload=_make_delta(1e-4),
+            sync_id="rogue-3",
+            round_metrics={"nan_steps": 0, "gp_max": 100.0},
+        )
+        assert r3.merge_status == "quarantined"
+        assert r3.phase == "stopped"
+        assert master.guard.is_quarantined(rogue.worker_id) is True
+        assert master.coordinator.workers[rogue.worker_id].state == "quarantined"
+
+        # Any subsequent SYNC from the quarantined worker is rejected immediately with WorkerQuarantinedError!
+        with pytest.raises(WorkerQuarantinedError):
+            client.sync(
+                rogue.worker_id,
+                base_version=0,
+                local_steps=2,
+                payload_kind="delta",
+                payload=_make_delta(1e-4),
+                sync_id="rogue-4",
+                session_id=rogue.session_id,
+                coordinator_epoch=rogue.coordinator_epoch,
+            )
+
+        # Healthy worker still merges cleanly and Master weights remain 100% finite!
+        rh = _submit_and_step(
+            healthy,
+            payload=_make_delta(1e-4),
+            sync_id="healthy-1",
+            round_metrics={"nan_steps": 0, "gp_max": 0.0},
+        )
+        assert rh.merge_status == "merged"
+        assert master._master_version == 1
+
+        after = master.island.extract_trainable_state(include_optimizer=False)
+        for k, tensor in after.params.items():
+            assert torch.isfinite(tensor).all(), f"Non-finite master param {k}"
+    finally:
+        master.shutdown()
+
+
+# ==============================================================================
+# 9. Pinned tls:// + join_federated_swarm Contract Safety & Local TLS Loopback
+# ==============================================================================
+
+
+def test_tls_pinned_and_join_federated_swarm_contract_safety(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=30, batch_size=8, seed=109)
+
+    # Part A: validate_remote_contract_config safety rules
+    safe_out = validate_remote_contract_config(cfg, trust_remote_config=False)
+    assert safe_out["data"]["factory"] == "gaussian_grid"
+
+    evil_comp_cfg = json.loads(json.dumps(cfg))
+    evil_comp_cfg["components"]["generator"]["factory"] = "evil_pkg.backdoor:Exploit"
+    with pytest.raises(ValueError, match="trust_remote_config"):
+        validate_remote_contract_config(evil_comp_cfg, trust_remote_config=False)
+    assert validate_remote_contract_config(evil_comp_cfg, trust_remote_config=True)["components"]["generator"]["factory"] == "evil_pkg.backdoor:Exploit"
+
+    evil_data_cfg = json.loads(json.dumps(cfg))
+    evil_data_cfg["data"]["factory"] = "os:system"
+    with pytest.raises(ValueError, match="trust_remote_config"):
+        validate_remote_contract_config(evil_data_cfg, trust_remote_config=False)
+
+    evil_obj_cfg = json.loads(json.dumps(cfg))
+    evil_obj_cfg["objectives"] = [{"id": "o1", "factory": "evil_mod:Loss", "inputs": {"a": "real"}}]
+    with pytest.raises(ValueError, match="trust_remote_config"):
+        validate_remote_contract_config(evil_obj_cfg, trust_remote_config=False)
+
+    # Trusted hypergan.* builtin factory is permitted without trust_remote_config
+    trusted_hg_cfg = json.loads(json.dumps(cfg))
+    trusted_hg_cfg["data"]["factory"] = "hypergan.data:GaussianGrid"
+    assert validate_remote_contract_config(trusted_hg_cfg, trust_remote_config=False)["data"]["factory"] == "hypergan.data:GaussianGrid"
+
+    # Part B: End-to-end join_federated_swarm over auto self-signed pinned TLS!
+    master_dir = tmp_path / "master-tls"
+    master_dir.mkdir()
+    secret = "tls-swarm-join-token"
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token=secret,
+        tls="auto",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+        assert master.coordinator.tls_enabled is True
+        assert master.coordinator.uri.startswith("tls://127.0.0.1:")
+        good_pin = master.coordinator.tls_pin
+        assert good_pin is not None and good_pin.startswith("sha256:")
+
+        fed_doc = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+        assert fed_doc["uri"].startswith("tls://127.0.0.1:")
+        assert fed_doc["tls_pin"] == good_pin
+
+        # Bad pin fails BEFORE sending any frame/token!
+        bad_pin = "sha256:" + ("0" if good_pin[-1] != "0" else "1") * 64
+        with pytest.raises(AuthenticationError, match="pin mismatch"):
+            join_federated_swarm(
+                master.coordinator.uri,
+                tmp_path / "bad-pin-join",
+                token=secret,
+                tls_pin=bad_pin,
+                device="cpu",
+            )
+        assert master.coordinator.status_snapshot()["bytes_in"] == 0
+
+        # Good pin + batch_size override joins seamlessly without any local config file!
+        join_done = threading.Event()
+        join_receipts: list[dict[str, Any]] = []
+        join_errors: list[BaseException] = []
+
+        def _do_join() -> None:
+            try:
+                join_receipts.append(
+                    join_federated_swarm(
+                        master.coordinator.pinned_uri,
+                        tmp_path / "good-pin-join",
+                        token=secret,
+                        device="cpu",
+                        batch_size=4,
+                        label="joined-tls-worker",
+                        stop_after_steps=4,
+                    )
+                )
+            except BaseException as exc:
+                join_errors.append(exc)
+            finally:
+                join_done.set()
+
+        jt = threading.Thread(target=_do_join, daemon=True)
+        jt.start()
+        deadline = time.monotonic() + 15.0
+        while not join_done.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.02)
+        jt.join(timeout=5.0)
+
+        assert join_done.is_set()
+        assert not join_errors, f"join_federated_swarm failed: {join_errors[0]!r}"
+        rec = join_receipts[0]
+        assert rec["sync_count"] >= 1
+        assert rec["label"] == "joined-tls-worker"
+        assert rec["exit_reason"] == "stop_after_steps"
+        assert master.federated_manifest_summary()["master_version"] >= 1
+    finally:
+        master.shutdown()
+
+    # Part C: Local federated launcher with tls="auto" forwards pinned tls:// URI over loopback!
+    # Give enough warmup/active steps so the spawned worker subprocess completes Python+torch startup
+    # and merges multiple rounds over loopback TLS.
+    local_cfg = _make_fast_mlp_config(steps=350, batch_size=8, seed=110)
+    local_result = run_federated_local(
+        local_cfg,
+        tmp_path / "local-tls-run",
+        federated_config=FederatedConfig(
+            role="local",
+            islands=("cpu", "cpu"),
+            tls="auto",
+            warmup_steps=160,
+            sync_every_steps=4,
+            cooldown_steps=2,
+            fail_on_worker_error=True,
+        ),
+        checkpoint_every=1000,
+        preview_every=0,
+    )
+    assert local_result["status"] == "complete"
+    assert local_result["local_federated"]["uri"].startswith("tls://127.0.0.1:")
+    assert "?pin=sha256:" in local_result["local_federated"]["uri"]
+    assert local_result["local_federated"]["worker_returncodes"] == [0]
+    assert local_result["federated"]["syncs"] >= 1

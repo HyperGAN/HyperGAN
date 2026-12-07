@@ -8,8 +8,9 @@ import types
 
 import pytest
 
+from hypergan import cli
 from hypergan.execution import prepare_train
-from hypergan.main_guard import require_main_guard, unguarded_main_call
+from hypergan.main_guard import _main_guard_lines, require_main_guard, unguarded_main_call
 from hypergan.run_controller import FatalExecutionError
 from tests.config_fixtures import write_default
 
@@ -78,6 +79,122 @@ def test_package_main_is_not_re_run_by_spawn(monkeypatch, tmp_path):
     spec = types.SimpleNamespace(name='hypergan.__main__')
     _, found = _run_as_main(monkeypatch, tmp_path, 'found = check()\n', spec=spec)
     assert found is None
+
+
+def test_hypergan_cli_spec_is_exempt_from_main_guard(monkeypatch, tmp_path):
+    assert _main_guard_lines(cli.__file__)  # invariant behind the exemption
+    spec = types.SimpleNamespace(name='hypergan.cli')
+    _, found = _run_as_main(monkeypatch, tmp_path, 'found = check()\n', spec=spec)
+    assert found is None
+
+    # Other module specs are still checked when unguarded.
+    for other_name in ('user_pkg.train', 'hypergan.other'):
+        script, detected = _run_as_main(
+            monkeypatch, tmp_path, 'found = check()\n',
+            spec=types.SimpleNamespace(name=other_name),
+        )
+        assert detected == (str(script), 1)
+
+
+def test_live_file_edit_shifting_lines_after_verification_does_not_raise(monkeypatch, tmp_path):
+    script = tmp_path / 'train_script.py'
+    original = textwrap.dedent('''\
+        def main():
+            step_zero()
+            mutate_disk()
+            step_eval()
+
+        if __name__ == "__main__":
+            main()
+    ''')
+    script.write_text(original, encoding='utf-8')
+    initial_ranges = _main_guard_lines(script)
+    assert initial_ranges == [(7, 7)]
+    events = []
+
+    def step_zero():
+        require_main_guard('Previews')
+        events.append('step_zero')
+
+    def mutate_disk():
+        script.write_text('# inserted line\n' * 7 + original, encoding='utf-8')
+        assert _main_guard_lines(script) == [(14, 14)]
+
+    def step_eval():
+        require_main_guard('Interval evaluations')
+        events.append('step_eval')
+
+    main = types.ModuleType('__main__')
+    main.__file__, main.__spec__ = str(script), None
+    main.__dict__.update(step_zero=step_zero, mutate_disk=mutate_disk, step_eval=step_eval)
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    exec(compile(original, str(script), 'exec'), main.__dict__)
+    assert events == ['step_zero', 'step_eval']
+
+
+def test_live_file_edit_does_not_allow_unguarded_call_in_same_module(monkeypatch, tmp_path):
+    script = tmp_path / 'mixed_script.py'
+    original = textwrap.dedent('''\
+        if __name__ == "__main__":
+            guarded_step()
+            mutate_disk()
+        unguarded_step()
+    ''')
+    script.write_text(original, encoding='utf-8')
+    errors = []
+
+    def guarded_step():
+        require_main_guard('Previews')
+
+    def mutate_disk():
+        script.write_text('# inserted line\n' * 7 + original, encoding='utf-8')
+
+    def unguarded_step():
+        try:
+            require_main_guard('Interval evaluations')
+        except FatalExecutionError as error:
+            errors.append(str(error))
+
+    main = types.ModuleType('__main__')
+    main.__file__, main.__spec__ = str(script), None
+    main.__dict__.update(
+        guarded_step=guarded_step, mutate_disk=mutate_disk, unguarded_step=unguarded_step,
+    )
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    exec(compile(original, str(script), 'exec'), main.__dict__)
+    assert len(errors) == 1
+    assert f'{script}:4' in errors[0] and 'without a main guard' in errors[0]
+
+
+def test_truly_unguarded_script_still_raises_fatal_error(monkeypatch, tmp_path):
+    script = tmp_path / 'unguarded_script.py'
+    original = textwrap.dedent('''\
+        def run_training():
+            require_guard('Previews')
+            mutate_disk()
+            require_guard('Interval evaluations')
+
+        run_training()
+    ''')
+    script.write_text(original, encoding='utf-8')
+    errors = []
+
+    def require_guard(purpose):
+        try:
+            require_main_guard(purpose)
+        except FatalExecutionError as error:
+            errors.append(str(error))
+
+    def mutate_disk():
+        script.write_text('# inserted line\n' * 7 + original, encoding='utf-8')
+
+    main = types.ModuleType('__main__')
+    main.__file__, main.__spec__ = str(script), None
+    main.__dict__.update(require_guard=require_guard, mutate_disk=mutate_disk)
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    exec(compile(original, str(script), 'exec'), main.__dict__)
+    assert len(errors) == 2
+    assert all(f'{script}:6' in message and 'without a main guard' in message for message in errors)
 
 
 def test_require_main_guard_raises_a_fatal_error_naming_the_line(monkeypatch, tmp_path):

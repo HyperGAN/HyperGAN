@@ -5,8 +5,14 @@ Torch-free so lightweight installs and tests can import it.
 from pathlib import Path
 import ast
 import sys
+import threading
+import weakref
 
 from .run_controller import FatalExecutionError
+
+_SAFE_MAIN_SPECS = frozenset({'__main__', 'hypergan.cli'})
+_CACHE_LOCK = threading.Lock()
+_GUARDED_LINES_BY_CODE = weakref.WeakKeyDictionary()
 
 
 def _is_main_check(test):
@@ -27,6 +33,25 @@ def _main_guard_lines(path):
             if isinstance(node, ast.If) and _is_main_check(node.test)]
 
 
+def _guarded_lines_for(code, path):
+    """Cached ``if __name__ == "__main__":`` line ranges for a live module code object.
+
+    A running ``<module>`` frame keeps its startup bytecode line numbers even if
+    the source file on disk is edited mid-run. Caching per live code object
+    prevents re-parsing a mutated file and comparing stale bytecode ``f_lineno``
+    values against shifted AST line ranges.
+    """
+    key = str(path)
+    with _CACHE_LOCK:
+        by_path = _GUARDED_LINES_BY_CODE.get(code)
+        if by_path is not None and key in by_path:
+            return by_path[key]
+    guarded = tuple(_main_guard_lines(path))
+    with _CACHE_LOCK:
+        by_path = _GUARDED_LINES_BY_CODE.setdefault(code, {})
+        return by_path.setdefault(key, guarded)
+
+
 def unguarded_main_call():
     """``(path, line)`` when this call came from a script's unguarded top level, else None.
 
@@ -37,23 +62,23 @@ def unguarded_main_call():
     """
     main = sys.modules.get('__main__')
     spec_name = getattr(getattr(main, '__spec__', None), 'name', None)
-    if spec_name is not None and (spec_name == '__main__' or spec_name.endswith('.__main__')):
-        return None  # spawn does not re-run a package's __main__ (python -m pkg).
+    if spec_name is not None and (spec_name in _SAFE_MAIN_SPECS or spec_name.endswith('.__main__')):
+        return None  # spawn skips package __main__ (python -m pkg) and hypergan.cli is guarded.
     path = getattr(main, '__file__', None)
     if main is None or path is None:
         return None  # Interactive sessions and ``python -c`` have nothing to re-run.
-    frame, lines = sys._getframe(1), []
+    frame, calls = sys._getframe(1), []
     while frame is not None:
         if frame.f_globals is main.__dict__ and frame.f_code.co_name == '<module>':
-            lines.append(frame.f_lineno)
+            calls.append((frame.f_code, frame.f_lineno))
         frame = frame.f_back
-    if not lines:
+    if not calls:
         return None
-    try:
-        guarded = _main_guard_lines(path)
-    except (OSError, SyntaxError, UnicodeDecodeError):
-        return None
-    for line in lines:
+    for code, line in calls:
+        try:
+            guarded = _guarded_lines_for(code, path)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
         if not any(start <= line <= end for start, end in guarded):
             return path, line
     return None

@@ -627,8 +627,11 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     _persist_attempt(context)
     index, attempt_id, attempt_dir = context.attempt_index, context.attempt_id, context.attempt_dir
     custom_metrics = ScalarMetrics(config)
-    catalog = metric_catalog(config)
-    catalog_revision = publish_catalog(run_dir, config)
+    catalog_config = config
+    if not catalog_config.get('federated') and callable(getattr(execution, 'federated_manifest_summary', None)):
+        catalog_config = dict(config, federated={'role': 'master'})
+    catalog = metric_catalog(catalog_config)
+    catalog_revision = publish_catalog(run_dir, catalog_config)
     has_train_metrics = any(
         not d['source'].startswith(('custom:', 'preview:'))
         for d in catalog['metrics'].values()
@@ -790,6 +793,11 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             return
         manifest['seconds'] = now - started
         manifest['training_seconds'] = training_seconds(now)
+        fed_summary_fn = getattr(execution, 'federated_manifest_summary', None)
+        if callable(fed_summary_fn):
+            fed_summary = fed_summary_fn()
+            if fed_summary is not None:
+                manifest['federated'] = _json_value(fed_summary)
         journal.publish(manifest, wait=wait)
         last_published = now
 
@@ -1211,6 +1219,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         last_summary_write = 0.0
         pending_summary_metrics = None
         while manifest['steps'] < config['training']['steps']:
+            if getattr(execution, 'training_complete', False):
+                break
             if stop is not None and stop.reason:
                 manifest['stop_reason'] = stop.reason
                 break
@@ -1252,6 +1262,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             manifest.update(samples_seen=progress['samples_seen'], training_seconds=progress['training_seconds'])
             is_attempt_final = (
                 completed.step >= config['training']['steps']
+                or bool(getattr(execution, 'training_complete', False))
                 or (stop_after_steps is not None and attempt_steps >= stop_after_steps)
             )
             decision = metric_cadence.observe_and_decide(
@@ -1376,7 +1387,13 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             artifacts = execution.inference(bundle_dir, identity)
             manifest.update(bundle_path=str(artifacts.bundle_path), sample_path=str(artifacts.sample_path))
         shutdown()
-        manifest['status'] = 'complete' if manifest['steps'] == config['training']['steps'] else 'stopped'
+        completed_training = (
+            manifest['steps'] == config['training']['steps']
+            or (bool(getattr(execution, 'training_complete', False))
+                and not is_stopping()
+                and not manifest.get('stop_reason'))
+        )
+        manifest['status'] = 'complete' if completed_training else 'stopped'
         publish()
         emit(manifest['status'], stop_reason=manifest['stop_reason'], checkpoint_path=manifest['checkpoint_path'])
         write_summary_json(run_dir, manifest, metrics=pending_summary_metrics, status=manifest['status'])

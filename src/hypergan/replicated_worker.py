@@ -154,6 +154,23 @@ def _inference(state, payload):
         torch.set_num_threads(threads)
 
 
+def _validate_fed_attempt_path(context, raw_path, *, must_exist=False):
+    path = Path(raw_path)
+    attempt_dir = Path(context['attempt_dir']).resolve()
+    if (not path.is_absolute() or path != path.resolve()
+            or path.parent.parent != attempt_dir
+            or not path.parent.name.startswith('.fed-')
+            or not path.parent.is_dir() or path.parent.is_symlink()
+            or path.is_symlink()):
+        raise ValueError('Federated payload path differs from the current attempt')
+    if must_exist:
+        if not path.is_file():
+            raise ValueError('Federated payload file is missing')
+    elif path.exists():
+        raise ValueError('Federated payload destination already exists')
+    return path
+
+
 def handle_command(state, operation, payload):
     trainer, context = state['trainer'], state['context']
     _ready(state)
@@ -260,4 +277,101 @@ def handle_command(state, operation, payload):
             trainer._poisoned = True
             trainer.checkpoint_ready = False
             raise
+    if operation == 'fed-info':
+        from .federated.island import serialize_state_spec, trainer_federated_info
+        from .federated.state import FederatedStateSpec
+        from .run_state import atomic_json
+
+        def gather_info():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            info = trainer_federated_info(trainer, spec)
+            if not state.get('follower') and state['rank'] == 0:
+                spec_path = payload.get('spec_path') if isinstance(payload, dict) else None
+                if spec_path is not None:
+                    dest = _validate_fed_attempt_path(context, spec_path, must_exist=False)
+                    atomic_json(dest, serialize_state_spec(spec))
+            return info
+
+        info = trainer._phase('federated info', gather_info, force=True)
+        trainer._agree('federated identity', (info['config_sha256'], info['frozen_sha256']), force=True)
+        return {**_ready(state), **({'fed_info': info} if (not state.get('follower') and state['rank'] == 0) else {})}
+    if operation == 'fed-extract':
+        from .federated.island import read_payload_file, write_payload_file
+        from .federated.state import FederatedStateSpec, extract_trainable_state
+
+        trainer.synchronize_replicas()
+
+        def extract():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            dest = _validate_fed_attempt_path(context, payload['path'], must_exist=False)
+            base_buffers = None
+            bb_path = payload.get('base_buffers_path')
+            if bb_path is not None:
+                bb_file = _validate_fed_attempt_path(context, bb_path, must_exist=True)
+                base_buffers = read_payload_file(bb_file)
+            ts = extract_trainable_state(
+                trainer,
+                spec,
+                base_buffers=base_buffers,
+                include_optimizer=bool(payload.get('include_optimizer', True)),
+                include_ema=bool(payload.get('include_ema', False)),
+            )
+            write_payload_file(dest, ts.to_wire_dict())
+            return {'path': str(dest), 'stats': ts.stats}
+
+        extracted = trainer._phase('federated extract', extract, force=True)
+        return {**_ready(state), **(extracted if extracted is not None else {})}
+    if operation == 'fed-apply':
+        from .federated.island import apply_replicated_broadcast_state, read_payload_file
+        from .federated.state import FederatedStateSpec, TrainableState
+
+        sync_step = payload.get('sync_step')
+        sync_optimizer_mode = str(payload.get('sync_optimizer_mode', 'merge'))
+        apply_ema = bool(payload.get('apply_ema', False))
+        trainer._agree('federated apply args', (sync_step, sync_optimizer_mode, apply_ema), force=True)
+
+        def load_rank0():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
+            return TrainableState.from_wire_dict(read_payload_file(src))
+
+        trainer.checkpoint_ready = False
+        try:
+            loaded_state = trainer._phase('federated apply load', load_rank0, force=True)
+            apply_replicated_broadcast_state(
+                trainer,
+                state['fed_spec'],
+                loaded_state,
+                sync_step=sync_step,
+                sync_optimizer_mode=sync_optimizer_mode,
+                apply_ema=apply_ema,
+            )
+            trainer.checkpoint_ready = True
+            return _ready(state)
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-seed':
+        from .federated.island import seed_trainer_streams
+
+        worker_id = payload.get('worker_id') if isinstance(payload, dict) else None
+        if type(worker_id) is not int or worker_id < 0:
+            raise ValueError(f'fed-seed requires a non-negative integer worker_id, got {worker_id!r}')
+        trainer._agree('federated seed worker_id', worker_id, force=True)
+        trainer._phase('federated seed', lambda: seed_trainer_streams(trainer, worker_id, rank=int(trainer.rank)), force=True)
+        return _ready(state)
     raise ValueError(f'Unknown replicated execution operation: {operation}')

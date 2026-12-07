@@ -414,6 +414,85 @@ class ReplicatedExecution:
         except BaseException as error:
             self._fail(error)
 
+    def _fed_attempt_dir(self):
+        if self.context is None:
+            raise ValueError('Configure an immutable attempt before running federated operations')
+        attempt_dir = Path(self.context['attempt_dir']).resolve()
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        return attempt_dir
+
+    def fed_info(self):
+        """Query federated handshake digests, accounting stats, and state spec from rank 0."""
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-info-', dir=attempt_dir) as tmp:
+            spec_path = Path(tmp) / 'spec.json'
+            results = self._results(self._command('fed-info', {'spec_path': str(spec_path)}), expected_step=self.step)
+            try:
+                self.service.assert_healthy()
+                info = dict(results[0]['fed_info'])
+                spec_dict = json.loads(spec_path.read_text(encoding='utf-8')) if spec_path.is_file() else None
+                return info, spec_dict
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_extract(self, *, base_buffers=None, include_optimizer=True, include_ema=False):
+        """Extract strictly trainable state from rank 0 via zero-pickle attempt-local file."""
+        from .federated.island import read_payload_file, write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-extract-', dir=attempt_dir) as tmp:
+            out_path = Path(tmp) / 'state.hgfd'
+            payload = {
+                'path': str(out_path),
+                'include_optimizer': bool(include_optimizer),
+                'include_ema': bool(include_ema),
+                'base_buffers_path': None,
+            }
+            if base_buffers is not None:
+                bb_path = Path(tmp) / 'base_buffers.hgfd'
+                write_payload_file(bb_path, base_buffers)
+                payload['base_buffers_path'] = str(bb_path)
+            results = self._results(self._command('fed-extract', payload), expected_step=self.step)
+            try:
+                self.service.assert_healthy()
+                if results[0].get('path') != str(out_path) or not out_path.is_file():
+                    raise ValueError('Replicated federated extract did not produce expected payload file')
+                return read_payload_file(out_path)
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_apply(self, state_wire_dict, *, sync_step=None, sync_optimizer_mode='merge', apply_ema=False):
+        """Apply a TrainableState wire dict on rank 0 and broadcast bit-identically across island ranks."""
+        from .federated.island import write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        expected_step = int(sync_step) if sync_step is not None else self.step
+        with tempfile.TemporaryDirectory(prefix='.fed-apply-', dir=attempt_dir) as tmp:
+            in_path = Path(tmp) / 'state.hgfd'
+            write_payload_file(in_path, state_wire_dict)
+            results = self._results(
+                self._command('fed-apply', {
+                    'path': str(in_path),
+                    'sync_step': None if sync_step is None else int(sync_step),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                }),
+                expected_step=expected_step,
+            )
+            try:
+                self.service.assert_healthy()
+                self.step = int(results[0]['step'])
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_seed(self, worker_id):
+        """Deterministically seed all island ranks for federated ``worker_id``."""
+        if type(worker_id) is not int or worker_id < 0:
+            raise ValueError(f'worker_id must be a non-negative integer, got {worker_id!r}')
+        self._results(self._command('fed-seed', {'worker_id': int(worker_id)}), expected_step=self.step)
+        try:
+            self.service.assert_healthy()
+        except BaseException as error:
+            self._fail(error)
+
     @property
     def inference_available(self):
         return self._inference_available

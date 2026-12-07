@@ -124,7 +124,8 @@ _FEDERATED_GROUP_DESCRIPTION = (
     "Examples: "
     "local 2-GPU: `hypergan train model.toml --devices 0,1 --federated local`; "
     "master: `hypergan train model.toml --federated master --fed-bind 0.0.0.0:29600`; "
-    "worker: `hypergan train model.toml --federated worker --fed-master tcp://HOST:29600`."
+    "worker: `hypergan train model.toml --federated worker --fed-master tcp://HOST:29600`; "
+    "zero-config TLS join: `hypergan join tls://HOST:29600?pin=sha256:... --devices 0`."
 )
 
 _FEDERATED_CLI_MAP = (
@@ -134,6 +135,7 @@ _FEDERATED_CLI_MAP = (
     ("fed_token", "token"),
     ("fed_islands", "islands"),
     ("fed_node_id", "node_id"),
+    ("fed_label", "label"),
     ("fed_warmup", "warmup_steps"),
     ("fed_sync_every", "sync_every_steps"),
     ("fed_stagger", "stagger_offset"),
@@ -146,11 +148,25 @@ _FEDERATED_CLI_MAP = (
     ("fed_staleness", "staleness_decay"),
     ("fed_quorum", "quorum"),
     ("fed_quorum_grace", "quorum_grace_seconds"),
+    ("fed_quorum_agg", "quorum_aggregator"),
     ("fed_opt_sync", "sync_optimizer_state"),
     ("fed_ema_mode", "ema_mode"),
     ("fed_wire_dtype", "wire_dtype"),
     ("fed_max_delta_norm", "max_delta_norm"),
     ("fed_fail_on_worker_error", "fail_on_worker_error"),
+    ("fed_heartbeat", "heartbeat_interval"),
+    ("fed_lease", "worker_lease_seconds"),
+    ("fed_reconnect_max", "reconnect_max_seconds"),
+    ("fed_max_round_seconds", "max_round_seconds"),
+    ("fed_min_round_steps", "min_round_steps"),
+    ("fed_step_scale_mode", "step_scale_mode"),
+    ("fed_outlier_mad", "outlier_mad_sigma"),
+    ("fed_strike_limit", "worker_strike_limit"),
+    ("fed_strict_config", "strict_config_parity"),
+    ("fed_tls", "tls"),
+    ("fed_tls_cert", "tls_cert"),
+    ("fed_tls_key", "tls_key"),
+    ("fed_tls_pin", "tls_pin"),
 )
 
 
@@ -160,9 +176,12 @@ def _add_federated_options(parser):
         EMA_MODES,
         MERGE_RULES,
         OPT_SYNC_MODES,
+        QUORUM_AGGREGATORS,
         ROLES,
         STALENESS_MODES,
+        STEP_SCALE_MODES,
         STOP_ON_MODES,
+        TLS_MODES,
         WIRE_DTYPES,
     )
 
@@ -173,15 +192,15 @@ def _add_federated_options(parser):
     )
     group.add_argument(
         "--fed-bind", default=None, metavar="HOST:PORT",
-        help="TCP bind address for master/local coordinator (default: 0.0.0.0:29600 for master, 127.0.0.1:0 for local)",
+        help="TCP/TLS bind address for master/local coordinator (default: 0.0.0.0:29600 for master, 127.0.0.1:0 for local)",
     )
     group.add_argument(
-        "--fed-master", default=None, metavar="tcp://HOST:PORT",
-        help="master TCP URI required for --federated worker (e.g. tcp://10.0.0.1:29600)",
+        "--fed-master", default=None, metavar="tcp://HOST:PORT or tls://HOST:PORT",
+        help="master URI required for --federated worker (tcp://HOST:PORT or tls://HOST:PORT[?pin=sha256:<64hex>])",
     )
     group.add_argument(
         "--fed-token", default=None, metavar="TOKEN",
-        help="optional shared bearer token for TCP auth (or set HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
+        help="optional shared bearer token for TCP/TLS auth (or set HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
     )
     group.add_argument(
         "--fed-islands", default=None, metavar="SPEC",
@@ -192,16 +211,20 @@ def _add_federated_options(parser):
         help="explicit positive integer worker_id (>= 1) for --federated worker (default: auto-assigned by master)",
     )
     group.add_argument(
+        "--fed-label", default=None, metavar="LABEL",
+        help="optional human-readable worker label displayed in Swarm Observatory telemetry",
+    )
+    group.add_argument(
         "--fed-warmup", type=_non_negative_int, default=None, metavar="STEPS",
         help="master-only solo warmup steps before publishing v0 to workers (default: 0)",
     )
     group.add_argument(
         "--fed-sync-every", type=_positive_int, default=None, metavar="STEPS",
-        help="local steps each worker trains between TCP syncs with master (default: 100)",
+        help="local steps each worker trains between TCP/TLS syncs with master (default: 100)",
     )
     group.add_argument(
         "--fed-stagger", type=_non_negative_int, default=None, metavar="STEPS",
-        help="per-worker first-round step offset ((worker_id - 1) * N) to stagger sync arrivals (default: 0)",
+        help="per-worker first-round step offset to stagger initial sync arrivals (default: 0)",
     )
     group.add_argument(
         "--fed-cooldown", type=_non_negative_int, default=None, metavar="STEPS",
@@ -240,8 +263,12 @@ def _add_federated_options(parser):
         help="max seconds (> 0) to wait for a full quorum_diloco batch before merging partial arrivals (default: 5.0)",
     )
     group.add_argument(
+        "--fed-quorum-agg", choices=QUORUM_AGGREGATORS, default=None,
+        help="quorum batch aggregator for quorum_diloco: mean (default) or trimmed_mean (drops top norm outlier when K>=3)",
+    )
+    group.add_argument(
         "--fed-opt-sync", choices=OPT_SYNC_MODES, default=None,
-        help="optimizer and regularizer state sync policy: merge (default), master, or local",
+        help="optimizer and regularizer state sync policy: merge (default), moments_only, master, or local",
     )
     group.add_argument(
         "--fed-ema-mode", choices=EMA_MODES, default=None,
@@ -254,6 +281,58 @@ def _add_federated_options(parser):
     group.add_argument(
         "--fed-max-delta-norm", type=_non_negative_float, default=None, metavar="NORM",
         help="global L2 clip norm for incoming worker deltas; 0 disables clipping (default: 0.0)",
+    )
+    group.add_argument(
+        "--fed-heartbeat", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="worker heartbeat interval in seconds (> 0, must be < --fed-lease; default: 10.0)",
+    )
+    group.add_argument(
+        "--fed-lease", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="master lease timeout in seconds before silent workers are marked dropped (default: 45.0)",
+    )
+    group.add_argument(
+        "--fed-reconnect-max", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="maximum total seconds a worker retries transient disconnects before exiting; 0 disables (default: 600.0)",
+    )
+    group.add_argument(
+        "--fed-max-round-seconds", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="wall-clock round cap in seconds for heterogeneous workers; 0 disables time capping (default: 0.0)",
+    )
+    group.add_argument(
+        "--fed-min-round-steps", type=_positive_int, default=None, metavar="STEPS",
+        help="minimum local steps a worker completes before --fed-max-round-seconds can end a round (default: 5)",
+    )
+    group.add_argument(
+        "--fed-step-scale-mode", choices=STEP_SCALE_MODES, default=None,
+        help="work-conserving delta step scaling for partial rounds: auto (default), linear, sqrt, or none",
+    )
+    group.add_argument(
+        "--fed-outlier-mad", type=_non_negative_float, default=None, metavar="SIGMA",
+        help="rolling MAD z-score threshold to hard-reject flaky-GPU delta norm outliers; 0 disables (default: 5.0)",
+    )
+    group.add_argument(
+        "--fed-strike-limit", type=_non_negative_int, default=None, metavar="N",
+        help="consecutive rejection strikes before master auto-quarantines a worker; 0 disables (default: 3)",
+    )
+    group.add_argument(
+        "--fed-strict-config", action="store_true", default=None,
+        help="require exact legacy config_sha256 parity on REGISTER instead of 3-tier heterogeneous contracts",
+    )
+    group.add_argument(
+        "--fed-tls", choices=TLS_MODES, default=None,
+        help="coordinator transport TLS mode: off (default), auto (ephemeral self-signed cert + pin), or cert",
+    )
+    group.add_argument(
+        "--fed-tls-cert", default=None, metavar="PATH",
+        help="PEM certificate file path required when --fed-tls cert is enabled",
+    )
+    group.add_argument(
+        "--fed-tls-key", default=None, metavar="PATH",
+        help="PEM private key file path required when --fed-tls cert is enabled",
+    )
+    group.add_argument(
+        "--fed-tls-pin", default=None, metavar="sha256:HEX",
+        help="expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') for worker verification",
     )
     group.add_argument(
         "--fed-fail-on-worker-error", action="store_true", default=None,
@@ -733,6 +812,86 @@ def _parser():
 
     resume = commands.add_parser("resume", help="Continue a complete training checkpoint on its recorded device")
     _add_train_and_resume_arguments(resume, is_resume=True)
+
+    from .config import VALID_TRAINING_PRECISIONS
+
+    join_cmd = commands.add_parser(
+        "join",
+        help="Join a federated swarm as a worker by fetching the Master contract over TCP/TLS",
+    )
+    join_cmd.add_argument(
+        "master_uri",
+        metavar="MASTER_URI",
+        help="master coordinator URI: tcp://HOST:PORT or tls://HOST:PORT[?pin=sha256:<64hex>]",
+    )
+    join_cmd.add_argument(
+        "--run-dir", type=Path, default=None,
+        help="local worker run directory for receipts (default: auto-generated runs/worker-<short>)",
+    )
+    join_cmd.add_argument(
+        "-d", "--devices", default=None,
+        help="GPU device(s) for single-device or replicated worker island (e.g. '0', '0,1', 'cpu')",
+    )
+    join_cmd.add_argument(
+        "--device", default=None,
+        help="explicit execution device override (e.g. cpu, cuda, cuda:0)",
+    )
+    join_cmd.add_argument(
+        "--batch-size", type=_positive_int, default=None, metavar="N",
+        help="worker-local batch size override for heterogeneous GPU VRAM",
+    )
+    join_cmd.add_argument(
+        "--precision", choices=VALID_TRAINING_PRECISIONS, default=None,
+        help="worker-local training precision override (float32 or bf16_channels_last)",
+    )
+    join_cmd.add_argument(
+        "--data-root", type=Path, default=None, metavar="PATH",
+        help="local dataset directory path overriding Master's data.args.root",
+    )
+    join_cmd.add_argument(
+        "--label", default=None, metavar="LABEL",
+        help="human-readable worker label shown in Master logs and Swarm Observatory",
+    )
+    join_cmd.add_argument(
+        "--pin", "--fed-tls-pin", dest="tls_pin", default=None, metavar="sha256:HEX",
+        help="expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>')",
+    )
+    join_cmd.add_argument(
+        "--token", "--fed-token", dest="token", default=None, metavar="TOKEN",
+        help="bearer token for master auth (prefer HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
+    )
+    join_cmd.add_argument(
+        "--max-round-seconds", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="wall-clock cap per local worker round in seconds; 0 disables (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--sync-every", type=_positive_int, default=None, metavar="STEPS",
+        help="local step cap per worker sync round (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--heartbeat", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="heartbeat interval in seconds (> 0; default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--reconnect-max", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="maximum seconds to retry transient disconnects before exiting; 0 disables (default: 600.0)",
+    )
+    join_cmd.add_argument(
+        "--max-seconds", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="stop worker cleanly after this wall-time budget",
+    )
+    join_cmd.add_argument(
+        "--stop-after-steps", type=_positive_int, default=None, metavar="STEPS",
+        help="stop worker cleanly after this many local training steps",
+    )
+    join_cmd.add_argument(
+        "--trust-remote-config", action="store_true", default=False,
+        help="allow arbitrary custom module:object factories in Master's fetched contract (disabled by default)",
+    )
+    join_cmd.add_argument(
+        "--json", action="store_true", default=False,
+        help="output worker receipt as JSON",
+    )
     sample = commands.add_parser("sample", help="Sample a saved reference model (requires the train extra)")
     sample.add_argument("run_dir", nargs="?", type=str, default=None, help="run directory, slug, short ID, name, or standalone .pt bundle file (default: active or latest run)")
     sample.add_argument("--count", type=_positive_int, default=16, help="number of samples to generate (default: 16)")
@@ -1427,15 +1586,35 @@ def _print_training_header(run_dir: Path, experiment_name: str, device: str, das
         fed_role = getattr(federated, "role", None)
         fed_merge = getattr(federated, "merge_rule", None)
         fed_sync = getattr(federated, "sync_every_steps", None)
+        fed_tls = getattr(federated, "tls", "off")
+        fed_pin = getattr(federated, "tls_pin", None)
+        fed_hb = getattr(federated, "heartbeat_interval", None)
+        fed_lease = getattr(federated, "worker_lease_seconds", None)
+        fed_opt = getattr(federated, "sync_optimizer_state", None)
         if fed_role == "local":
             islands_str = "; ".join(getattr(federated, "islands", ()) or ())
-            print(f"Federated:      local (islands={islands_str}, merge={fed_merge}, sync_every={fed_sync})", file=sys.stderr)
+            local_parts = [f"islands={islands_str}", f"merge={fed_merge}", f"sync_every={fed_sync}"]
+            if fed_tls and fed_tls != "off":
+                local_parts.append(f"tls={fed_tls}")
+            print(f"Federated:      local ({', '.join(local_parts)})", file=sys.stderr)
         elif fed_role == "master":
             fed_bind = getattr(federated, "bind", None)
-            print(f"Federated:      master (bind={fed_bind}, merge={fed_merge}, sync_every={fed_sync})", file=sys.stderr)
+            master_parts = [f"bind={fed_bind}", f"merge={fed_merge}", f"sync_every={fed_sync}"]
+            if fed_opt:
+                master_parts.append(f"opt={fed_opt}")
+            if fed_hb is not None and fed_lease is not None:
+                master_parts.append(f"heartbeat={fed_hb:g}s/lease={fed_lease:g}s")
+            if fed_tls and fed_tls != "off":
+                master_parts.append(f"tls={fed_tls}")
+            if fed_pin:
+                master_parts.append(f"pin={fed_pin}")
+            print(f"Federated:      master ({', '.join(master_parts)})", file=sys.stderr)
         elif fed_role == "worker":
             fed_master = getattr(federated, "master", None)
-            print(f"Federated:      worker (master={fed_master}, sync_every={fed_sync})", file=sys.stderr)
+            worker_parts = [f"master={fed_master}", f"sync_every={fed_sync}"]
+            if fed_pin:
+                worker_parts.append(f"pin={fed_pin}")
+            print(f"Federated:      worker ({', '.join(worker_parts)})", file=sys.stderr)
 
     import platform
     print(f"Environment:    Python {platform.python_version()} ({sys.executable})", file=sys.stderr)
@@ -2605,6 +2784,67 @@ def _dispatch(args, *, output=None):
                 run_manifest = prepared.run(on_event=output.progress)
                 dash_footer = getattr(args, "_dashboard_url", None) or ("headless (viewer disabled)" if args.no_server else None)
                 output.result(run_manifest, run_dir=args.run_dir, human=human_footer, dashboard_url=dash_footer)
+        elif args.command == "join":
+            import uuid
+            from .federated.config import (
+                DEFAULT_TOKEN_ENV,
+                _validate_master_uri,
+                _validate_tls_pin,
+            )
+
+            master_uri = _validate_master_uri(args.master_uri)
+            tls_pin = None if args.tls_pin is None else _validate_tls_pin(args.tls_pin, "--pin")
+            if "?pin=" in master_uri and tls_pin is not None:
+                uri_pin = master_uri.split("?pin=", 1)[1]
+                if uri_pin != tls_pin:
+                    raise ValueError(
+                        f"Conflicting TLS pins between master_uri ({uri_pin}) and --pin ({tls_pin})"
+                    )
+
+            join_run_dir = Path(args.run_dir) if args.run_dir is not None else (Path("runs") / f"worker-{uuid.uuid4().hex[:8]}")
+            eff_token = args.token
+            if eff_token is None:
+                env_token = os.environ.get(DEFAULT_TOKEN_ENV)
+                if env_token and env_token.strip():
+                    eff_token = env_token
+
+            fed_ov: dict[str, object] = {}
+            if args.heartbeat is not None:
+                fed_ov["heartbeat_interval"] = args.heartbeat
+            if args.reconnect_max is not None:
+                fed_ov["reconnect_max_seconds"] = args.reconnect_max
+
+            from .federated.worker import join_federated_swarm
+
+            receipt = join_federated_swarm(
+                master_uri,
+                join_run_dir,
+                token=eff_token,
+                tls_pin=tls_pin,
+                devices=args.devices,
+                device=args.device,
+                batch_size=args.batch_size,
+                precision=args.precision,
+                data_root=args.data_root,
+                label=args.label,
+                max_round_seconds=args.max_round_seconds,
+                sync_every_steps=args.sync_every,
+                federated_overrides=(fed_ov or None),
+                trust_remote_config=bool(args.trust_remote_config),
+                max_seconds=args.max_seconds,
+                stop_after_steps=args.stop_after_steps,
+            )
+            if getattr(args, "json", False):
+                _print_json(receipt)
+            elif not getattr(args, "quiet", False):
+                if isinstance(receipt, dict):
+                    wid = receipt.get("worker_id", "?")
+                    reason = receipt.get("exit_reason", receipt.get("status", "completed"))
+                    l_steps = receipt.get("local_steps", receipt.get("total_local_steps", 0))
+                    syncs = receipt.get("syncs", receipt.get("sync_count", 0))
+                    print(f"Worker {wid} finished ({reason}): local_steps={l_steps}, syncs={syncs}, run_dir={join_run_dir}")
+                else:
+                    print(receipt)
         elif args.command == "sample":
             raw_inputs = getattr(args, "inputs", None) or []
             parsed_inputs = None

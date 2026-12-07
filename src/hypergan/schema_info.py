@@ -8,9 +8,12 @@ from .federated.config import (
     EMA_MODES,
     MERGE_RULES,
     OPT_SYNC_MODES,
+    QUORUM_AGGREGATORS,
     ROLES,
     STALENESS_MODES,
+    STEP_SCALE_MODES,
     STOP_ON_MODES,
+    TLS_MODES,
     WIRE_DTYPES,
     FederatedConfig,
 )
@@ -601,7 +604,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "master": {
                     "type": "string",
-                    "description": "Master TCP endpoint URI ('tcp://<host>:<port>', port 1-65535). Required when role='worker'.",
+                    "description": "Master TCP/TLS endpoint URI ('tcp://<host>:<port>' or 'tls://<host>:<port>[?pin=sha256:<64hex>]', port 1-65535). Required when role='worker'.",
                 },
                 "token": {
                     "type": "string",
@@ -691,7 +694,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "sync_optimizer_state": {
                     "type": "string",
-                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'master', or 'local').",
+                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v18 feedback controllers strictly Master-owned.",
                     "choices": list(OPT_SYNC_MODES),
                     "default": _FED_DEFAULTS.sync_optimizer_state,
                 },
@@ -736,6 +739,125 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "boolean",
                     "description": "Whether the master/local orchestrator immediately aborts the run when a worker island fails.",
                     "default": _FED_DEFAULTS.fail_on_worker_error,
+                },
+                "heartbeat_interval": {
+                    "type": "number",
+                    "description": "Worker heartbeat cadence in seconds (> 0.0; must be strictly less than worker_lease_seconds).",
+                    "default": _FED_DEFAULTS.heartbeat_interval,
+                },
+                "worker_lease_seconds": {
+                    "type": "number",
+                    "description": "Master lease expiry window in seconds (> heartbeat_interval) before silent workers transition to dropped.",
+                    "default": _FED_DEFAULTS.worker_lease_seconds,
+                },
+                "reconnect_max_seconds": {
+                    "type": "number",
+                    "description": "Maximum total seconds (>= 0.0) a worker retries transient disconnects with jittered backoff before exiting (0 disables retries).",
+                    "default": _FED_DEFAULTS.reconnect_max_seconds,
+                },
+                "reconnect_max_backoff": {
+                    "type": "number",
+                    "description": "Per-attempt ceiling in seconds (> 0.0) for worker exponential reconnect backoff.",
+                    "default": _FED_DEFAULTS.reconnect_max_backoff,
+                },
+                "preemption_flush_timeout": {
+                    "type": "number",
+                    "description": "Maximum seconds (> 0.0) allowed for a worker's SIGTERM/spot-preemption partial-round final flush.",
+                    "default": _FED_DEFAULTS.preemption_flush_timeout,
+                },
+                "min_flush_steps": {
+                    "type": "integer",
+                    "description": "Minimum local steps (>= 1) completed mid-round before a preempted worker attempts a final partial-round flush.",
+                    "default": _FED_DEFAULTS.min_flush_steps,
+                },
+                "max_snapshot_lag": {
+                    "type": "integer",
+                    "description": "Maximum master-step lag (>= 0) tolerated before a newly joining worker triggers a fresh master snapshot refresh.",
+                    "default": _FED_DEFAULTS.max_snapshot_lag,
+                },
+                "max_connections": {
+                    "type": "integer",
+                    "description": "Maximum concurrent TCP/TLS worker connections (>= 1) served by the master coordinator.",
+                    "default": _FED_DEFAULTS.max_connections,
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional human-readable worker label shown in master logs and Swarm Observatory roster.",
+                },
+                "max_round_seconds": {
+                    "type": "number",
+                    "description": "Optional wall-clock cap in seconds (>= 0.0) per worker local round for heterogeneous GPUs (0.0 disables time capping).",
+                    "default": _FED_DEFAULTS.max_round_seconds,
+                },
+                "min_round_steps": {
+                    "type": "integer",
+                    "description": "Minimum local steps (>= 1) a worker completes before max_round_seconds can end a round early.",
+                    "default": _FED_DEFAULTS.min_round_steps,
+                },
+                "step_scale_mode": {
+                    "type": "string",
+                    "description": "Work-conserving delta scaling mode for partial/heterogeneous rounds ('auto', 'linear', 'sqrt', or 'none'). 'auto' selects 'sqrt' when max_round_seconds > 0 and 'linear' otherwise.",
+                    "choices": list(STEP_SCALE_MODES),
+                    "default": _FED_DEFAULTS.step_scale_mode,
+                },
+                "allow_heterogeneous_batch_size": {
+                    "type": "boolean",
+                    "description": "Whether workers with a different local batch size than master may join under 3-tier contracts.",
+                    "default": _FED_DEFAULTS.allow_heterogeneous_batch_size,
+                },
+                "allow_heterogeneous_precision": {
+                    "type": "boolean",
+                    "description": "Whether workers with a different training precision (e.g. float32 vs bf16_channels_last) may join under 3-tier contracts.",
+                    "default": _FED_DEFAULTS.allow_heterogeneous_precision,
+                },
+                "strict_config_parity": {
+                    "type": "boolean",
+                    "description": "Whether master enforces strict legacy config_sha256 parity instead of 3-tier heterogeneous model/data/frozen contracts.",
+                    "default": _FED_DEFAULTS.strict_config_parity,
+                },
+                "outlier_mad_sigma": {
+                    "type": "number",
+                    "description": "Per-component rolling log-MAD z-score threshold (>= 0.0) to hard-reject delta norm outliers (0.0 disables).",
+                    "default": _FED_DEFAULTS.outlier_mad_sigma,
+                },
+                "outlier_soft_sigma": {
+                    "type": "number",
+                    "description": "Per-component rolling log-MAD z-score threshold (>= 0.0) to soft-clip elevated delta norms (0.0 disables).",
+                    "default": _FED_DEFAULTS.outlier_soft_sigma,
+                },
+                "max_gp_spike_ratio": {
+                    "type": "number",
+                    "description": "Maximum allowed worker gp_max / max(master_ema_gp, 1e-3) ratio (>= 0.0) before pre-unpack rejection (0.0 disables).",
+                    "default": _FED_DEFAULTS.max_gp_spike_ratio,
+                },
+                "worker_strike_limit": {
+                    "type": "integer",
+                    "description": "Consecutive rejection strike limit (>= 0) before master auto-quarantines a flaky/Byzantine worker (0 disables quarantine).",
+                    "default": _FED_DEFAULTS.worker_strike_limit,
+                },
+                "quorum_aggregator": {
+                    "type": "string",
+                    "description": "Batch aggregation rule for quorum_diloco ('mean' or 'trimmed_mean', which drops the highest-norm outlier when batch size >= 3).",
+                    "choices": list(QUORUM_AGGREGATORS),
+                    "default": _FED_DEFAULTS.quorum_aggregator,
+                },
+                "tls": {
+                    "type": "string",
+                    "description": "Coordinator TLS transport mode: 'off' (plain TCP), 'auto' (ephemeral self-signed cert + SHA-256 pin), or 'cert' (explicit PEM cert/key).",
+                    "choices": list(TLS_MODES),
+                    "default": _FED_DEFAULTS.tls,
+                },
+                "tls_cert": {
+                    "type": "string",
+                    "description": "Path to PEM TLS certificate file (required when tls='cert').",
+                },
+                "tls_key": {
+                    "type": "string",
+                    "description": "Path to PEM TLS private key file (required when tls='cert').",
+                },
+                "tls_pin": {
+                    "type": "string",
+                    "description": "Expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') verified in constant time by workers before sending auth tokens.",
                 },
             },
         },

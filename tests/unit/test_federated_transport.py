@@ -17,6 +17,17 @@ from pathlib import Path
 import pytest
 import torch
 
+from hypergan.federated.config import (
+    FEDERATED_FIELDS,
+    FEDERATED_LAUNCH_KEYS,
+    OPT_SYNC_MODES,
+    QUORUM_AGGREGATORS,
+    STEP_SCALE_MODES,
+    TLS_MODES,
+    FederatedConfig,
+    resolve_federated_config,
+    validate_federated_table,
+)
 from hypergan.federated.transport import (
     DEFAULT_MAX_PAYLOAD_BYTES,
     MAGIC,
@@ -29,11 +40,14 @@ from hypergan.federated.transport import (
     PayloadTooLargeError,
     PendingSync,
     RegisterResponse,
+    ReRegisterRequiredError,
     SyncResponse,
     TransportError,
+    WorkerQuarantinedError,
     pack_payload,
     parse_bind_address,
     parse_master_uri,
+    parse_master_uri_full,
     recv_frame,
     send_frame,
     unpack_payload,
@@ -1259,3 +1273,995 @@ def test_snapshot_isolation_and_rejected_merge_telemetry_and_lifecycle() -> None
 
     with pytest.raises(RuntimeError, match="cannot be restarted"):
         server.start()
+
+
+# ==============================================================================
+# 10. Swarm Resilience: Config Schema, TLS + Pinning, Leases, Idempotency & 3-Tier
+# ==============================================================================
+
+
+def test_swarm_config_schema_defaults_launch_keys_and_validation() -> None:
+    assert OPT_SYNC_MODES == ("merge", "moments_only", "master", "local")
+    assert STEP_SCALE_MODES == ("auto", "linear", "sqrt", "none")
+    assert QUORUM_AGGREGATORS == ("mean", "trimmed_mean")
+    assert TLS_MODES == ("off", "auto", "cert")
+
+    expected_new_launch_keys = {
+        "heartbeat_interval",
+        "worker_lease_seconds",
+        "reconnect_max_seconds",
+        "reconnect_max_backoff",
+        "preemption_flush_timeout",
+        "min_flush_steps",
+        "max_snapshot_lag",
+        "max_connections",
+        "label",
+        "tls",
+        "tls_cert",
+        "tls_key",
+        "tls_pin",
+    }
+    assert expected_new_launch_keys.issubset(set(FEDERATED_LAUNCH_KEYS))
+    assert set(FEDERATED_LAUNCH_KEYS) < set(FEDERATED_FIELDS)
+
+    cfg = FederatedConfig()
+    assert cfg.heartbeat_interval == 10.0
+    assert cfg.worker_lease_seconds == 45.0
+    assert cfg.reconnect_max_seconds == 600.0
+    assert cfg.reconnect_max_backoff == 30.0
+    assert cfg.preemption_flush_timeout == 20.0
+    assert cfg.min_flush_steps == 5
+    assert cfg.max_snapshot_lag == 25
+    assert cfg.max_connections == 256
+    assert cfg.label is None
+    assert cfg.max_round_seconds == 0.0
+    assert cfg.min_round_steps == 5
+    assert cfg.step_scale_mode == "auto"
+    assert cfg.allow_heterogeneous_batch_size is True
+    assert cfg.allow_heterogeneous_precision is True
+    assert cfg.strict_config_parity is False
+    assert cfg.outlier_mad_sigma == 5.0
+    assert cfg.outlier_soft_sigma == 3.5
+    assert cfg.max_gp_spike_ratio == 20.0
+    assert cfg.worker_strike_limit == 3
+    assert cfg.quorum_aggregator == "mean"
+    assert cfg.tls == "off"
+    assert cfg.tls_cert is None
+    assert cfg.tls_key is None
+    assert cfg.tls_pin is None
+
+    as_dict = cfg.to_dict()
+    assert set(as_dict.keys()) == set(FEDERATED_FIELDS)
+    assert json.loads(json.dumps(as_dict)) == as_dict
+
+    numerical = cfg.numerical_dict()
+    for key in expected_new_launch_keys:
+        assert key not in numerical
+    for key in (
+        "max_round_seconds",
+        "min_round_steps",
+        "step_scale_mode",
+        "allow_heterogeneous_batch_size",
+        "allow_heterogeneous_precision",
+        "strict_config_parity",
+        "outlier_mad_sigma",
+        "outlier_soft_sigma",
+        "max_gp_spike_ratio",
+        "worker_strike_limit",
+        "quorum_aggregator",
+    ):
+        assert key in numerical
+
+    # Valid full swarm table + TLS URI + uppercase pin normalization
+    upper_pin = "sha256:" + "AB" * 32
+    lower_pin = upper_pin.lower()
+    resolved = resolve_federated_config(
+        {
+            "role": "worker",
+            "master": f"tls://master.example.com:29600?pin={upper_pin}",
+            "sync_optimizer_state": "moments_only",
+            "heartbeat_interval": 5.0,
+            "worker_lease_seconds": 20.0,
+            "reconnect_max_seconds": 0.0,
+            "reconnect_max_backoff": 15.0,
+            "preemption_flush_timeout": 12.5,
+            "min_flush_steps": 3,
+            "max_snapshot_lag": 0,
+            "max_connections": 64,
+            "label": "  spot-4090-a  ",
+            "max_round_seconds": 180.0,
+            "min_round_steps": 4,
+            "step_scale_mode": "sqrt",
+            "allow_heterogeneous_batch_size": False,
+            "allow_heterogeneous_precision": False,
+            "strict_config_parity": True,
+            "outlier_mad_sigma": 6.0,
+            "outlier_soft_sigma": 4.0,
+            "max_gp_spike_ratio": 15.0,
+            "worker_strike_limit": 0,
+            "quorum_aggregator": "trimmed_mean",
+            "tls": "cert",
+            "tls_cert": "/tmp/cert.pem",
+            "tls_key": "/tmp/key.pem",
+            "tls_pin": upper_pin,
+        }
+    )
+    assert resolved is not None
+    assert resolved.master == f"tls://master.example.com:29600?pin={lower_pin}"
+    assert resolved.tls_pin == lower_pin
+    assert resolved.label == "spot-4090-a"
+    assert resolved.sync_optimizer_state == "moments_only"
+    assert resolved.step_scale_mode == "sqrt"
+    assert resolved.quorum_aggregator == "trimmed_mean"
+    assert resolved.tls == "cert"
+    assert validate_federated_table(resolved.to_dict()) == resolved.to_dict()
+
+    # IPv6 tls:// without pin
+    v_ipv6 = validate_federated_table({"role": "worker", "master": "tls://[::1]:29600"})
+    assert v_ipv6["master"] == "tls://[::1]:29600"
+
+    # Reject invalid values for all new fields
+    bad_cases: list[tuple[dict, str]] = [
+        ({"heartbeat_interval": 0.0}, "heartbeat_interval"),
+        ({"heartbeat_interval": -1.0}, "heartbeat_interval"),
+        ({"worker_lease_seconds": 0.0}, "worker_lease_seconds"),
+        ({"heartbeat_interval": 10.0, "worker_lease_seconds": 10.0}, "must be greater than"),
+        ({"heartbeat_interval": 15.0, "worker_lease_seconds": 10.0}, "must be greater than"),
+        ({"reconnect_max_seconds": -1.0}, "reconnect_max_seconds"),
+        ({"reconnect_max_backoff": 0.0}, "reconnect_max_backoff"),
+        ({"preemption_flush_timeout": 0.0}, "preemption_flush_timeout"),
+        ({"min_flush_steps": 0}, "min_flush_steps"),
+        ({"max_snapshot_lag": -1}, "max_snapshot_lag"),
+        ({"max_connections": 0}, "max_connections"),
+        ({"label": "   "}, "federated.label"),
+        ({"label": 123}, "federated.label"),
+        ({"max_round_seconds": -0.5}, "max_round_seconds"),
+        ({"min_round_steps": 0}, "min_round_steps"),
+        ({"step_scale_mode": "cubic"}, "step_scale_mode"),
+        ({"allow_heterogeneous_batch_size": "yes"}, "allow_heterogeneous_batch_size"),
+        ({"allow_heterogeneous_precision": 1}, "allow_heterogeneous_precision"),
+        ({"strict_config_parity": 0}, "strict_config_parity"),
+        ({"outlier_mad_sigma": -1.0}, "outlier_mad_sigma"),
+        ({"outlier_soft_sigma": -0.1}, "outlier_soft_sigma"),
+        ({"max_gp_spike_ratio": -2.0}, "max_gp_spike_ratio"),
+        ({"worker_strike_limit": -1}, "worker_strike_limit"),
+        ({"quorum_aggregator": "median"}, "quorum_aggregator"),
+        ({"tls": "strict"}, "federated.tls"),
+        ({"tls": "cert"}, "tls_cert and federated.tls_key are required"),
+        ({"tls": "cert", "tls_cert": "/tmp/c.pem"}, "tls_cert and federated.tls_key are required"),
+        ({"tls": "cert", "tls_key": "/tmp/k.pem"}, "tls_cert and federated.tls_key are required"),
+        ({"tls_cert": "   "}, "federated.tls_cert"),
+        ({"tls_key": ""}, "federated.tls_key"),
+        ({"tls_pin": "md5:" + "a" * 64}, "sha256"),
+        ({"tls_pin": "sha256:short"}, "sha256"),
+        ({"tls_pin": "sha256:" + "g" * 64}, "sha256"),
+        ({"master": "tcp://127.0.0.1:29600?pin=" + lower_pin}, "query string"),
+        ({"master": "tls://127.0.0.1:29600?foo=bar"}, "only supports"),
+        ({"master": "tls://127.0.0.1:29600?pin=bad"}, "sha256"),
+        ({"master": "tls://127.0.0.1:0"}, "between 1 and 65535"),
+        (
+            {
+                "role": "worker",
+                "master": f"tls://127.0.0.1:29600?pin={lower_pin}",
+                "tls_pin": "sha256:" + "00" * 32,
+            },
+            "Conflicting TLS pins",
+        ),
+    ]
+    for raw_bad, match_pat in bad_cases:
+        with pytest.raises(ValueError, match=match_pat):
+            validate_federated_table(raw_bad)
+
+
+def test_parse_master_uri_full_tcp_and_tls_pin() -> None:
+    pin_upper = "sha256:" + "DEADBEEF" * 8
+    pin_lower = pin_upper.lower()
+
+    assert parse_master_uri_full("tcp://10.0.0.5:29600") == ("tcp", "10.0.0.5", 29600, None)
+    assert parse_master_uri_full("tcp://[::1]:29600") == ("tcp", "::1", 29600, None)
+    assert parse_master_uri_full("tls://10.0.0.5:29600") == ("tls", "10.0.0.5", 29600, None)
+    assert parse_master_uri_full(f"tls://[::1]:29600?pin={pin_upper}") == ("tls", "::1", 29600, pin_lower)
+    assert parse_master_uri(f"tls://127.0.0.1:29600?pin={pin_upper}") == ("127.0.0.1", 29600)
+
+    with pytest.raises(ValueError):
+        parse_master_uri_full(f"tcp://127.0.0.1:29600?pin={pin_lower}")
+    with pytest.raises(ValueError):
+        parse_master_uri_full("tls://127.0.0.1:29600?pin=not-a-pin")
+    with pytest.raises(ValueError):
+        parse_master_uri_full("tls://127.0.0.1:29600?other=1")
+
+
+def test_tls_auto_self_signed_and_cert_pinning_good_bad_and_openssl_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import hypergan.federated.transport as transport_mod
+
+    secret = "tls-bearer-token-secret"
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        token=secret,
+        tls="auto",
+        initial_phase="active",
+    ) as server:
+        assert server.tls_enabled is True
+        assert server.uri.startswith("tls://127.0.0.1:")
+        assert server.tls_pin is not None and server.tls_pin.startswith("sha256:")
+        assert len(server.tls_pin) == len("sha256:") + 64
+        tempdir_path = server._tls_tempdir
+        assert tempdir_path is not None and Path(tempdir_path).is_dir()
+
+        # 1. Bad pin (via kwarg and via URI) fails BEFORE sending any frame/token!
+        bad_pin = "sha256:" + ("0" if server.tls_pin[-1] != "0" else "1") * 64
+        bad_client_arg = FederatedClient(server.uri, token=secret, tls_pin=bad_pin)
+        with pytest.raises(AuthenticationError, match="pin mismatch"):
+            bad_client_arg.status()
+        bad_client_uri = FederatedClient(f"{server.uri}?pin={bad_pin}", token=secret)
+        with pytest.raises(AuthenticationError, match="pin mismatch"):
+            bad_client_uri.register("cfg", "frz")
+        # Crucial security invariant: zero application bytes received from bad-pin clients.
+        assert server.status_snapshot()["bytes_in"] == 0
+
+        # 2. Good pin via kwarg succeeds end-to-end (REGISTER + SYNC + tensor roundtrip)
+        ok_client = FederatedClient(server.uri, token=secret, tls_pin=server.tls_pin)
+        assert ok_client.use_tls is True
+        assert ok_client.tls_pin == server.tls_pin
+        reg = ok_client.register("cfg", "frz")
+        assert reg.worker_id == 1
+        assert reg.coordinator_epoch == server.coordinator_epoch
+
+        # 3. Good pin via URI ?pin= succeeds too (including uppercase hex normalization)
+        pinned_uri_client = FederatedClient(f"{server.uri}?pin={server.tls_pin.upper()}", token=secret)
+        st = pinned_uri_client.status()
+        assert st["status"] == "ok"
+        assert st["tls_enabled"] is True
+        assert st["active_workers"] == 1
+
+        # 4. Reject tls_pin on tcp:// or conflicting pin
+        with pytest.raises(ValueError, match="tls://"):
+            FederatedClient("tcp://127.0.0.1:29600", tls_pin=server.tls_pin)
+        with pytest.raises(ValueError, match="Conflicting"):
+            FederatedClient(f"{server.uri}?pin={server.tls_pin}", tls_pin=bad_pin)
+
+    # Ephemeral TLS tempdir cleaned up on stop()
+    assert not Path(tempdir_path).exists()
+
+    # 5. Exercise openssl CLI fallback path AND explicit tls="cert" path
+    cert_path, key_path, openssl_pin = transport_mod._generate_ephemeral_cert_with_openssl(
+        str(tmp_path), "127.0.0.1"
+    )
+    assert openssl_pin.startswith("sha256:") and len(openssl_pin) == 7 + 64
+
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        tls="cert",
+        tls_cert=cert_path,
+        tls_key=key_path,
+    ) as cert_server:
+        assert cert_server.tls_pin == openssl_pin
+        c = FederatedClient(cert_server.pinned_uri)
+        assert c.status()["tls_enabled"] is True
+
+    def _no_crypto(*_args, **_kwargs):
+        raise ImportError("simulated missing cryptography")
+
+    monkeypatch.setattr(transport_mod, "_generate_ephemeral_cert_with_cryptography", _no_crypto)
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        tls="auto",
+    ) as fallback_server:
+        assert fallback_server.tls_enabled is True
+        assert fallback_server.tls_pin is not None
+        assert FederatedClient(fallback_server.pinned_uri).status()["status"] == "ok"
+
+
+def test_mid_frame_blackhole_socket_timeout_and_bounded_concurrency_no_thread_leak() -> None:
+    baseline_threads = threading.active_count()
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        sync_timeout=10.0,
+        socket_timeout=0.18,
+        max_connections=4,
+    ) as server:
+        # Verify default socket_timeout is bounded (not None) on another server instance.
+        default_srv = FederatedCoordinatorServer("127.0.0.1", 0, sync_timeout=120.0)
+        assert default_srv._socket_timeout == 60.0
+        short_srv = FederatedCoordinatorServer("127.0.0.1", 0, sync_timeout=15.0)
+        assert short_srv._socket_timeout == 15.0
+
+        host, port = server.bound_address
+        # Open 10 blackhole sockets (> max_connections=4), each sending only a partial frame header.
+        blackholes: list[socket.socket] = []
+        try:
+            for _ in range(10):
+                s = socket.create_connection((host, port), timeout=2.0)
+                try:
+                    s.sendall(struct.pack(">4sHI", MAGIC, PROTOCOL_VERSION, 128) + b'{"op":"SY')
+                except OSError:
+                    pass
+                blackholes.append(s)
+
+            # Active connections must NEVER exceed max_connections!
+            time.sleep(0.03)
+            assert server.active_connections <= 4
+            assert threading.active_count() <= baseline_threads + 12
+
+            # Wait past socket_timeout -> all blackhole handlers exit cleanly and release slots!
+            deadline = time.monotonic() + 2.0
+            while server.active_connections > 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.active_connections == 0
+        finally:
+            for s in blackholes:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        # Server remains completely healthy and responsive!
+        client = FederatedClient(server.uri)
+        assert client.status()["status"] == "ok"
+
+        # Verify TCP keepalive is enabled on client sockets from connect_with_backoff.
+        with client.connect_with_backoff(max_seconds=2.0) as live_sock:
+            assert live_sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+
+
+def test_lease_expiry_sweeper_heartbeat_and_node_id_reclaim() -> None:
+    events: list[dict] = []
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        heartbeat_interval=0.08,
+        worker_lease_seconds=0.32,
+        next_worker_id=5,
+        on_swarm_event=events.append,
+    ) as server:
+        client = FederatedClient(server.uri)
+        # Worker with next_worker_id persistence starts at 5
+        r_auto = client.register(
+            "cfg",
+            "frz",
+            label="gpu-node-a",
+            hostname="host-a",
+            capabilities={"gpu_name": "RTX 4090", "gpu_count": 1, "batch_size": 32, "precision": "bf16"},
+        )
+        assert r_auto.worker_id == 5
+        assert server.next_worker_id == 6
+        assert r_auto.session_id
+        assert r_auto.coordinator_epoch == server.coordinator_epoch
+
+        # Worker with explicit node_id=2 stays alive via HEARTBEAT while worker 5 goes silent.
+        r_hb = client.register("cfg", "frz", requested_worker_id=2, label="gpu-node-b")
+        assert r_hb.worker_id == 2
+
+        # Send heartbeat with progress & throughput telemetry
+        hb1 = client.heartbeat(
+            r_hb.worker_id,
+            session_id=r_hb.session_id,
+            coordinator_epoch=r_hb.coordinator_epoch,
+            round_progress_steps=25,
+            round_target_steps=100,
+            local_steps_per_second=14.5,
+            rtt_ms=12.0,
+        )
+        assert hb1["status"] == "ok"
+        assert hb1["coordinator_epoch"] == server.coordinator_epoch
+        assert hb1["lease_remaining_s"] > 0.0
+        assert hb1["echo_ts"] is not None
+        assert hb1["rtt_ms"] >= 0.0
+
+        # Wait until worker 5 becomes stale (~0.16s) then dropped (~0.32s), while heartbeating worker 2
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            client.heartbeat(
+                r_hb.worker_id,
+                session_id=r_hb.session_id,
+                coordinator_epoch=r_hb.coordinator_epoch,
+                round_progress_steps=50,
+                round_target_steps=100,
+                local_steps_per_second=15.0,
+            )
+            if server.workers[5].state == "dropped":
+                break
+            time.sleep(0.05)
+
+        rec5 = server.workers[5]
+        assert rec5.active is False
+        assert rec5.state == "dropped"
+        assert rec5.disconnect_reason == "lease_expired"
+        assert rec5.disconnected_at is not None
+
+        # Worker 2 stayed active with updated telemetry
+        rec2 = server.workers[2]
+        assert rec2.active is True
+        assert rec2.state == "training"
+        assert rec2.round_progress_steps == 50
+        assert rec2.round_target_steps == 100
+        assert rec2.local_steps_per_second == 15.0
+        assert rec2.rtt_ms_ema is not None
+
+        event_types = [e["event"] for e in events]
+        assert "worker_registered" in event_types
+        assert "worker_dropped" in event_types
+
+        # Dropped worker 5 gets ReRegisterRequiredError on both HEARTBEAT and SYNC
+        with pytest.raises(ReRegisterRequiredError):
+            client.heartbeat(5, session_id=r_auto.session_id, coordinator_epoch=r_auto.coordinator_epoch)
+        with pytest.raises(ReRegisterRequiredError):
+            client.sync(
+                5,
+                base_version=0,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"x": torch.tensor([1.0])},
+                session_id=r_auto.session_id,
+                coordinator_epoch=r_auto.coordinator_epoch,
+            )
+
+        # Freed node_id=5 can now be reclaimed by a fresh worker!
+        r_reclaimed = client.register("cfg", "frz", requested_worker_id=5, label="reclaimed-5")
+        assert r_reclaimed.worker_id == 5
+        assert r_reclaimed.session_id != r_auto.session_id
+        assert server.workers[5].active is True
+        assert server.workers[5].label == "reclaimed-5"
+
+        # Old stale session cannot deregister the newly reclaimed worker 5
+        assert client.deregister(5, session_id=r_auto.session_id) is False
+        assert server.workers[5].active is True
+
+        # Roster snapshot is JSON-serializable and exposes rich telemetry
+        server.record_worker_sync_metrics(2, staleness=3, delta_norm=1.25, rejected=False)
+        roster = server.roster_snapshot()
+        assert json.loads(json.dumps(roster)) == roster
+        by_id = {entry["worker_id"]: entry for entry in roster}
+        assert by_id[2]["last_staleness"] == 3
+        assert by_id[2]["last_delta_norm"] == 1.25
+
+        # Prune inactive history beyond 256 records
+        now = time.time()
+        with server._cond:
+            for fake_id in range(1000, 1300):
+                server._workers[fake_id] = type(rec5)(
+                    worker_id=fake_id,
+                    remote_addr="127.0.0.1:1",
+                    registered_at=now - 100.0,
+                    last_seen=now - 50.0,
+                    active=False,
+                    disconnected_at=now - (1300 - fake_id),
+                    state="dropped",
+                    disconnect_reason="lease_expired",
+                )
+        server.sweep_expired_workers(now=now)
+        inactive_count = sum(1 for r in server.workers.values() if not r.active)
+        assert inactive_count <= 256
+
+
+def test_coordinator_epoch_mismatch_raises_reregister_required() -> None:
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        coordinator_epoch="epoch-alpha",
+    ) as server:
+        client = FederatedClient(server.uri)
+        reg = client.register("cfg", "frz")
+        assert reg.coordinator_epoch == "epoch-alpha"
+
+        # Simulate stale epoch from a previous Master incarnation before restart
+        with pytest.raises(ReRegisterRequiredError, match="epoch"):
+            client.heartbeat(
+                reg.worker_id,
+                session_id=reg.session_id,
+                coordinator_epoch="epoch-old-dead-master",
+            )
+        with pytest.raises(ReRegisterRequiredError, match="epoch"):
+            client.sync(
+                reg.worker_id,
+                base_version=0,
+                local_steps=10,
+                payload_kind="delta",
+                payload={"x": torch.tensor([1.0])},
+                session_id=reg.session_id,
+                coordinator_epoch="epoch-old-dead-master",
+                sync_id="sync-wrong-epoch",
+            )
+        with pytest.raises(ReRegisterRequiredError, match="epoch"):
+            client.wait_for_active(
+                reg.worker_id,
+                poll_interval=0.2,
+                session_id=reg.session_id,
+                coordinator_epoch="epoch-old-dead-master",
+            )
+        assert server.queue_depth == 0
+
+
+def test_sync_id_idempotency_duplicate_applied_and_inflight_dedup() -> None:
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+    ) as server:
+        v0 = {"params": {"w": torch.tensor([1.0, 2.0])}}
+        server.publish_active(1, 10, 10, v0)
+
+        client = FederatedClient(server.uri)
+        reg = client.register("cfg", "frz")
+        sync_id = "worker1-round1-uuid"
+
+        # 1. Submit two concurrent requests with the SAME sync_id -> only ONE PendingSync queued!
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                FederatedClient(server.uri).sync,
+                reg.worker_id,
+                base_version=1,
+                local_steps=20,
+                payload_kind="delta",
+                payload={"delta": torch.tensor([0.5, 0.5])},
+                sync_id=sync_id,
+                session_id=reg.session_id,
+                coordinator_epoch=reg.coordinator_epoch,
+                base_master_step=10,
+                round_metrics={"gp_max": 1.2, "nan_steps": 0},
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            f2 = pool.submit(
+                FederatedClient(server.uri).sync,
+                reg.worker_id,
+                base_version=1,
+                local_steps=20,
+                payload_kind="delta",
+                payload={"delta": torch.tensor([0.5, 0.5])},
+                sync_id=sync_id,
+                session_id=reg.session_id,
+                coordinator_epoch=reg.coordinator_epoch,
+            )
+            time.sleep(0.08)
+            assert server.queue_depth == 1
+
+            drained = server.drain_pending()
+            assert len(drained) == 1
+            pending = drained[0]
+            assert pending.sync_id == sync_id
+            assert pending.session_id == reg.session_id
+            assert pending.base_master_step == 10
+            assert pending.round_metrics == {"gp_max": 1.2, "nan_steps": 0}
+
+            v1 = {"params": {"w": torch.tensor([10.0, 20.0])}}
+            server.update_snapshot(2, 30, 50, v1)
+            server.complete_sync(
+                pending,
+                merge_status="merged",
+                master_version=2,
+                master_step=30,
+                effective_steps=50,
+                reply_state_payload=v1,
+            )
+
+            r1 = f1.result(timeout=3.0)
+            r2 = f2.result(timeout=3.0)
+            assert r1.merge_status == "merged"
+            assert r2.merge_status == "merged"
+            _assert_tensors_equal(r1.state_payload["params"]["w"], v1["params"]["w"])
+            _assert_tensors_equal(r2.state_payload["params"]["w"], v1["params"]["w"])
+
+        # 2. Retry the SAME sync_id AFTER completion -> immediate duplicate_applied without queuing!
+        v2 = {"params": {"w": torch.tensor([99.0, 100.0])}}
+        server.update_snapshot(3, 40, 70, v2)
+        dup_resp = client.sync(
+            reg.worker_id,
+            base_version=1,
+            local_steps=20,
+            payload_kind="delta",
+            payload={"delta": torch.tensor([0.5, 0.5])},
+            sync_id=sync_id,
+            session_id=reg.session_id,
+            coordinator_epoch=reg.coordinator_epoch,
+            want_state=True,
+        )
+        assert dup_resp.merge_status == "duplicate_applied"
+        assert dup_resp.master_version == 3
+        assert dup_resp.master_step == 40
+        assert dup_resp.effective_steps == 70
+        assert server.queue_depth == 0
+        _assert_tensors_equal(dup_resp.state_payload["params"]["w"], v2["params"]["w"])
+
+        # Same duplicate with want_state=False omits reply payload
+        dup_no_state = client.sync(
+            reg.worker_id,
+            base_version=1,
+            local_steps=20,
+            payload_kind="delta",
+            payload={"delta": torch.tensor([0.5, 0.5])},
+            sync_id=sync_id,
+            session_id=reg.session_id,
+            coordinator_epoch=reg.coordinator_epoch,
+            want_state=False,
+        )
+        assert dup_no_state.merge_status == "duplicate_applied"
+        assert dup_no_state.state_payload is None
+
+
+def test_preemption_final_flush_want_state_false_and_quarantine() -> None:
+    events: list[dict] = []
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        on_swarm_event=events.append,
+    ) as server:
+        big_state = {"params": {"w": torch.randn(100, 100)}}
+        server.publish_active(1, 10, 10, big_state)
+
+        client = FederatedClient(server.uri)
+        r1 = client.register("cfg", "frz", label="spot-preempted")
+        r2 = client.register("cfg", "frz", label="bad-gpu")
+
+        # 1. Preemption fast-path: final_flush=True, want_state=False
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                client.sync,
+                r1.worker_id,
+                base_version=1,
+                local_steps=12,
+                payload_kind="delta",
+                payload={"delta": torch.tensor([0.1, 0.2])},
+                sync_id="flush-sync-1",
+                session_id=r1.session_id,
+                coordinator_epoch=r1.coordinator_epoch,
+                final_flush=True,
+                want_state=False,
+                disconnect_reason="sigterm_spot_preemption",
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            pending = server.drain_pending()[0]
+            assert pending.final_flush is True
+            assert pending.want_state is False
+            assert pending.disconnect_reason == "sigterm_spot_preemption"
+
+            server.complete_sync(
+                pending,
+                merge_status="merged",
+                master_version=2,
+                master_step=22,
+                effective_steps=22,
+                reply_state_payload=big_state,
+            )
+            resp = fut.result(timeout=3.0)
+
+        assert resp.merge_status == "merged"
+        assert resp.state_payload is None
+        assert resp.bytes_received < 1024  # Did not transmit the 40KB reply state!
+
+        rec1 = server.workers[r1.worker_id]
+        assert rec1.active is False
+        assert rec1.state == "deregistered"
+        assert rec1.disconnect_reason == "sigterm_spot_preemption"
+        assert any(e["event"] == "worker_deregistered" and e["worker_id"] == r1.worker_id for e in events)
+
+        # Retrying the exact same final_flush sync_id returns duplicate_applied cleanly
+        retry_flush = client.sync(
+            r1.worker_id,
+            base_version=1,
+            local_steps=12,
+            payload_kind="delta",
+            payload={"delta": torch.tensor([0.1, 0.2])},
+            sync_id="flush-sync-1",
+            session_id=r1.session_id,
+            coordinator_epoch=r1.coordinator_epoch,
+            final_flush=True,
+            want_state=False,
+        )
+        assert retry_flush.merge_status == "duplicate_applied"
+        assert retry_flush.state_payload is None
+
+        # 2. Quarantine worker 2 -> SYNC raises WorkerQuarantinedError & wire carries merge_status="quarantined"
+        assert server.quarantine_worker(r2.worker_id, reason="repeated_mad_outlier") is True
+        assert server.workers[r2.worker_id].state == "quarantined"
+        assert server.workers[r2.worker_id].active is False
+        assert any(e["event"] == "worker_quarantined" and e["worker_id"] == r2.worker_id for e in events)
+
+        # Raw frame verifies exact wire contract (merge_status="quarantined", phase="stopped")
+        host, port = server.bound_address
+        with socket.create_connection((host, port), timeout=3.0) as raw_sock:
+            send_frame(
+                raw_sock,
+                {
+                    "op": "SYNC",
+                    "worker_id": r2.worker_id,
+                    "session_id": r2.session_id,
+                    "coordinator_epoch": r2.coordinator_epoch,
+                    "base_version": 1,
+                    "local_steps": 5,
+                    "payload_kind": "delta",
+                },
+            )
+            q_hdr, _ = recv_frame(raw_sock)
+            assert q_hdr["status"] == "quarantined"
+            assert q_hdr["merge_status"] == "quarantined"
+            assert q_hdr["phase"] == "stopped"
+
+        with pytest.raises(WorkerQuarantinedError, match="repeated_mad_outlier"):
+            client.sync(
+                r2.worker_id,
+                base_version=1,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"x": torch.tensor([1.0])},
+                session_id=r2.session_id,
+                coordinator_epoch=r2.coordinator_epoch,
+            )
+        # HEARTBEAT for quarantined worker returns re_register_required
+        with pytest.raises(ReRegisterRequiredError):
+            client.heartbeat(
+                r2.worker_id,
+                session_id=r2.session_id,
+                coordinator_epoch=r2.coordinator_epoch,
+            )
+        # Cannot reclaim a quarantined worker_id
+        with pytest.raises(WorkerQuarantinedError):
+            client.register("cfg", "frz", requested_worker_id=r2.worker_id)
+
+
+def test_fetch_contract_three_tier_handshake_and_snapshot_lag_refresh() -> None:
+    contract_doc = {
+        "format": "hypergan-model/1",
+        "name": "demo/swarm",
+        "model_toml": "[train]\nsteps = 1000\n",
+    }
+    policy = {
+        "sync_every_steps": 50,
+        "stagger_offset": 10,
+        "max_round_seconds": 120.0,
+        "wire_dtype": "bfloat16",
+    }
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="legacy_cfg_master",
+        frozen_sha256="frz_sha",
+        model_contract_sha256="model_tier1_sha",
+        data_contract_sha256="data_tier2_sha",
+        strict_config_parity=False,
+        allow_heterogeneous_batch_size=True,
+        allow_heterogeneous_precision=False,
+        master_batch_size=64,
+        master_precision="bf16",
+        token="swarm-secret",
+        initial_phase="active",
+        max_snapshot_lag=10,
+        snapshot_refresh_timeout=1.0,
+        stagger_offset=10,
+        swarm_policy=policy,
+        contract_payload=contract_doc,
+    ) as server:
+        v0 = {"params": {"w": torch.tensor([1.0])}}
+        server.publish_active(1, 100, 100, v0)
+
+        # 1. FETCH_CONTRACT requires bearer token and returns full contract + digests + policy
+        with pytest.raises(AuthenticationError):
+            FederatedClient(server.uri, token="wrong").fetch_contract(retry_connect=False)
+
+        client = FederatedClient(server.uri, token="swarm-secret")
+        fetched = client.fetch_contract()
+        assert fetched["status"] == "ok"
+        assert fetched["phase"] == "active"
+        assert fetched["coordinator_epoch"] == server.coordinator_epoch
+        assert fetched["contract"] == contract_doc
+        assert fetched["swarm_policy"] == policy
+        assert fetched["model_contract_sha256"] == "model_tier1_sha"
+        assert fetched["frozen_sha256"] == "frz_sha"
+        assert fetched["data_contract_sha256"] == "data_tier2_sha"
+        assert fetched["master_version"] == 1
+        assert fetched["master_step"] == 100
+
+        # 2. 3-tier handshake succeeds even with different legacy config_sha256 and different batch_size!
+        r1 = client.register(
+            config_sha256="different_local_worker_config_sha",
+            frozen_sha256="frz_sha",
+            model_contract_sha256="model_tier1_sha",
+            data_contract_sha256="data_tier2_sha",
+            capabilities={"batch_size": 16, "precision": "bf16", "gpu_name": "RTX 3090", "gpu_count": 1},
+        )
+        assert r1.worker_id == 1
+        assert r1.initial_stagger_steps == 0
+        assert r1.swarm_policy == policy
+        assert r1.snapshot_step == 100
+
+        # Mismatches on model_contract, data_contract, frozen, or disallowed precision rejected
+        with pytest.raises(HandshakeMismatchError, match="model_contract_sha256"):
+            client.register(
+                frozen_sha256="frz_sha",
+                model_contract_sha256="wrong_model",
+                data_contract_sha256="data_tier2_sha",
+                capabilities={"batch_size": 16, "precision": "bf16"},
+            )
+        with pytest.raises(HandshakeMismatchError, match="data_contract_sha256"):
+            client.register(
+                frozen_sha256="frz_sha",
+                model_contract_sha256="model_tier1_sha",
+                data_contract_sha256="wrong_data",
+                capabilities={"batch_size": 16, "precision": "bf16"},
+            )
+        with pytest.raises(HandshakeMismatchError, match="precision"):
+            client.register(
+                frozen_sha256="frz_sha",
+                model_contract_sha256="model_tier1_sha",
+                data_contract_sha256="data_tier2_sha",
+                capabilities={"batch_size": 16, "precision": "fp32"},
+            )
+
+        # 3. Snapshot lag refresh: advance master_step beyond max_snapshot_lag=10, then register worker 2
+        server.set_step_progress(master_step=140, effective_steps=200)
+        assert server.consume_snapshot_refresh_request() is False
+
+        v_fresh = {"params": {"w": torch.tensor([140.0])}}
+        refreshed_evt = threading.Event()
+
+        def _master_refresh_loop() -> None:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if server.consume_snapshot_refresh_request():
+                    server.update_snapshot(2, 140, 200, v_fresh)
+                    refreshed_evt.set()
+                    return
+                time.sleep(0.01)
+
+        t = threading.Thread(target=_master_refresh_loop, daemon=True)
+        t.start()
+        r2 = client.register(
+            frozen_sha256="frz_sha",
+            model_contract_sha256="model_tier1_sha",
+            data_contract_sha256="data_tier2_sha",
+            capabilities={"batch_size": 32, "precision": "bf16"},
+        )
+        t.join(timeout=2.0)
+
+        assert refreshed_evt.is_set()
+        assert r2.worker_id == 2
+        assert r2.snapshot_step == 140
+        assert r2.master_version == 2
+        assert r2.initial_stagger_steps == 10
+        _assert_tensors_equal(r2.state_payload["params"]["w"], v_fresh["params"]["w"])
+
+
+def test_strict_config_parity_and_connect_with_backoff() -> None:
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="strict_cfg",
+        frozen_sha256="strict_frz",
+        model_contract_sha256="model_tier1_sha",
+        strict_config_parity=True,
+    ) as server:
+        client = FederatedClient(server.uri)
+        # Even though model_contract_sha256 matches, strict_config_parity enforces legacy config_sha256
+        with pytest.raises(HandshakeMismatchError, match="config_sha256"):
+            client.register(
+                config_sha256="different_cfg",
+                frozen_sha256="strict_frz",
+                model_contract_sha256="model_tier1_sha",
+            )
+        reg = client.register(config_sha256="strict_cfg", frozen_sha256="strict_frz")
+        assert reg.worker_id == 1
+
+    # connect_with_backoff retries transient TransportError, stops immediately on AuthenticationError & stop_check
+    client_dead = FederatedClient("tcp://127.0.0.1:1", connect_timeout=0.5, reconnect_max_backoff=0.05)
+    attempts = 0
+
+    def _flaky_fn() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise TransportError("transient")
+        return "recovered"
+
+    assert client_dead.connect_with_backoff(_flaky_fn, max_seconds=2.0, base_backoff=0.01) == "recovered"
+    assert attempts == 3
+
+    auth_attempts = 0
+
+    def _auth_fail() -> str:
+        nonlocal auth_attempts
+        auth_attempts += 1
+        raise AuthenticationError("bad token")
+
+    with pytest.raises(AuthenticationError):
+        client_dead.connect_with_backoff(_auth_fail, max_seconds=2.0, base_backoff=0.01)
+    assert auth_attempts == 1
+
+    stop_flag = threading.Event()
+    stop_flag.set()
+    with pytest.raises(TransportError, match="cancelled"):
+        client_dead.connect_with_backoff(max_seconds=0.0, stop_check=stop_flag.is_set)
+
+
+def test_sync_timeout_marks_pending_abandoned_and_config_stays_torch_free() -> None:
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        sync_timeout=0.15,
+    ) as server:
+        client = FederatedClient(server.uri, sync_timeout=5.0)
+        reg = client.register("cfg", "frz")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                client.sync,
+                reg.worker_id,
+                base_version=0,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"x": torch.tensor([1.0])},
+                sync_id="abandoned-sync-1",
+                session_id=reg.session_id,
+                coordinator_epoch=reg.coordinator_epoch,
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # Drain it so Master holds a reference, but never call complete_sync -> triggers server timeout!
+            drained = server.drain_pending()
+            assert len(drained) == 1
+            pending = drained[0]
+            with pytest.raises(TransportError, match="timed out"):
+                fut.result(timeout=3.0)
+            assert pending.abandoned is True
+            assert "abandoned-sync-1" not in server._inflight_sync_ids
+
+    # Verify config.py stays 100% torch-free and pickle-free in a fresh subprocess
+    repo_root = Path(__file__).resolve().parents[2]
+    src_path = repo_root / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src_path) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, hypergan.federated.config as c; "
+                "cfg = c.resolve_federated_config({'role': 'worker', 'master': 'tls://127.0.0.1:29600', 'tls': 'auto'}); "
+                "assert cfg.tls == 'auto'; "
+                "assert 'torch' not in sys.modules; "
+                "assert 'numpy' not in sys.modules; "
+                "assert 'pickle' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+

@@ -859,3 +859,413 @@ def test_public_api_signatures_and_symbol_contract():
 
     assert hg.federated.FederatedConfig is FederatedConfig
     assert len(hg.__all__) == len(api.__all__)
+
+
+# ==============================================================================
+# Swarm Mode CLI Flags, `hypergan join`, Schema Parity, TLS & Torch-Free Check
+# ==============================================================================
+
+
+_VALID_PIN = "sha256:" + ("ab" * 32)
+_OTHER_PIN = "sha256:" + ("cd" * 32)
+
+
+@pytest.mark.parametrize("subcmd,target", [("train", "model.toml"), ("resume", "runs/demo")])
+def test_cli_parses_all_new_swarm_flags_and_resolves_config(subcmd, target):
+    parser = cli._parser()
+    argv = [
+        subcmd,
+        target,
+        "--federated", "master",
+        "--fed-label", "spot-a6000-01",
+        "--fed-heartbeat", "8.5",
+        "--fed-lease", "35.0",
+        "--fed-reconnect-max", "900.0",
+        "--fed-max-round-seconds", "45.0",
+        "--fed-min-round-steps", "8",
+        "--fed-step-scale-mode", "sqrt",
+        "--fed-quorum-agg", "trimmed_mean",
+        "--fed-opt-sync", "moments_only",
+        "--fed-outlier-mad", "4.5",
+        "--fed-strike-limit", "4",
+        "--fed-strict-config",
+        "--fed-tls", "auto",
+        "--fed-tls-pin", _VALID_PIN.upper(),
+    ]
+    args = parser.parse_args(argv)
+    overrides = cli._collect_federated_cli_overrides(args)
+    assert overrides == {
+        "role": "master",
+        "label": "spot-a6000-01",
+        "heartbeat_interval": 8.5,
+        "worker_lease_seconds": 35.0,
+        "reconnect_max_seconds": 900.0,
+        "max_round_seconds": 45.0,
+        "min_round_steps": 8,
+        "step_scale_mode": "sqrt",
+        "quorum_aggregator": "trimmed_mean",
+        "sync_optimizer_state": "moments_only",
+        "outlier_mad_sigma": 4.5,
+        "worker_strike_limit": 4,
+        "strict_config_parity": True,
+        "tls": "auto",
+        "tls_pin": _VALID_PIN.upper(),
+    }
+    resolved = resolve_federated_config(None, cli_overrides=overrides)
+    assert isinstance(resolved, FederatedConfig)
+    assert resolved.label == "spot-a6000-01"
+    assert resolved.heartbeat_interval == 8.5
+    assert resolved.worker_lease_seconds == 35.0
+    assert resolved.reconnect_max_seconds == 900.0
+    assert resolved.max_round_seconds == 45.0
+    assert resolved.min_round_steps == 8
+    assert resolved.step_scale_mode == "sqrt"
+    assert resolved.quorum_aggregator == "trimmed_mean"
+    assert resolved.sync_optimizer_state == "moments_only"
+    assert resolved.outlier_mad_sigma == 4.5
+    assert resolved.worker_strike_limit == 4
+    assert resolved.strict_config_parity is True
+    assert resolved.tls == "auto"
+    assert resolved.tls_pin == _VALID_PIN  # normalized lowercase!
+
+
+def test_cli_tls_cert_mode_and_tls_uri_validation():
+    parser = cli._parser()
+
+    # --fed-tls cert with cert + key succeeds
+    args_cert = parser.parse_args([
+        "train", "model.toml",
+        "--federated", "master",
+        "--fed-tls", "cert",
+        "--fed-tls-cert", "/tmp/server.crt",
+        "--fed-tls-key", "/tmp/server.key",
+    ])
+    cfg_cert = resolve_federated_config(None, cli_overrides=cli._collect_federated_cli_overrides(args_cert))
+    assert cfg_cert.tls == "cert"
+    assert cfg_cert.tls_cert == "/tmp/server.crt"
+    assert cfg_cert.tls_key == "/tmp/server.key"
+
+    # --fed-tls cert without key raises ValueError during config validation
+    args_missing_key = parser.parse_args([
+        "train", "model.toml",
+        "--federated", "master",
+        "--fed-tls", "cert",
+        "--fed-tls-cert", "/tmp/server.crt",
+    ])
+    with pytest.raises(ValueError, match="tls_cert and federated.tls_key"):
+        resolve_federated_config(None, cli_overrides=cli._collect_federated_cli_overrides(args_missing_key))
+
+    # Worker with tls:// URI + matching pin succeeds; conflicting pin fails
+    args_tls_worker = parser.parse_args([
+        "train", "model.toml",
+        "--federated", "worker",
+        "--fed-master", f"tls://gpu.example.com:29600?pin={_VALID_PIN}",
+        "--fed-tls-pin", _VALID_PIN,
+    ])
+    cfg_tls_worker = resolve_federated_config(None, cli_overrides=cli._collect_federated_cli_overrides(args_tls_worker))
+    assert cfg_tls_worker.master == f"tls://gpu.example.com:29600?pin={_VALID_PIN}"
+    assert cfg_tls_worker.tls_pin == _VALID_PIN
+
+    args_conflict = parser.parse_args([
+        "train", "model.toml",
+        "--federated", "worker",
+        "--fed-master", f"tls://gpu.example.com:29600?pin={_VALID_PIN}",
+        "--fed-tls-pin", _OTHER_PIN,
+    ])
+    with pytest.raises(ValueError, match="Conflicting TLS pins"):
+        resolve_federated_config(None, cli_overrides=cli._collect_federated_cli_overrides(args_conflict))
+
+
+def test_cli_omitted_strict_config_preserves_toml_true():
+    parser = cli._parser()
+    args = parser.parse_args(["train", "model.toml", "--federated", "master"])
+    overrides = cli._collect_federated_cli_overrides(args)
+    assert "strict_config_parity" not in overrides
+    resolved = resolve_federated_config({"strict_config_parity": True}, cli_overrides=overrides)
+    assert resolved.strict_config_parity is True
+
+
+@pytest.mark.parametrize(
+    "bad_flags",
+    [
+        ["--fed-heartbeat", "0"],
+        ["--fed-heartbeat", "-5"],
+        ["--fed-lease", "0"],
+        ["--fed-reconnect-max", "-1"],
+        ["--fed-max-round-seconds", "-2.5"],
+        ["--fed-min-round-steps", "0"],
+        ["--fed-step-scale-mode", "cubic"],
+        ["--fed-quorum-agg", "median"],
+        ["--fed-outlier-mad", "-1.0"],
+        ["--fed-strike-limit", "-1"],
+        ["--fed-tls", "strict"],
+    ],
+)
+def test_cli_rejects_invalid_swarm_flag_values(bad_flags):
+    parser = cli._parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "model.toml", *bad_flags])
+
+
+def test_schema_federated_section_exact_parity_with_federated_fields(capsys):
+    from hypergan.federated.config import (
+        FEDERATED_FIELDS,
+        OPT_SYNC_MODES,
+        QUORUM_AGGREGATORS,
+        STEP_SCALE_MODES,
+        TLS_MODES,
+    )
+    from hypergan.schema_info import get_schema
+
+    rc = cli.main(["schema", "--section", "federated", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == get_schema("federated")
+    fields_doc = payload["fields"]
+    assert set(fields_doc.keys()) == set(FEDERATED_FIELDS)
+    assert fields_doc["sync_optimizer_state"]["choices"] == list(OPT_SYNC_MODES)
+    assert "moments_only" in fields_doc["sync_optimizer_state"]["choices"]
+    assert fields_doc["step_scale_mode"]["choices"] == list(STEP_SCALE_MODES)
+    assert fields_doc["quorum_aggregator"]["choices"] == list(QUORUM_AGGREGATORS)
+    assert fields_doc["tls"]["choices"] == list(TLS_MODES)
+    for fname, meta in fields_doc.items():
+        assert isinstance(meta.get("description"), str) and meta["description"].strip(), fname
+
+
+def test_hypergan_join_cli_parsing_dispatch_and_validation(tmp_path, monkeypatch, capsys):
+    calls: list[tuple[tuple, dict]] = []
+
+    def _fake_join(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {
+            "worker_id": 4,
+            "exit_reason": "master_stopped",
+            "local_steps": 120,
+            "syncs": 3,
+        }
+
+    worker_mod = types.ModuleType("hypergan.federated.worker")
+    worker_mod.join_federated_swarm = _fake_join
+    monkeypatch.setitem(sys.modules, "hypergan.federated.worker", worker_mod)
+    monkeypatch.setenv("HYPERGAN_FED_TOKEN", "env-join-token")
+
+    run_dir = tmp_path / "spot_worker_01"
+    data_dir = tmp_path / "local_cifar10"
+
+    # 1. Full flag set + --json output + env token fallback
+    rc = cli.main([
+        "join",
+        f"tls://master.example.com:29600?pin={_VALID_PIN}",
+        "--run-dir", str(run_dir),
+        "--devices", "0,1",
+        "--device", "cuda",
+        "--batch-size", "16",
+        "--precision", "float32",
+        "--data-root", str(data_dir),
+        "--label", "spot-t4-01",
+        "--pin", _VALID_PIN,
+        "--max-round-seconds", "45.0",
+        "--sync-every", "80",
+        "--heartbeat", "8.0",
+        "--reconnect-max", "300.0",
+        "--max-seconds", "600.0",
+        "--stop-after-steps", "500",
+        "--trust-remote-config",
+        "--json",
+    ])
+    assert rc == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["worker_id"] == 4
+    assert len(calls) == 1
+    pos, kw = calls[0]
+    assert pos == (f"tls://master.example.com:29600?pin={_VALID_PIN}", run_dir)
+    assert kw == {
+        "token": "env-join-token",
+        "tls_pin": _VALID_PIN,
+        "devices": "0,1",
+        "device": "cuda",
+        "batch_size": 16,
+        "precision": "float32",
+        "data_root": data_dir,
+        "label": "spot-t4-01",
+        "max_round_seconds": 45.0,
+        "sync_every_steps": 80,
+        "federated_overrides": {"heartbeat_interval": 8.0, "reconnect_max_seconds": 300.0},
+        "trust_remote_config": True,
+        "max_seconds": 600.0,
+        "stop_after_steps": 500,
+    }
+
+    # 2. Minimal invocation auto-generates runs/worker-<short>, uses --fed-token / --fed-tls-pin aliases, human output
+    calls.clear()
+    rc2 = cli.main([
+        "join",
+        "tcp://10.0.0.5:29600",
+        "--fed-token", "cli-override-token",
+        "--fed-tls-pin", _VALID_PIN,
+    ])
+    assert rc2 == 0
+    stdout_txt = capsys.readouterr().out
+    assert "Worker 4 finished (master_stopped): local_steps=120, syncs=3" in stdout_txt
+    assert len(calls) == 1
+    pos2, kw2 = calls[0]
+    assert pos2[0] == "tcp://10.0.0.5:29600"
+    assert pos2[1].parent == Path("runs")
+    assert pos2[1].name.startswith("worker-")
+    assert kw2["token"] == "cli-override-token"
+    assert kw2["tls_pin"] == _VALID_PIN
+    assert kw2["federated_overrides"] is None
+    assert kw2["trust_remote_config"] is False
+
+    # 3. Conflicting pins or invalid URI rejected cleanly without invoking join_federated_swarm
+    calls.clear()
+    rc_bad_pin = cli.main([
+        "join",
+        f"tls://master.example.com:29600?pin={_VALID_PIN}",
+        "--pin", _OTHER_PIN,
+    ])
+    assert rc_bad_pin == 1
+    assert "Conflicting TLS pins" in capsys.readouterr().err
+    assert calls == []
+
+    rc_bad_uri = cli.main(["join", "http://master.example.com:29600"])
+    assert rc_bad_uri == 1
+    assert "federated.master" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_master_header_displays_swarm_summary_and_never_leaks_token(tmp_path, capsys):
+    master_cfg = FederatedConfig(
+        role="master",
+        bind="0.0.0.0:29600",
+        token="DO_NOT_LEAK_TOKEN",
+        merge_rule="delayed_nesterov",
+        sync_every_steps=100,
+        sync_optimizer_state="moments_only",
+        heartbeat_interval=10.0,
+        worker_lease_seconds=45.0,
+        tls="auto",
+        tls_pin=_VALID_PIN,
+    )
+    cli._print_training_header(tmp_path / "run", "demo", "cpu", federated=master_cfg)
+    err = capsys.readouterr().err
+    assert "Federated:      master (" in err
+    assert "merge=delayed_nesterov" in err
+    assert "opt=moments_only" in err
+    assert "heartbeat=10s/lease=45s" in err
+    assert "tls=auto" in err
+    assert f"pin={_VALID_PIN}" in err
+    assert "DO_NOT_LEAK_TOKEN" not in err
+
+
+def test_execution_prepare_train_preserves_all_new_swarm_fields(tmp_path, monkeypatch):
+    cfg_path = _make_project(tmp_path, device="cpu")
+    calls = _install_runtime_stubs(monkeypatch)
+
+    prep = execution.prepare_train(
+        cfg_path,
+        tmp_path / "swarm_master",
+        steps=50,
+        device="cpu",
+        federated={
+            "role": "master",
+            "bind": "127.0.0.1:29655",
+            "sync_optimizer_state": "moments_only",
+            "heartbeat_interval": 8.0,
+            "worker_lease_seconds": 32.0,
+            "max_round_seconds": 60.0,
+            "min_round_steps": 6,
+            "step_scale_mode": "sqrt",
+            "quorum_aggregator": "trimmed_mean",
+            "outlier_mad_sigma": 4.5,
+            "outlier_soft_sigma": 3.0,
+            "max_gp_spike_ratio": 15.0,
+            "worker_strike_limit": 2,
+            "tls": "auto",
+        },
+    )
+    fc = prep.federated
+    assert isinstance(fc, FederatedConfig)
+    assert fc.sync_optimizer_state == "moments_only"
+    assert fc.heartbeat_interval == 8.0
+    assert fc.worker_lease_seconds == 32.0
+    assert fc.max_round_seconds == 60.0
+    assert fc.min_round_steps == 6
+    assert fc.step_scale_mode == "sqrt"
+    assert fc.quorum_aggregator == "trimmed_mean"
+    assert fc.outlier_mad_sigma == 4.5
+    assert fc.outlier_soft_sigma == 3.0
+    assert fc.max_gp_spike_ratio == 15.0
+    assert fc.worker_strike_limit == 2
+    assert fc.tls == "auto"
+
+    prep.run()
+    assert len(calls) == 1
+    assert calls[0][0] == "run_federated_master"
+    assert calls[0][2]["federated_config"] == fc
+
+
+def test_hypergan_join_help_and_swarm_flags_stay_torch_free_in_subprocess(tmp_path):
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing}" if existing else SRC_DIR
+
+    code = """
+import contextlib
+import importlib.abc
+import io
+import json
+import sys
+
+class BlockHeavy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'torch', 'numpy', 'particlegan'}:
+            raise AssertionError('Unexpected heavy runtime import: ' + fullname)
+
+sys.meta_path.insert(0, BlockHeavy())
+
+from hypergan import cli
+
+for argv in (['join', '--help'], ['train', '--help']):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            cli.main(argv)
+        except SystemExit as exc:
+            assert exc.code == 0, (argv, exc.code)
+    out = buf.getvalue()
+    if argv[0] == 'join':
+        assert 'MASTER_URI' in out
+        assert '--trust-remote-config' in out
+        assert '--data-root' in out
+        assert '--pin' in out
+    else:
+        for flag in (
+            '--fed-label', '--fed-heartbeat', '--fed-lease', '--fed-reconnect-max',
+            '--fed-max-round-seconds', '--fed-min-round-steps', '--fed-step-scale-mode',
+            '--fed-quorum-agg', '--fed-outlier-mad', '--fed-strike-limit',
+            '--fed-strict-config', '--fed-tls', '--fed-tls-cert', '--fed-tls-key', '--fed-tls-pin',
+        ):
+            assert flag in out, f'Missing {flag}'
+
+schema_buf = io.StringIO()
+with contextlib.redirect_stdout(schema_buf):
+    rc = cli.main(['schema', '--section', 'federated', '--json'])
+assert rc == 0
+payload = json.loads(schema_buf.getvalue())
+for key in ('heartbeat_interval', 'worker_lease_seconds', 'step_scale_mode', 'outlier_mad_sigma', 'tls', 'tls_pin'):
+    assert key in payload['fields'], f'Missing schema field {key}'
+
+for mod in ('torch', 'numpy', 'particlegan'):
+    assert mod not in sys.modules, f'{mod} was imported'
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+

@@ -20,7 +20,7 @@ weights, outer Nesterov velocity buffers, optimizer moment tensors, and
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping, Sequence
 
@@ -38,8 +38,10 @@ from .state import (
 )
 
 STALENESS_MODES: tuple[str, ...] = ("constant", "polynomial", "hinge")
-OPT_SYNC_MODES: tuple[str, ...] = ("merge", "master", "local")
+OPT_SYNC_MODES: tuple[str, ...] = ("merge", "moments_only", "master", "local")
 EMA_MODES: tuple[str, ...] = ("master", "merge")
+STEP_SCALE_MODES: tuple[str, ...] = ("auto", "linear", "sqrt", "none")
+QUORUM_AGGREGATORS: tuple[str, ...] = ("mean", "trimmed_mean")
 
 
 @dataclass
@@ -52,6 +54,13 @@ class WorkerSubmission:
     payload_kind: str  # "delta" or "weights"
     payload: TrainableDelta | TrainableState
     received_at: float = 0.0
+    base_master_step: int | None = None
+    batch_size: int | None = None
+    master_batch_size: int | None = None
+    trust_weight: float = 1.0
+    force_moments_only: bool = False
+    round_metrics: dict[str, Any] | None = None
+    soft_clip_scale: float = 1.0
 
 
 @dataclass
@@ -66,6 +75,9 @@ class MergeOutcome:
     effective_scale: float
     delta_norm: float
     new_state: TrainableState | None
+    component_delta_norms: dict[str, float] = field(default_factory=dict)
+    batch_normalized_steps: int = 0
+    soft_clipped: bool = False
 
 
 def staleness_weight(
@@ -164,12 +176,253 @@ def validate_payload_finite(
     return True, ""
 
 
-def _step_factor(local_steps: int, sync_every_steps: int | None, step_scale_deltas: bool) -> float:
-    if not step_scale_deltas or sync_every_steps is None or sync_every_steps <= 0:
+def classify_param_component(key: str, spec: FederatedStateSpec | None = None) -> str:
+    """Classify a canonical parameter key into ``generator``, ``critic``, ``prior``, or ``other``."""
+    if key.startswith("prior.") or (spec is not None and key in spec.prior_particle_keys):
+        return "prior"
+    parts = key.split(".")
+    comp_name = parts[2] if (len(parts) >= 3 and parts[0] == "graph" and parts[1] == "models") else parts[0]
+    if spec is not None and comp_name in spec.critic_trainable_keys:
+        return "critic"
+    lower = comp_name.lower()
+    if lower == "generator" or lower.startswith("generator_") or lower == "gen":
+        return "generator"
+    if (
+        lower == "discriminator"
+        or lower.startswith("discriminator_")
+        or lower == "critic"
+        or lower.startswith("critic_")
+        or lower == "disc"
+    ):
+        return "critic"
+    return "other"
+
+
+def compute_component_delta_norms(
+    payload: TrainableDelta | TrainableState | Mapping[str, torch.Tensor],
+    spec: FederatedStateSpec | None = None,
+    *,
+    master_state: TrainableState | None = None,
+) -> dict[str, float]:
+    """Compute per-component L2 delta norms (``generator``, ``critic``, ``prior``, ``other``).
+
+    Accepts a ``TrainableDelta``, a ``TrainableState`` (diffed against ``master_state``
+    with particle rows masked to ``payload.prior_touched_rows``), or a raw mapping of
+    ``{canonical_key: delta_tensor}``. Reusable by ``SwarmSubmissionGuard`` and merge rules.
+    """
+    sq_sums: dict[str, float] = {}
+
+    def _accum(key: str, tensor: torch.Tensor | None) -> None:
+        comp = classify_param_component(key, spec)
+        sq_sums.setdefault(comp, 0.0)
+        if tensor is not None and tensor.numel() > 0 and tensor.is_floating_point():
+            sq_sums[comp] += float(tensor.detach().to(device="cpu", dtype=torch.float64).pow(2).sum().item())
+
+    if isinstance(payload, TrainableDelta):
+        seen_keys: set[str] = set()
+        for key, (_idx, rows) in payload.sparse_delta_params.items():
+            seen_keys.add(key)
+            _accum(key, rows)
+        for key, d_val in payload.delta_params.items():
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            if (
+                spec is not None
+                and key in spec.prior_particle_keys
+                and key in payload.prior_touched_rows
+            ):
+                t_idx = _normalize_row_indices(payload.prior_touched_rows[key], int(d_val.shape[0]))
+                _accum(key, d_val.detach().to(device="cpu")[t_idx] if t_idx.numel() > 0 else None)
+            else:
+                _accum(key, d_val)
+    elif isinstance(payload, TrainableState):
+        prior_keys = spec.prior_particle_keys if spec is not None else set()
+        for key, w_p in payload.params.items():
+            w_cpu = w_p.detach().to(device="cpu")
+            if master_state is not None and key in master_state.params:
+                m_cpu = master_state.params[key].detach().to(device="cpu")
+                if key in prior_keys:
+                    raw_t = (
+                        payload.prior_touched_rows.get(key)
+                        if payload.prior_touched_rows is not None
+                        else None
+                    )
+                    if raw_t is not None:
+                        t_idx = _normalize_row_indices(raw_t, int(m_cpu.shape[0]))
+                        if t_idx.numel() > 0 and m_cpu.is_floating_point():
+                            diff = w_cpu[t_idx].to(dtype=torch.float64) - m_cpu[t_idx].to(dtype=torch.float64)
+                            _accum(key, diff)
+                        else:
+                            _accum(key, None)
+                    else:
+                        _accum(key, None)
+                elif m_cpu.is_floating_point():
+                    diff = w_cpu.to(dtype=torch.float64) - m_cpu.to(dtype=torch.float64)
+                    _accum(key, diff)
+                else:
+                    _accum(key, None)
+            else:
+                _accum(key, w_cpu)
+    elif isinstance(payload, Mapping):
+        for key, d_val in payload.items():
+            if isinstance(d_val, torch.Tensor):
+                _accum(str(key), d_val)
+    else:
+        raise TypeError(f"Unsupported payload for compute_component_delta_norms: {type(payload).__name__}")
+
+    return {comp: math.sqrt(max(0.0, sq)) for comp, sq in sq_sums.items()}
+
+
+def compute_batch_normalized_steps(
+    local_steps: int,
+    batch_size: int | None,
+    master_batch_size: int | None,
+) -> int:
+    """Normalize local worker steps to Master's batch-size scale."""
+    steps = int(local_steps)
+    if (
+        steps > 0
+        and batch_size is not None
+        and master_batch_size is not None
+        and batch_size > 0
+        and master_batch_size > 0
+    ):
+        return max(1, int(round(float(steps) * float(batch_size) / float(master_batch_size))))
+    return steps
+
+
+def _compute_staleness(
+    eff_master_ver: int,
+    base_version: int,
+    *,
+    master_step: int | None,
+    base_master_step: int | None,
+    sync_every_steps: int | None,
+) -> int:
+    tau_ver = max(0, int(eff_master_ver) - int(base_version))
+    if (
+        master_step is not None
+        and base_master_step is not None
+        and sync_every_steps is not None
+        and sync_every_steps > 0
+    ):
+        tau_step = max(0, int(master_step) - int(base_master_step)) // int(sync_every_steps)
+        return max(tau_ver, tau_step)
+    return tau_ver
+
+
+def _resolved_step_scale_mode(step_scale_mode: str, max_round_seconds: float) -> str:
+    if step_scale_mode == "auto":
+        return "sqrt" if max_round_seconds > 0.0 else "linear"
+    return step_scale_mode
+
+
+def _batch_ratio(batch_size: int | None, master_batch_size: int | None) -> float:
+    if (
+        batch_size is not None
+        and master_batch_size is not None
+        and batch_size > 0
+        and master_batch_size > 0
+    ):
+        return float(batch_size) / float(master_batch_size)
+    return 1.0
+
+
+def _work_ratio(
+    local_steps: int,
+    sync_every_steps: int | None,
+    batch_size: int | None,
+    master_batch_size: int | None,
+) -> float:
+    b_ratio = _batch_ratio(batch_size, master_batch_size)
+    if sync_every_steps is None or sync_every_steps <= 0:
+        return b_ratio if local_steps > 0 else 0.0
+    if local_steps <= 0:
+        return 0.0
+    return (float(local_steps) / float(sync_every_steps)) * b_ratio
+
+
+def _delta_step_factor(
+    local_steps: int,
+    sync_every_steps: int | None,
+    step_scale_deltas: bool,
+    step_scale_mode: str = "auto",
+    max_round_seconds: float = 0.0,
+    batch_size: int | None = None,
+    master_batch_size: int | None = None,
+) -> float:
+    mode = _resolved_step_scale_mode(step_scale_mode, max_round_seconds)
+    if mode == "none":
+        return 1.0 if local_steps > 0 else 0.0
+    has_batch_pair = (
+        batch_size is not None
+        and master_batch_size is not None
+        and batch_size > 0
+        and master_batch_size > 0
+    )
+    w_ratio = _work_ratio(local_steps, sync_every_steps, batch_size, master_batch_size)
+    if mode == "sqrt":
+        if local_steps <= 0:
+            return 0.0
+        if (sync_every_steps is None or sync_every_steps <= 0) and not has_batch_pair:
+            return 1.0
+        return math.sqrt(min(1.0, max(0.0, w_ratio)))
+    # "linear" mode (exact legacy parity when max_round_seconds == 0.0 and batch sizes unset)
+    if not step_scale_deltas:
+        return 1.0
+    if sync_every_steps is None or sync_every_steps <= 0:
+        if has_batch_pair:
+            return min(1.0, max(0.0, w_ratio))
         return 1.0
     if local_steps <= 0:
         return 0.0
-    return min(1.0, float(local_steps) / float(sync_every_steps))
+    return min(1.0, max(0.0, w_ratio))
+
+
+def _linear_work_scale(
+    local_steps: int,
+    sync_every_steps: int | None,
+    batch_size: int | None,
+    master_batch_size: int | None,
+) -> float:
+    """Linear work ratio clamped to ``[0, 1]`` for absolute-state blending (buffers, EMA, optimizers)."""
+    has_batch_pair = (
+        batch_size is not None
+        and master_batch_size is not None
+        and batch_size > 0
+        and master_batch_size > 0
+    )
+    if (sync_every_steps is None or sync_every_steps <= 0) and not has_batch_pair:
+        return 1.0 if local_steps > 0 else 0.0
+    return min(1.0, max(0.0, _work_ratio(local_steps, sync_every_steps, batch_size, master_batch_size)))
+
+
+def _effective_momentum(
+    mu: float,
+    local_steps: int,
+    sync_every_steps: int | None,
+    *,
+    step_scale_mode: str,
+    max_round_seconds: float,
+) -> float:
+    """Fractional outer momentum decay ``mu^(min(1, L/X))`` for short time-capped rounds."""
+    if mu <= 0.0:
+        return 0.0
+    use_fractional = max_round_seconds > 0.0 or step_scale_mode in ("sqrt", "none")
+    if (
+        use_fractional
+        and sync_every_steps is not None
+        and sync_every_steps > 0
+        and 0 <= local_steps < sync_every_steps
+    ):
+        frac = min(1.0, float(local_steps) / float(sync_every_steps))
+        return float(mu ** frac)
+    return float(mu)
+
+
+def _step_factor(local_steps: int, sync_every_steps: int | None, step_scale_deltas: bool) -> float:
+    return _delta_step_factor(local_steps, sync_every_steps, step_scale_deltas)
 
 
 def _resolve_delta_for_key(
@@ -305,12 +558,23 @@ def _merge_optimizers_and_prior_reg(
     spec: FederatedStateSpec,
     sync_optimizer_state: str,
     union_touched: torch.Tensor | None,
+    *,
+    opt_blend_cap: float = 0.15,
+    force_moments_only: bool = False,
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
-    if sync_optimizer_state != "merge":
+    if sync_optimizer_state == "moments_only" or (sync_optimizer_state == "merge" and force_moments_only):
+        effective_mode = "moments_only"
+    else:
+        effective_mode = sync_optimizer_state
+
+    if effective_mode not in ("merge", "moments_only"):
         return (
             None if master_state.optimizers is None else _to_cpu_clone(master_state.optimizers),
             None if master_state.prior_regularizer is None else _to_cpu_clone(master_state.prior_regularizer),
         )
+
+    controller_master_only = effective_mode == "moments_only"
+    eff_alpha = min(float(opt_blend_cap), float(alpha)) if controller_master_only else float(alpha)
 
     merged_opts: list[dict[str, Any]] | None = None
     if master_state.optimizers is not None:
@@ -331,10 +595,11 @@ def _merge_optimizers_and_prior_reg(
                     merge_nested_state(
                         m_opt,
                         w_opt,
-                        alpha,
+                        eff_alpha,
                         prior_touched_idx=opt_touched,
                         prior_num_particles=opt_num_particles,
                         prior_state_param_ids=opt_prior_pids,
+                        controller_master_only=controller_master_only,
                     )
                 )
         else:
@@ -346,9 +611,10 @@ def _merge_optimizers_and_prior_reg(
             merged_pr = merge_nested_state(
                 master_state.prior_regularizer,
                 worker_prior_reg,
-                alpha,
+                eff_alpha,
                 prior_touched_idx=union_touched,
                 prior_num_particles=spec.prior_num_particles,
+                controller_master_only=controller_master_only,
             )
         else:
             merged_pr = _to_cpu_clone(master_state.prior_regularizer)
@@ -549,6 +815,10 @@ class FederatedMergeRule:
         self.step_scale_deltas = bool(_extract_rule_option(config, kwargs, "step_scale_deltas", True))
         raw_sync_every = _extract_rule_option(config, kwargs, "sync_every_steps", None)
         self.sync_every_steps: int | None = None if raw_sync_every is None else int(raw_sync_every)
+        self.step_scale_mode = str(_extract_rule_option(config, kwargs, "step_scale_mode", "auto"))
+        self.max_round_seconds = float(_extract_rule_option(config, kwargs, "max_round_seconds", 0.0))
+        self.quorum_aggregator = str(_extract_rule_option(config, kwargs, "quorum_aggregator", "mean"))
+        self.opt_blend_cap = float(_extract_rule_option(config, kwargs, "opt_blend_cap", 0.15))
 
         if self.staleness_decay not in STALENESS_MODES:
             raise ValueError(f"Invalid staleness_decay {self.staleness_decay!r}")
@@ -556,6 +826,14 @@ class FederatedMergeRule:
             raise ValueError(f"Invalid sync_optimizer_state {self.sync_optimizer_state!r}")
         if self.ema_mode not in EMA_MODES:
             raise ValueError(f"Invalid ema_mode {self.ema_mode!r}")
+        if self.step_scale_mode not in STEP_SCALE_MODES:
+            raise ValueError(f"Invalid step_scale_mode {self.step_scale_mode!r}")
+        if self.quorum_aggregator not in QUORUM_AGGREGATORS:
+            raise ValueError(f"Invalid quorum_aggregator {self.quorum_aggregator!r}")
+        if not math.isfinite(self.max_round_seconds) or self.max_round_seconds < 0.0:
+            raise ValueError("max_round_seconds must be a finite float >= 0.0")
+        if not math.isfinite(self.opt_blend_cap) or not (0.0 <= self.opt_blend_cap <= 1.0):
+            raise ValueError("opt_blend_cap must be a finite float in [0.0, 1.0]")
         if not math.isfinite(self.outer_lr) or self.outer_lr <= 0.0:
             raise ValueError("outer_lr must be a finite positive float")
         if not math.isfinite(self.outer_momentum) or not (0.0 <= self.outer_momentum < 1.0):
@@ -599,6 +877,53 @@ class FederatedMergeRule:
                 delta_norm=0.0,
                 new_state=None,
             )
+        if (
+            isinstance(submission.trust_weight, bool)
+            or not isinstance(submission.trust_weight, (int, float))
+            or not math.isfinite(float(submission.trust_weight))
+            or float(submission.trust_weight) < 0.0
+        ):
+            self.merges_rejected += 1
+            return MergeOutcome(
+                accepted=False,
+                reason="invalid_trust_weight: trust_weight must be a finite float >= 0.0",
+                merged_workers=(),
+                merged_steps=0,
+                staleness_values=(),
+                effective_scale=0.0,
+                delta_norm=0.0,
+                new_state=None,
+            )
+        if (
+            isinstance(submission.soft_clip_scale, bool)
+            or not isinstance(submission.soft_clip_scale, (int, float))
+            or not math.isfinite(float(submission.soft_clip_scale))
+            or not (0.0 < float(submission.soft_clip_scale) <= 1.0)
+        ):
+            self.merges_rejected += 1
+            return MergeOutcome(
+                accepted=False,
+                reason="invalid_soft_clip_scale: soft_clip_scale must be a finite float in (0.0, 1.0]",
+                merged_workers=(),
+                merged_steps=0,
+                staleness_values=(),
+                effective_scale=0.0,
+                delta_norm=0.0,
+                new_state=None,
+            )
+        for bs_name, bs_val in (("batch_size", submission.batch_size), ("master_batch_size", submission.master_batch_size)):
+            if bs_val is not None and (isinstance(bs_val, bool) or not isinstance(bs_val, int) or bs_val <= 0):
+                self.merges_rejected += 1
+                return MergeOutcome(
+                    accepted=False,
+                    reason=f"invalid_{bs_name}: {bs_name} must be a positive integer",
+                    merged_workers=(),
+                    merged_steps=0,
+                    staleness_values=(),
+                    effective_scale=0.0,
+                    delta_norm=0.0,
+                    new_state=None,
+                )
         expected_cls = TrainableDelta if self.payload_kind == "delta" else TrainableState
         if not isinstance(submission.payload, expected_cls):
             self.merges_rejected += 1
@@ -633,6 +958,7 @@ class FederatedMergeRule:
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         raise NotImplementedError
 
@@ -652,6 +978,10 @@ class FederatedMergeRule:
             "max_delta_norm": self.max_delta_norm,
             "step_scale_deltas": self.step_scale_deltas,
             "sync_every_steps": self.sync_every_steps,
+            "step_scale_mode": self.step_scale_mode,
+            "max_round_seconds": self.max_round_seconds,
+            "quorum_aggregator": self.quorum_aggregator,
+            "opt_blend_cap": self.opt_blend_cap,
             "merges_applied": self.merges_applied,
             "merges_rejected": self.merges_rejected,
         }
@@ -685,6 +1015,14 @@ class FederatedMergeRule:
             self.step_scale_deltas = bool(state["step_scale_deltas"])
         if "sync_every_steps" in state:
             self.sync_every_steps = None if state["sync_every_steps"] is None else int(state["sync_every_steps"])
+        if "step_scale_mode" in state:
+            self.step_scale_mode = str(state["step_scale_mode"])
+        if "max_round_seconds" in state:
+            self.max_round_seconds = float(state["max_round_seconds"])
+        if "quorum_aggregator" in state:
+            self.quorum_aggregator = str(state["quorum_aggregator"])
+        if "opt_blend_cap" in state:
+            self.opt_blend_cap = float(state["opt_blend_cap"])
         self.merges_applied = int(state.get("merges_applied", 0))
         self.merges_rejected = int(state.get("merges_rejected", 0))
 
@@ -706,6 +1044,7 @@ class DeltaSGDMergeRule(FederatedMergeRule):
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         rejected = self._validate_submission(submission, spec)
         if rejected is not None:
@@ -714,13 +1053,29 @@ class DeltaSGDMergeRule(FederatedMergeRule):
         assert isinstance(submission.payload, TrainableDelta)
         delta = submission.payload
         eff_master_ver = submission.base_version if master_version is None else int(master_version)
-        tau = max(0, eff_master_ver - int(submission.base_version))
+        tau = _compute_staleness(
+            eff_master_ver,
+            submission.base_version,
+            master_step=master_step,
+            base_master_step=submission.base_master_step,
+            sync_every_steps=self.sync_every_steps,
+        )
         s_w = staleness_weight(tau, self.staleness_decay, self.staleness_exponent, self.staleness_hinge)
-        step_f = _step_factor(submission.local_steps, self.sync_every_steps, self.step_scale_deltas)
-        eta = self.outer_lr * s_w * step_f
+        step_f = _delta_step_factor(
+            submission.local_steps,
+            self.sync_every_steps,
+            self.step_scale_deltas,
+            self.step_scale_mode,
+            self.max_round_seconds,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        trust_w = max(0.0, min(1.0, float(submission.trust_weight)))
+        eta = self.outer_lr * s_w * step_f * trust_w
 
         resolved: dict[str, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
         sq_norm_sum = 0.0
+        comp_sq_sums: dict[str, float] = {}
         touched_map: dict[str, torch.Tensor] = {}
 
         for key, m_p in master_state.params.items():
@@ -728,14 +1083,25 @@ class DeltaSGDMergeRule(FederatedMergeRule):
             resolved[key] = (touched, d_val)
             if touched is not None:
                 touched_map[key] = touched
+            comp = classify_param_component(key, spec)
+            comp_sq_sums.setdefault(comp, 0.0)
             if d_val is not None and d_val.numel() > 0 and d_val.is_floating_point():
-                sq_norm_sum += float(d_val.to(dtype=torch.float64).pow(2).sum().item())
+                sq = float(d_val.to(dtype=torch.float64).pow(2).sum().item())
+                sq_norm_sum += sq
+                comp_sq_sums[comp] += sq
 
         raw_norm = math.sqrt(max(0.0, sq_norm_sum))
-        clip_scale = 1.0
-        if self.max_delta_norm > 0.0 and raw_norm > self.max_delta_norm:
-            clip_scale = self.max_delta_norm / raw_norm
+        soft_scale = float(submission.soft_clip_scale)
+        soft_clipped = soft_scale < 1.0
+        norm_after_soft = raw_norm * soft_scale
+        hard_scale = 1.0
+        if self.max_delta_norm > 0.0 and norm_after_soft > self.max_delta_norm:
+            hard_scale = self.max_delta_norm / norm_after_soft
+        clip_scale = soft_scale * hard_scale
         delta_norm = raw_norm * clip_scale
+        component_delta_norms = {
+            c: math.sqrt(max(0.0, sq)) * clip_scale for c, sq in comp_sq_sums.items()
+        }
         step_scale = eta * clip_scale
 
         new_params: dict[str, torch.Tensor] = {}
@@ -756,20 +1122,28 @@ class DeltaSGDMergeRule(FederatedMergeRule):
                     m_cpu.to(dtype=work_dtype) + step_scale * d_val.to(dtype=work_dtype)
                 ).to(dtype=m_cpu.dtype).contiguous()
 
-        blend_alpha = min(1.0, max(0.0, eta))
+        linear_w = _linear_work_scale(
+            submission.local_steps,
+            self.sync_every_steps,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        state_alpha = min(1.0, max(0.0, self.outer_lr * s_w * linear_w * trust_w))
         union_touched = _union_touched_indices(touched_map, spec)
-        new_buffers = _merge_buffers(master_state.buffers, delta.buffers, blend_alpha)
+        new_buffers = _merge_buffers(master_state.buffers, delta.buffers, state_alpha)
         new_ema = _merge_ema_params(
-            master_state.ema_params, delta.ema_params, blend_alpha, spec, self.ema_mode, touched_map
+            master_state.ema_params, delta.ema_params, state_alpha, spec, self.ema_mode, touched_map
         )
         new_opts, new_pr = _merge_optimizers_and_prior_reg(
             master_state,
             delta.optimizers,
             delta.prior_regularizer,
-            blend_alpha,
+            state_alpha,
             spec,
             self.sync_optimizer_state,
             union_touched,
+            opt_blend_cap=self.opt_blend_cap,
+            force_moments_only=bool(submission.force_moments_only),
         )
 
         self.merges_applied += 1
@@ -791,6 +1165,11 @@ class DeltaSGDMergeRule(FederatedMergeRule):
             effective_scale=float(eta),
             delta_norm=float(delta_norm),
             new_state=new_state,
+            component_delta_norms=component_delta_norms,
+            batch_normalized_steps=compute_batch_normalized_steps(
+                submission.local_steps, submission.batch_size, submission.master_batch_size
+            ),
+            soft_clipped=soft_clipped,
         )
 
 
@@ -823,6 +1202,7 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         rejected = self._validate_submission(submission, spec)
         if rejected is not None:
@@ -831,13 +1211,29 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
         assert isinstance(submission.payload, TrainableDelta)
         delta = submission.payload
         eff_master_ver = submission.base_version if master_version is None else int(master_version)
-        tau = max(0, eff_master_ver - int(submission.base_version))
+        tau = _compute_staleness(
+            eff_master_ver,
+            submission.base_version,
+            master_step=master_step,
+            base_master_step=submission.base_master_step,
+            sync_every_steps=self.sync_every_steps,
+        )
         s_w = staleness_weight(tau, self.staleness_decay, self.staleness_exponent, self.staleness_hinge)
-        step_f = _step_factor(submission.local_steps, self.sync_every_steps, self.step_scale_deltas)
-        eff_scale = self.outer_lr * s_w * step_f
+        step_f = _delta_step_factor(
+            submission.local_steps,
+            self.sync_every_steps,
+            self.step_scale_deltas,
+            self.step_scale_mode,
+            self.max_round_seconds,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        trust_w = max(0.0, min(1.0, float(submission.trust_weight)))
+        eff_scale = self.outer_lr * s_w * step_f * trust_w
 
         resolved: dict[str, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
         sq_norm_sum = 0.0
+        comp_sq_sums: dict[str, float] = {}
         touched_map: dict[str, torch.Tensor] = {}
 
         for key, m_p in master_state.params.items():
@@ -845,17 +1241,34 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
             resolved[key] = (touched, d_val)
             if touched is not None:
                 touched_map[key] = touched
+            comp = classify_param_component(key, spec)
+            comp_sq_sums.setdefault(comp, 0.0)
             if d_val is not None and d_val.numel() > 0 and d_val.is_floating_point():
-                sq_norm_sum += float(d_val.to(dtype=torch.float64).pow(2).sum().item())
+                sq = float(d_val.to(dtype=torch.float64).pow(2).sum().item())
+                sq_norm_sum += sq
+                comp_sq_sums[comp] += sq
 
         raw_norm = math.sqrt(max(0.0, sq_norm_sum))
-        clip_scale = 1.0
-        if self.max_delta_norm > 0.0 and raw_norm > self.max_delta_norm:
-            clip_scale = self.max_delta_norm / raw_norm
+        soft_scale = float(submission.soft_clip_scale)
+        soft_clipped = soft_scale < 1.0
+        norm_after_soft = raw_norm * soft_scale
+        hard_scale = 1.0
+        if self.max_delta_norm > 0.0 and norm_after_soft > self.max_delta_norm:
+            hard_scale = self.max_delta_norm / norm_after_soft
+        clip_scale = soft_scale * hard_scale
         delta_norm = raw_norm * clip_scale
+        component_delta_norms = {
+            c: math.sqrt(max(0.0, sq)) * clip_scale for c, sq in comp_sq_sums.items()
+        }
 
-        g_scale = s_w * step_f * clip_scale
-        mu = self.outer_momentum
+        g_scale = s_w * step_f * trust_w * clip_scale
+        mu_eff = _effective_momentum(
+            self.outer_momentum,
+            submission.local_steps,
+            self.sync_every_steps,
+            step_scale_mode=self.step_scale_mode,
+            max_round_seconds=self.max_round_seconds,
+        )
         eta = self.outer_lr
 
         new_params: dict[str, torch.Tensor] = {}
@@ -869,33 +1282,41 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
                     # Strictly mask BOTH outer velocity decay/update AND parameter update
                     # to participating particle rows; untouched rows stay bit-for-bit identical.
                     g_rows = g_scale * d_val.to(dtype=u_buf.dtype)
-                    u_rows = mu * u_buf[touched] + g_rows
+                    u_rows = mu_eff * u_buf[touched] + g_rows
                     u_buf[touched] = u_rows
-                    step_rows = eta * (mu * u_rows + g_rows)
+                    step_rows = eta * (mu_eff * u_rows + g_rows)
                     updated[touched] = (m_cpu[touched].to(dtype=u_buf.dtype) + step_rows).to(dtype=m_cpu.dtype)
                 new_params[key] = updated
             else:
                 assert d_val is not None
                 g = g_scale * d_val.to(dtype=u_buf.dtype)
-                u_new = mu * u_buf + g
+                u_new = mu_eff * u_buf + g
                 self.velocity[key] = u_new
-                step_val = eta * (mu * u_new + g)
+                step_val = eta * (mu_eff * u_new + g)
                 new_params[key] = (m_cpu.to(dtype=u_buf.dtype) + step_val).to(dtype=m_cpu.dtype).contiguous()
 
-        blend_alpha = min(1.0, max(0.0, eff_scale))
+        linear_w = _linear_work_scale(
+            submission.local_steps,
+            self.sync_every_steps,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        state_alpha = min(1.0, max(0.0, self.outer_lr * s_w * linear_w * trust_w))
         union_touched = _union_touched_indices(touched_map, spec)
-        new_buffers = _merge_buffers(master_state.buffers, delta.buffers, blend_alpha)
+        new_buffers = _merge_buffers(master_state.buffers, delta.buffers, state_alpha)
         new_ema = _merge_ema_params(
-            master_state.ema_params, delta.ema_params, blend_alpha, spec, self.ema_mode, touched_map
+            master_state.ema_params, delta.ema_params, state_alpha, spec, self.ema_mode, touched_map
         )
         new_opts, new_pr = _merge_optimizers_and_prior_reg(
             master_state,
             delta.optimizers,
             delta.prior_regularizer,
-            blend_alpha,
+            state_alpha,
             spec,
             self.sync_optimizer_state,
             union_touched,
+            opt_blend_cap=self.opt_blend_cap,
+            force_moments_only=bool(submission.force_moments_only),
         )
 
         self.merges_applied += 1
@@ -917,6 +1338,11 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
             effective_scale=float(eff_scale),
             delta_norm=float(delta_norm),
             new_state=new_state,
+            component_delta_norms=component_delta_norms,
+            batch_normalized_steps=compute_batch_normalized_steps(
+                submission.local_steps, submission.batch_size, submission.master_batch_size
+            ),
+            soft_clipped=soft_clipped,
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -954,6 +1380,7 @@ class WeightAverageMergeRule(FederatedMergeRule):
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         rejected = self._validate_submission(submission, spec)
         if rejected is not None:
@@ -962,13 +1389,29 @@ class WeightAverageMergeRule(FederatedMergeRule):
         assert isinstance(submission.payload, TrainableState)
         worker_state = submission.payload
         eff_master_ver = submission.base_version if master_version is None else int(master_version)
-        tau = max(0, eff_master_ver - int(submission.base_version))
+        tau = _compute_staleness(
+            eff_master_ver,
+            submission.base_version,
+            master_step=master_step,
+            base_master_step=submission.base_master_step,
+            sync_every_steps=self.sync_every_steps,
+        )
         s_w = staleness_weight(tau, self.staleness_decay, self.staleness_exponent, self.staleness_hinge)
-        step_f = _step_factor(submission.local_steps, self.sync_every_steps, self.step_scale_deltas)
-        alpha = min(1.0, max(0.0, self.mix_alpha * s_w * step_f))
+        step_f = _delta_step_factor(
+            submission.local_steps,
+            self.sync_every_steps,
+            self.step_scale_deltas,
+            self.step_scale_mode,
+            self.max_round_seconds,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        trust_w = max(0.0, min(1.0, float(submission.trust_weight)))
+        alpha = min(1.0, max(0.0, self.mix_alpha * s_w * step_f * trust_w))
 
         touched_map: dict[str, torch.Tensor] = {}
         sq_norm_sum = 0.0
+        comp_sq_sums: dict[str, float] = {}
         for key, m_p in master_state.params.items():
             if key not in worker_state.params:
                 raise ValueError(f"Worker TrainableState is missing trainable parameter {key!r}")
@@ -976,6 +1419,8 @@ class WeightAverageMergeRule(FederatedMergeRule):
             w_cpu = worker_state.params[key].detach().to(device="cpu")
             if m_cpu.shape != w_cpu.shape:
                 raise ValueError(f"Shape mismatch for {key!r}: {tuple(m_cpu.shape)} vs {tuple(w_cpu.shape)}")
+            comp = classify_param_component(key, spec)
+            comp_sq_sums.setdefault(comp, 0.0)
             if key in spec.prior_particle_keys:
                 # CRITICAL: only rows explicitly marked touched by the worker may be averaged!
                 raw_t = (
@@ -991,16 +1436,27 @@ class WeightAverageMergeRule(FederatedMergeRule):
                 touched_map[key] = touched
                 if touched.numel() > 0 and m_cpu.is_floating_point():
                     diff = w_cpu[touched].to(dtype=torch.float64) - m_cpu[touched].to(dtype=torch.float64)
-                    sq_norm_sum += float(diff.pow(2).sum().item())
+                    sq = float(diff.pow(2).sum().item())
+                    sq_norm_sum += sq
+                    comp_sq_sums[comp] += sq
             elif m_cpu.is_floating_point():
                 diff = w_cpu.to(dtype=torch.float64) - m_cpu.to(dtype=torch.float64)
-                sq_norm_sum += float(diff.pow(2).sum().item())
+                sq = float(diff.pow(2).sum().item())
+                sq_norm_sum += sq
+                comp_sq_sums[comp] += sq
 
         raw_norm = math.sqrt(max(0.0, sq_norm_sum))
-        clip_scale = 1.0
-        if self.max_delta_norm > 0.0 and raw_norm > self.max_delta_norm:
-            clip_scale = self.max_delta_norm / raw_norm
+        soft_scale = float(submission.soft_clip_scale)
+        soft_clipped = soft_scale < 1.0
+        norm_after_soft = raw_norm * soft_scale
+        hard_scale = 1.0
+        if self.max_delta_norm > 0.0 and norm_after_soft > self.max_delta_norm:
+            hard_scale = self.max_delta_norm / norm_after_soft
+        clip_scale = soft_scale * hard_scale
         delta_norm = raw_norm * clip_scale
+        component_delta_norms = {
+            c: math.sqrt(max(0.0, sq)) * clip_scale for c, sq in comp_sq_sums.items()
+        }
         eff_alpha = alpha * clip_scale
 
         new_params: dict[str, torch.Tensor] = {}
@@ -1022,19 +1478,28 @@ class WeightAverageMergeRule(FederatedMergeRule):
                 blended = (1.0 - eff_alpha) * m_cpu.to(dtype=work_dtype) + eff_alpha * w_cpu.to(dtype=work_dtype)
                 new_params[key] = blended.to(dtype=m_cpu.dtype).contiguous()
 
+        linear_w = _linear_work_scale(
+            submission.local_steps,
+            self.sync_every_steps,
+            submission.batch_size,
+            submission.master_batch_size,
+        )
+        state_alpha = min(1.0, max(0.0, self.mix_alpha * s_w * linear_w * trust_w))
         union_touched = _union_touched_indices(touched_map, spec)
-        new_buffers = _merge_buffers(master_state.buffers, worker_state.buffers, alpha)
+        new_buffers = _merge_buffers(master_state.buffers, worker_state.buffers, state_alpha)
         new_ema = _merge_ema_params(
-            master_state.ema_params, worker_state.ema_params, alpha, spec, self.ema_mode, touched_map
+            master_state.ema_params, worker_state.ema_params, state_alpha, spec, self.ema_mode, touched_map
         )
         new_opts, new_pr = _merge_optimizers_and_prior_reg(
             master_state,
             worker_state.optimizers,
             worker_state.prior_regularizer,
-            alpha,
+            state_alpha,
             spec,
             self.sync_optimizer_state,
             union_touched,
+            opt_blend_cap=self.opt_blend_cap,
+            force_moments_only=bool(submission.force_moments_only),
         )
 
         self.merges_applied += 1
@@ -1056,6 +1521,11 @@ class WeightAverageMergeRule(FederatedMergeRule):
             effective_scale=float(alpha),
             delta_norm=float(delta_norm),
             new_state=new_state,
+            component_delta_norms=component_delta_norms,
+            batch_normalized_steps=compute_batch_normalized_steps(
+                submission.local_steps, submission.batch_size, submission.master_batch_size
+            ),
+            soft_clipped=soft_clipped,
         )
 
 
@@ -1106,6 +1576,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         rejected = self._validate_submission(submission, spec)
         if rejected is not None:
@@ -1123,13 +1594,14 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 delta_norm=0.0,
                 new_state=None,
             )
-        return self._apply_batch(master_state, spec, master_version)
+        return self._apply_batch(master_state, spec, master_version, master_step=master_step)
 
     def flush(
         self,
         master_state: TrainableState,
         spec: FederatedStateSpec,
         master_version: int | None = None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
         """Apply all currently queued submissions (e.g., on quorum grace timeout or shutdown)."""
         if not self._pending:
@@ -1143,15 +1615,27 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 delta_norm=0.0,
                 new_state=None,
             )
-        return self._apply_batch(master_state, spec, master_version)
+        return self._apply_batch(master_state, spec, master_version, master_step=master_step)
 
     def _apply_batch(
         self,
         master_state: TrainableState,
         spec: FederatedStateSpec,
         master_version: int | None,
+        master_step: int | None = None,
     ) -> MergeOutcome:
-        batch = list(self._pending)
+        raw_batch = list(self._pending)
+        if self.quorum_aggregator == "trimmed_mean" and len(raw_batch) >= 3:
+            sub_norms: list[float] = []
+            for sub in raw_batch:
+                c_norms = compute_component_delta_norms(sub.payload, spec)
+                g_norm = math.sqrt(sum(v * v for v in c_norms.values())) * float(sub.soft_clip_scale)
+                sub_norms.append(g_norm)
+            drop_idx = max(range(len(raw_batch)), key=lambda idx: sub_norms[idx])
+            batch = [sub for idx, sub in enumerate(raw_batch) if idx != drop_idx]
+        else:
+            batch = raw_batch
+
         eff_master_ver = (
             max(int(s.base_version) for s in batch)
             if master_version is None
@@ -1160,16 +1644,45 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
 
         taus: list[int] = []
         s_weights: list[float] = []
+        trust_weights: list[float] = []
         step_weights: list[float] = []
+        step_factors: list[float] = []
+        linear_scales: list[float] = []
         raw_weights: list[float] = []
         for sub in batch:
-            tau = max(0, eff_master_ver - int(sub.base_version))
+            tau = _compute_staleness(
+                eff_master_ver,
+                sub.base_version,
+                master_step=master_step,
+                base_master_step=sub.base_master_step,
+                sync_every_steps=self.sync_every_steps,
+            )
             s_w = staleness_weight(tau, self.staleness_decay, self.staleness_exponent, self.staleness_hinge)
-            step_w = float(max(1, int(sub.local_steps))) if self.step_scale_deltas else 1.0
+            trust_w = max(0.0, min(1.0, float(sub.trust_weight)))
+            b_ratio = _batch_ratio(sub.batch_size, sub.master_batch_size)
+            step_w = float(max(1.0, float(sub.local_steps) * b_ratio)) if self.step_scale_deltas else 1.0
+            step_f = _delta_step_factor(
+                sub.local_steps,
+                self.sync_every_steps,
+                self.step_scale_deltas,
+                self.step_scale_mode,
+                self.max_round_seconds,
+                sub.batch_size,
+                sub.master_batch_size,
+            )
+            linear_w = _linear_work_scale(
+                sub.local_steps,
+                self.sync_every_steps,
+                sub.batch_size,
+                sub.master_batch_size,
+            )
             taus.append(tau)
             s_weights.append(s_w)
+            trust_weights.append(trust_w)
             step_weights.append(step_w)
-            raw_weights.append(step_w * s_w)
+            step_factors.append(step_f)
+            linear_scales.append(linear_w)
+            raw_weights.append(step_w * s_w * trust_w)
 
         total_w = sum(raw_weights)
         if total_w <= 0.0:
@@ -1179,11 +1692,13 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
 
         total_step_w = sum(step_weights)
         batch_staleness = (
-            sum(sw * stw for sw, stw in zip(s_weights, step_weights)) / total_step_w
+            sum((sw * tw) * stw for sw, tw, stw in zip(s_weights, trust_weights, step_weights)) / total_step_w
             if total_step_w > 0.0
             else 1.0
         )
-        eff_scale = self.outer_lr * batch_staleness
+        batch_step_f = sum(sf * w for sf, w in zip(step_factors, norm_weights))
+        batch_linear_w = sum(lw * w for lw, w in zip(linear_scales, norm_weights))
+        eff_scale = self.outer_lr * batch_staleness * batch_step_f
 
         # Aggregate deltas across quorum batch.
         mean_dense: dict[str, torch.Tensor] = {}
@@ -1193,9 +1708,12 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         per_worker_touched_maps: list[dict[str, torch.Tensor]] = [{} for _ in batch]
 
         sq_norm_sum = 0.0
+        comp_sq_sums: dict[str, float] = {}
         for key, m_p in master_state.params.items():
             m_cpu = m_p.detach().to(device="cpu")
             work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
+            comp = classify_param_component(key, spec)
+            comp_sq_sums.setdefault(comp, 0.0)
             if key in spec.prior_particle_keys:
                 n_rows = int(m_cpu.shape[0])
                 val_acc = torch.zeros(m_cpu.shape, dtype=work_dtype)
@@ -1206,14 +1724,17 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                     assert touched is not None
                     per_worker_touched_maps[idx_in_batch][key] = touched
                     if touched.numel() > 0 and d_rows is not None:
-                        val_acc[touched] += float(w_norm) * d_rows.to(dtype=work_dtype)
+                        s_clip = float(sub.soft_clip_scale)
+                        val_acc[touched] += float(w_norm) * s_clip * d_rows.to(dtype=work_dtype)
                         w_acc[touched] += float(w_norm)
                 union_idx = torch.nonzero(w_acc > 0, as_tuple=False).reshape(-1).to(dtype=torch.int64)
                 union_touched_map[key] = union_idx
                 if union_idx.numel() > 0:
                     denom = w_acc[union_idx].reshape((-1,) + (1,) * (m_cpu.ndim - 1))
                     mean_rows = val_acc[union_idx] / denom
-                    sq_norm_sum += float(mean_rows.to(dtype=torch.float64).pow(2).sum().item())
+                    sq = float(mean_rows.to(dtype=torch.float64).pow(2).sum().item())
+                    sq_norm_sum += sq
+                    comp_sq_sums[comp] += sq
                 else:
                     mean_rows = torch.empty((0, *m_cpu.shape[1:]), dtype=work_dtype)
                 mean_sparse[key] = (union_idx, mean_rows)
@@ -1223,9 +1744,11 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                     assert isinstance(sub.payload, TrainableDelta)
                     _, d_val = _resolve_delta_for_key(key, m_cpu, sub.payload, spec)
                     assert d_val is not None
-                    acc.add_(d_val.to(dtype=work_dtype), alpha=float(w_norm))
+                    acc.add_(d_val.to(dtype=work_dtype), alpha=float(w_norm) * float(sub.soft_clip_scale))
                 mean_dense[key] = acc
-                sq_norm_sum += float(acc.to(dtype=torch.float64).pow(2).sum().item())
+                sq = float(acc.to(dtype=torch.float64).pow(2).sum().item())
+                sq_norm_sum += sq
+                comp_sq_sums[comp] += sq
 
         for tmap in per_worker_touched_maps:
             per_worker_union_touched.append(_union_touched_indices(tmap, spec))
@@ -1236,8 +1759,11 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         if self.max_delta_norm > 0.0 and raw_norm > self.max_delta_norm:
             clip_scale = self.max_delta_norm / raw_norm
         delta_norm = raw_norm * clip_scale
+        component_delta_norms = {
+            c: math.sqrt(max(0.0, sq)) * clip_scale for c, sq in comp_sq_sums.items()
+        }
 
-        g_scale = batch_staleness * clip_scale
+        g_scale = batch_staleness * batch_step_f * clip_scale
         mu = self.outer_momentum
         eta = self.outer_lr
 
@@ -1269,7 +1795,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                     step_val = eta * g
                 new_params[key] = (m_cpu.to(dtype=u_buf.dtype) + step_val).to(dtype=m_cpu.dtype).contiguous()
 
-        blend_alpha = min(1.0, max(0.0, eff_scale))
+        state_alpha = min(1.0, max(0.0, self.outer_lr * batch_staleness * batch_linear_w))
 
         # Weighted mean buffers across quorum batch, then blend into Master.
         batch_buffers: dict[str, torch.Tensor] = {}
@@ -1289,7 +1815,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                         b_w += float(w_norm)
             if b_w > 0.0:
                 batch_buffers[k] = (b_acc / b_w).to(dtype=m_cpu.dtype)
-        new_buffers = _merge_buffers(master_state.buffers, batch_buffers, blend_alpha)
+        new_buffers = _merge_buffers(master_state.buffers, batch_buffers, state_alpha)
 
         # Weighted mean EMA params across quorum batch (if ema_mode == "merge").
         batch_ema: dict[str, torch.Tensor] | None = None
@@ -1328,11 +1854,20 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                                 w_tot += float(w_norm)
                         batch_ema[k] = (acc / w_tot).to(dtype=m_cpu.dtype) if w_tot > 0.0 else m_cpu.clone()
         new_ema = _merge_ema_params(
-            master_state.ema_params, batch_ema, blend_alpha, spec, self.ema_mode, union_touched_map
+            master_state.ema_params, batch_ema, state_alpha, spec, self.ema_mode, union_touched_map
         )
 
         # Merge optimizers and prior_regularizer across quorum batch with per-row participation.
-        if self.sync_optimizer_state == "merge":
+        if self.sync_optimizer_state == "moments_only" or (
+            self.sync_optimizer_state == "merge" and any(s.force_moments_only for s in batch)
+        ):
+            effective_opt_mode = "moments_only"
+        else:
+            effective_opt_mode = self.sync_optimizer_state
+
+        if effective_opt_mode in ("merge", "moments_only"):
+            controller_master_only = effective_opt_mode == "moments_only"
+            opt_alpha = min(self.opt_blend_cap, state_alpha) if controller_master_only else state_alpha
             combined_opts: list[dict[str, Any]] | None = None
             if master_state.optimizers is not None:
                 opt_batches = [
@@ -1379,10 +1914,11 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                             merge_nested_state(
                                 m_opt,
                                 batch_mean_opt,
-                                blend_alpha,
+                                opt_alpha,
                                 prior_touched_idx=opt_union_touched,
                                 prior_num_particles=opt_num_particles,
                                 prior_state_param_ids=opt_prior_pids,
+                                controller_master_only=controller_master_only,
                             )
                         )
                 else:
@@ -1404,9 +1940,10 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 combined_pr = merge_nested_state(
                     master_state.prior_regularizer,
                     batch_mean_pr,
-                    blend_alpha,
+                    opt_alpha,
                     prior_touched_idx=union_touched,
                     prior_num_particles=spec.prior_num_particles,
+                    controller_master_only=controller_master_only,
                 )
             new_opts, new_pr = combined_opts, combined_pr
         else:
@@ -1433,6 +1970,12 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
             effective_scale=float(eff_scale),
             delta_norm=float(delta_norm),
             new_state=new_state,
+            component_delta_norms=component_delta_norms,
+            batch_normalized_steps=sum(
+                compute_batch_normalized_steps(s.local_steps, s.batch_size, s.master_batch_size)
+                for s in batch
+            ),
+            soft_clipped=any(float(s.soft_clip_scale) < 1.0 for s in batch),
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -1519,10 +2062,15 @@ __all__ = [
     "FederatedMergeRule",
     "MergeOutcome",
     "OPT_SYNC_MODES",
+    "QUORUM_AGGREGATORS",
     "QuorumDiLoCoMergeRule",
     "STALENESS_MODES",
+    "STEP_SCALE_MODES",
     "WeightAverageMergeRule",
     "WorkerSubmission",
+    "classify_param_component",
+    "compute_batch_normalized_steps",
+    "compute_component_delta_norms",
     "create_federated_merge_rule",
     "get_federated_merge_rule",
     "register_federated_merge_rule",

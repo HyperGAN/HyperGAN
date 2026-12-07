@@ -170,6 +170,7 @@ class SingleProcessExecution:
                 allow_dependency_change=allow_dependency_change,
                 **migration,
             )
+            or ()
         )
         self._open()
         contract, reasons = _recovery_contract(self._trainer)
@@ -187,6 +188,7 @@ class SingleProcessExecution:
                     _implementation(self._trainer),
                     allow_dependency_change=True,
                 )
+                or ()
             )
         else:
             validate_implementation(identity['implementation'], _implementation(self._trainer))

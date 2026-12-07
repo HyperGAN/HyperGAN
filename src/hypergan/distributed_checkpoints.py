@@ -543,6 +543,7 @@ def _validate_restore_identity(saved, current, *, warn=None, allow_dependency_ch
             current_implementation=current['implementation'],
             allow_dependency_change=allow_dependency_change,
         )
+        or ()
     )
     if allow_dependency_change:
         rt_warnings.extend(
@@ -552,6 +553,7 @@ def _validate_restore_identity(saved, current, *, warn=None, allow_dependency_ch
                 allow_dependency_change=True,
                 warn=warn,
             )
+            or ()
         )
     else:
         validate_implementation(saved.get('implementation'), current['implementation'])

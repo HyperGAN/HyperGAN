@@ -1,0 +1,23 @@
+# Remote federated Worker island connecting to a Master coordinator over TCP.
+# Combines a 2-GPU intra-island NCCL group with asynchronous outer delta syncs.
+# For a single-GPU worker without intra-island NCCL, omit --profile and run:
+#   hypergan train model.toml --devices 0 --federated worker --fed-master tcp://<master-host>:29600
+# Set HYPERGAN_FED_TOKEN in the environment when the Master requires bearer auth.
+schema_version = 1
+
+[execution]
+name = "cuda-replicated-nccl"
+world_size = 2
+accumulation_steps = 1
+
+[preflight]
+timeout = 60
+collective_timeout = 15
+
+[federated]
+role = "worker"
+master = "tcp://127.0.0.1:29600"
+sync_every_steps = 100
+stagger_offset = 25
+sync_optimizer_state = "merge"
+wire_dtype = "float32"

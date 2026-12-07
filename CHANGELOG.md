@@ -4,6 +4,13 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add hierarchical asynchronous federated training (`src/hypergan/federated/`, `examples/execution/federated-*.toml`, `scripts/benchmark_federated_2gpu.py`, `docs/federated.md`, `GLOSSARY.md`).**
+  - Added torch-free `[federated]` configuration, schema introspection (`hypergan schema --section federated --json`), fingerprint-invariant config/model-file/execution-profile lowering, and AI-agent-friendly CLI/API flags (`--federated {master,worker,local}`, `--fed-*`).
+  - Added frozen-aware trainable state codec (`FederatedStateSpec`, `extract_trainable_state`, `compute_delta`, `apply_trainable_state`, `compute_frozen_digest`) guaranteeing `0` frozen bytes on the wire (including `Pretrained` backbones and frozen keys inside critic EMA copies) with `frozen_sha256` handshake parity, automatic sparse particle-delta encoding (`< 50%` touched rows), and strict `prior_touched_rows` participation masking across parameters, outer Nesterov velocities, EMA tables, optimizer moments, and `prior_regularizer` states.
+  - Added four pluggable merge rules (`delta_sgd`, `delayed_nesterov`, `weight_average`, `quorum_diloco`, plus `register_federated_merge_rule`) with configurable staleness weighting (`constant`, `polynomial`, `hinge`), delta norm clipping, step scaling, recursive non-finite rejection, and `sync_optimizer_state` (`merge`, `master`, `local`) / `ema_mode` (`master`, `merge`) / `wire_dtype` (`float32`, `bfloat16`, `float16`) policies.
+  - Added zero-pickle `HGFD` v1 binary TCP transport (`FederatedCoordinatorServer`, `FederatedClient`) with pre-allocation `max_payload_bytes` enforcement, per-frame SHA-256 checksums, constant-time `HYPERGAN_FED_TOKEN` bearer authentication, non-blocking FIFO sync queue, warmup/active/cooldown phase control, worker dropout & late-join resilience, and hierarchical `SingleDeviceIsland` / `ReplicatedIsland` (intra-island NCCL/Gloo) execution plus real separate-process loopback-TCP `--federated local` launching.
+  - Added example execution profiles (`examples/execution/federated-local-2gpu.toml`, `federated-master.toml`, `federated-worker.toml`), a fixed-initialization VRAM-guarded dual-GPU diagnostic benchmark (`scripts/benchmark_federated_2gpu.py`), engineering documentation (`docs/federated.md`), and `GLOSSARY.md` definitions.
+
 - The sample history slider keeps its focus and responds to an ongoing drag or arrow-key navigation when new samples arrive.
 
 - **Add frozen DINOv3 ViT-S/16 + zero-norm 2D-RoPE Transformer critic example (`examples/cifar10-pure-transformer-dinov3-nonorm.toml`).**

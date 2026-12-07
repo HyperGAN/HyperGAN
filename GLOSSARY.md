@@ -184,3 +184,17 @@ Trained generators can be exported into standalone formats for zero-dependency d
 | **`pt2`** | `hypergan export --format pt2` | PyTorch 2.0 / TorchScript export format for embedded and C++ LibTorch production runtimes. |
 | **`onnx`** | `hypergan export --format onnx` | Open Neural Network Exchange model format for deployment with ONNX Runtime, TensorRT, or CoreML. |
 | **`LoadedGenerator`** | `hg.load_bundle(...)` | Subclass of `torch.nn.Module` wrapping an exported bundle, exposing `.sample(count, seed)` and `.interpolate(seed_a, seed_b, steps, mode)`. |
+
+---
+
+## 10. Federated Training (`[federated]` in a model file or execution profile)
+
+Hierarchical asynchronous federated training scales across independent GPUs, workstations, or multi-GPU/multi-node replicated islands over a zero-pickle binary TCP coordinator without synchronous per-step all-reduce barriers (see [federated training](docs/federated.md)).
+
+| Term | Key / Context | Default | Definition |
+| :--- | :--- | :--- | :--- |
+| **`federated`** | `[federated]`, `--federated {master,worker,local}` | *(disabled)* | Optional table or CLI mode configuring hierarchical asynchronous federated training: `"master"` (active trainer + TCP coordinator owning checkpoints/evals), `"worker"` (remote island syncing trainable updates over TCP), or `"local"` (single-host launcher spawning isolated OS processes over loopback TCP). |
+| **`island`** | `federated.islands`, `--fed-islands` | `[]` | One autonomous federated participant—either a single device (`SingleDeviceIsland`, e.g. `"0"` or `"cpu"`) or a fast intra-island NCCL/Gloo replicated cluster (`ReplicatedIsland`, e.g. `"0,1"` or multi-node)—that trains locally and synchronizes asynchronously with the Master over TCP. |
+| **`merge_rule`** | `federated.merge_rule`, `--fed-merge` | `"delta_sgd"` | Master outer-update rule combining incoming island updates with staleness weighting and prior participation masking: `"delta_sgd"`, `"delayed_nesterov"`, `"weight_average"`, `"quorum_diloco"`, or a custom rule registered via `register_federated_merge_rule`. |
+| **`prior_touched_rows`** | `TrainableDelta` / `TrainableState` | *(tracked automatically)* | Sorted 1D `int64` indices of learned particle table rows (`prior.z`) modified during a worker's sync window. Restricts sparse delta encoding (<50% touched) and parameter, outer-velocity, EMA, optimizer-moment, and `prior_regularizer` merges strictly to participating rows so untouched particles never experience stale drag. |
+| **`frozen_sha256`** | `REGISTER` handshake, `federated.json` | *(computed at startup)* | Deterministic SHA-256 digest (`compute_frozen_digest`) over all frozen parameters and frozen-subtree buffers (e.g. `Pretrained` backbones). Verifies Master/Worker frozen parity once at registration while keeping frozen wire traffic strictly at `0` bytes (`excluded_frozen_bytes`). |

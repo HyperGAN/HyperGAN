@@ -577,6 +577,46 @@ def test_register_retries_transient_connection_refused() -> None:
         server.stop()
 
 
+def test_register_retries_transient_timeout_until_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_create_connection = socket.create_connection
+    attempts: list[float | None] = []
+
+    def _flaky_create_connection(address: tuple[str, int], timeout: float | None = None):
+        attempts.append(timeout)
+        if len(attempts) <= 2:
+            raise TimeoutError("transient connect timeout")
+        return real_create_connection(address, timeout=timeout)
+
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+    ) as server:
+        monkeypatch.setattr(socket, "create_connection", _flaky_create_connection)
+        client = FederatedClient(server.uri, connect_timeout=5.0)
+        reg = client.register("cfg", "frz")
+        assert reg.worker_id == 1
+        assert len(attempts) == 3
+
+        # Persistent TimeoutError retries multiple times until connect_timeout expires.
+        always_timeout_attempts = 0
+
+        def _always_timeout(address: tuple[str, int], timeout: float | None = None):
+            nonlocal always_timeout_attempts
+            always_timeout_attempts += 1
+            raise TimeoutError("still timing out")
+
+        monkeypatch.setattr(socket, "create_connection", _always_timeout)
+        short_client = FederatedClient(server.uri, connect_timeout=0.18)
+        t0 = time.monotonic()
+        with pytest.raises(TransportError, match="connect"):
+            short_client.register("cfg", "frz")
+        elapsed = time.monotonic() - t0
+        assert always_timeout_attempts >= 2
+        assert elapsed >= 0.14
+
+
 # ==============================================================================
 # 5. POLL_WARMUP Instant Wake-Up & stop_check
 # ==============================================================================

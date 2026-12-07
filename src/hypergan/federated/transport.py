@@ -1550,9 +1550,16 @@ class FederatedClient:
                 time.sleep(sleep_for)
                 backoff = min(backoff * 2.0, 0.5)
             except TimeoutError as exc:
-                raise TransportError(
-                    f"Timed out connecting to {self._master_uri} after {self._connect_timeout}s"
-                ) from exc
+                last_exc = exc
+                remaining_after = deadline - time.monotonic()
+                if not retry_transient or remaining_after <= 0:
+                    raise TransportError(
+                        f"Timed out connecting to {self._master_uri} after {self._connect_timeout}s"
+                    ) from exc
+                sleep_for = min(backoff, remaining_after)
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                backoff = min(backoff * 2.0, 0.5)
             except OSError as exc:
                 raise TransportError(f"Socket error connecting to {self._master_uri}: {exc}") from exc
 

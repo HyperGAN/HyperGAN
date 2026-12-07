@@ -143,20 +143,22 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_18_sections_and_113_fields(self):
+    def test_schema_introspects_19_sections_and_142_fields(self):
         schema = self.data["schema"]
-        self.assertEqual(schema["total_sections"], 18)
-        self.assertEqual(schema["total_fields"], 113)
+        self.assertEqual(schema["total_sections"], 19)
+        self.assertEqual(schema["total_fields"], 142)
         self.assertEqual(len(schema["top_level"]), 5)
-        self.assertEqual(len(schema["sections"]), 13)
+        self.assertEqual(len(schema["sections"]), 14)
 
         sec_map = {s["name"]: s for s in schema["sections"]}
         # Ensure all 3 field keys (`fields`, `properties`, `items["fields"]`) worked
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
         self.assertEqual(len(sec_map["losses"]["fields"]), 13)
+        self.assertEqual(len(sec_map["federated"]["fields"]), 29)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")
+        self.assertEqual(sec_map["federated"]["toml_header"], "[federated]")
 
     def test_hndl_ops_fallback_mode(self):
         fallback_data = introspect.collect_site_data(REPO_ROOT, _force_ops_fallback=True)
@@ -192,7 +194,11 @@ class IntrospectTests(unittest.TestCase):
         self.assertGreaterEqual(len(examples["toml_examples"]), 10)
         self.assertEqual(len(examples["python_examples"]), 6)
         self.assertEqual(len(examples["hndl_networks"]), 22)
-        self.assertEqual(len(examples["execution_profiles"]), 3)
+        self.assertEqual(len(examples["execution_profiles"]), 6)
+        exec_profile_ids = {p["id"] for p in examples["execution_profiles"]}
+        self.assertTrue(
+            {"exec-federated-local-2gpu", "exec-federated-master", "exec-federated-worker"}.issubset(exec_profile_ids)
+        )
 
         for cat_name, items in examples.items():
             for item in items:

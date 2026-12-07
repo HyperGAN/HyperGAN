@@ -1,0 +1,1589 @@
+"""Frozen-aware trainable state codec for hierarchical asynchronous federated training.
+
+Guarantees:
+- ZERO frozen weights or frozen-subtree buffers are ever extracted, serialized,
+  or sent on the wire (including frozen backbones inside critic EMA copies).
+- Frozen parity between Master and Workers is verified at handshake via a
+  deterministic SHA-256 digest (``compute_frozen_digest``).
+- Learned particle priors (e.g. ``ParticlePrior`` / ``MoGParticlePrior``) track
+  exact participating row indices (``prior_touched_rows``) and encode sparse
+  deltas when fewer than 50% of particle rows changed.
+- Nested optimizer and ``prior_regularizer`` state merging masks per-particle
+  tensors strictly to participating rows so untouched particles experience zero
+  drift across all federated merge rules.
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import hashlib
+import math
+from typing import Any, Mapping, Sequence
+
+import torch
+from torch import nn
+
+WIRE_DTYPE_MAP: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+}
+
+_VALID_OPT_SYNC_MODES = ("merge", "master", "local")
+
+# Monotonic counters, phases, schemas, structural metadata, and discrete ledgers
+# owned exclusively by Master during nested optimizer / regularizer merging.
+_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "step",
+    "calls",
+    "observed_steps",
+    "steps",
+    "projected_steps",
+    "conflict_steps",
+    "blended_steps",
+    "pareto_stalls",
+    "clipped_tensors",
+    "observed",
+    "total",
+    "ema_updates",
+    "ema_skips",
+    "ema_reseeds",
+    "low_streak",
+    "chord_phase",
+    "t1c_chord_phase",
+    "rhbi_chord_phase",
+    "revival_phase",
+    "etc_phase",
+    "phase",
+    "revivals",
+    "schema",
+    "family",
+    "optimizer_family",
+    "formulation",
+    "mode",
+    "generator_free",
+    "direction_blend",
+    "convolution",
+    "convolution_rule",
+    "svd_backend",
+    "solver_version",
+    "dense_profile",
+    "momentum",
+    "smoothing",
+    "max_prototypes",
+    "beta_n",
+    "dim",
+    "num_particles",
+    "cond_fiber_bank",
+    "atomic_ledger",
+    "ledger",
+    "sampled_rows",
+    "param_groups",
+    "row_valid",
+    "row_comp",
+    "row_init",
+    "pending",
+    "sur_hist",
+    "sur_base",
+    "w",
+    "last_ratio",
+    "anchor_min_decay",
+    "lr_max",
+    "lr_last",
+    "anchor_started",
+    "started",
+    "log2_init",
+})
+
+# Safe scalar clamp bounds by key name.
+_FLOAT_RANGE_CLAMPS: dict[str, tuple[float, float]] = {
+    "thermal_scale": (1e-6, 1.0),
+    "_thermal_scale": (1e-6, 1.0),
+    "ema_func_gain": (1e-6, 1.0),
+    "_ema_func_gain": (1e-6, 1.0),
+    "g_func_gain": (1e-6, 1.0),
+    "_g_func_gain": (1e-6, 1.0),
+    "step_scale": (1e-6, 1.0),
+    "_step_scale": (1e-6, 1.0),
+    "ds_drop": (0.0, 1.0),
+    "_ds_drop": (0.0, 1.0),
+    "p_mem": (0.0, 1.0),
+    "ema_flip_cos": (-1.0, 1.0),
+    "_ema_flip_cos": (-1.0, 1.0),
+    "ema_step_cos": (-1.0, 1.0),
+    "ema_rt": (-1.0, 1.0),
+    "log2_damp": (-10.0, 0.0),
+    "ema_margin": (-60.0, 60.0),
+    "cond_ema": (-0.5, 2.0),
+    "t1c_cond_ema": (-0.5, 2.0),
+}
+
+_STRICTLY_POSITIVE_FLOAT_KEYS: frozenset[str] = frozenset({
+    "last_step_gain",
+    "ema_data_scale",
+    "last_data_scale",
+    "iso_ema",
+})
+
+_NONNEGATIVE_FLOAT_SUBSTRINGS: tuple[str, ...] = (
+    "rms",
+    "scale",
+    "var",
+    "hits",
+    "count",
+    "sq_dev",
+    "fake_mass",
+    "residual",
+    "push_res",
+    "ell_ema",
+    "het_ema",
+    "res_ema",
+    "iso_err_ema",
+    "crit_skew",
+    "peak",
+    "gain",
+    "norm",
+    "alpha",
+    "v_w",
+    "ema_grad_sq",
+    "max_derivative",
+    "retained_norm",
+)
+
+_POSITIVE_TENSOR_KEYS: frozenset[str] = frozenset({
+    "proto_var",
+    "proto_hits",
+    "chart_count",
+    "chart_sq_dev",
+    "proto_count",
+    "proto_n",
+})
+
+_NONNEGATIVE_TENSOR_KEYS: frozenset[str] = frozenset({
+    "chart_fake_mass",
+    "v_push",
+    "row_v",
+    "row_n",
+    "peak_rms",
+    "fast_rms",
+    "v_rms",
+    "v_scale",
+    "m_scale",
+    "exp_avg_sq",
+})
+
+_SIMPLEX_TENSOR_KEYS: frozenset[str] = frozenset({
+    "proto_w",
+    "w_fake_ema",
+})
+
+_QUANTIZER_KEYS: tuple[str, ...] = (
+    "proto_c",
+    "proto_var",
+    "proto_cov",
+    "push_cov",
+    "proto_w",
+    "proto_hits",
+    "v_push",
+    "psi",
+    "w_fake_ema",
+)
+
+_ROW_STATE_KEYS: tuple[str, ...] = ("row_m", "row_v", "row_n", "row_init")
+_LEDGER_STATE_KEYS: tuple[str, ...] = ("row_pos", "row_tgt_pos", "row_valid")
+_CHART_KEYS: tuple[str, ...] = ("chart_sum", "chart_count", "chart_sq_dev", "chart_fake_mass")
+_EMPF_PROTO_KEYS: tuple[str, ...] = ("proto_sum", "proto_count")
+_NON_PARTICLE_SUBTREE_KEYS: frozenset[str] = frozenset({"ema", "chart_state", "atlas", "record"})
+_NON_PARTICLE_TENSOR_KEYS: frozenset[str] = frozenset((*_QUANTIZER_KEYS, *_CHART_KEYS, *_EMPF_PROTO_KEYS))
+
+
+def _get_pretrained_cls() -> type | None:
+    try:
+        from hndl.operators.pretrained import Pretrained
+        return Pretrained
+    except Exception:
+        return None
+
+
+def _get_particle_prior_cls() -> type | None:
+    try:
+        from particlegan import ParticlePrior
+        return ParticlePrior
+    except Exception:
+        return None
+
+
+def _unwrap_prior_module(prior: nn.Module | None) -> nn.Module | None:
+    if prior is None:
+        return None
+    try:
+        from particlegan import unwrap_prior
+        return unwrap_prior(prior)
+    except Exception:
+        return prior
+
+
+def _tensor_nbytes(tensor: torch.Tensor) -> int:
+    return int(tensor.numel()) * int(tensor.element_size())
+
+
+def _tensor_raw_bytes(tensor: torch.Tensor) -> bytes:
+    cpu_t = tensor.detach().to(device="cpu").contiguous()
+    if cpu_t.numel() == 0:
+        return b""
+    return bytes(cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes())
+
+
+def _tensors_bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    a_cpu = a.detach().to(device="cpu")
+    b_cpu = b.detach().to(device="cpu")
+    return bool(torch.equal(a_cpu, b_cpu))
+
+
+def _to_cpu_clone(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device="cpu").contiguous().clone()
+    if isinstance(obj, dict):
+        return {k: _to_cpu_clone(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu_clone(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu_clone(v) for v in obj)
+    return copy.deepcopy(obj)
+
+
+def _move_tensors_to_device(obj: Any, device: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device=device).clone()
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_tensors_to_device(v, device) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to_device(v, device) for v in obj)
+    return copy.deepcopy(obj)
+
+
+def _frozen_subtree_prefixes(module: nn.Module, pretrained_cls: type | None) -> set[str]:
+    """Return module prefixes whose buffers belong to a frozen subtree.
+
+    A submodule is treated as a frozen subtree if:
+    1. It is a ``Pretrained`` instance whose own+descendant parameters are empty
+       or all have ``requires_grad is False``; OR
+    2. It has at least one own or descendant parameter and ALL of them have
+       ``requires_grad is False``.
+    """
+    frozen_prefixes: set[str] = set()
+    for prefix, sub in module.named_modules():
+        params = list(sub.parameters())
+        if pretrained_cls is not None and isinstance(sub, pretrained_cls):
+            if not params or all(not p.requires_grad for p in params):
+                frozen_prefixes.add(prefix)
+            continue
+        if params and all(not p.requires_grad for p in params):
+            frozen_prefixes.add(prefix)
+    return frozen_prefixes
+
+
+def _buffer_in_frozen_subtree(buf_key: str, frozen_prefixes: set[str]) -> bool:
+    if "" in frozen_prefixes:
+        return True
+    parts = buf_key.split(".")
+    # Ancestor module prefixes for "a.b.c.running_mean" are "a", "a.b", "a.b.c"
+    for depth in range(1, len(parts)):
+        if ".".join(parts[:depth]) in frozen_prefixes:
+            return True
+    return False
+
+
+def _is_frozen_particle_prior(prior: nn.Module | None) -> bool:
+    if prior is None:
+        return False
+    params = list(prior.parameters())
+    if any(p.requires_grad for p in params):
+        return False
+    particle_prior_cls = _get_particle_prior_cls()
+    base = _unwrap_prior_module(prior)
+    if base is not None and particle_prior_cls is not None and isinstance(base, particle_prior_cls):
+        return "z" in dict(base.named_buffers())
+    # Also detect any duck-typed frozen particle prior holding a 2D 'z' buffer
+    bufs = dict(prior.named_buffers())
+    for k, b in bufs.items():
+        if (k == "z" or k.endswith(".z")) and b.ndim == 2 and b.shape[0] > 0:
+            return True
+    return False
+
+
+def _resolve_wire_dtype(wire_dtype: str | torch.dtype) -> tuple[str, torch.dtype]:
+    if isinstance(wire_dtype, torch.dtype):
+        for name, dt in WIRE_DTYPE_MAP.items():
+            if dt == wire_dtype:
+                return name, dt
+        raise ValueError(f"Unsupported wire_dtype: {wire_dtype!r}. Expected one of {tuple(WIRE_DTYPE_MAP)}")
+    if not isinstance(wire_dtype, str) or wire_dtype not in WIRE_DTYPE_MAP:
+        raise ValueError(f"Unsupported wire_dtype: {wire_dtype!r}. Expected one of {tuple(WIRE_DTYPE_MAP)}")
+    return wire_dtype, WIRE_DTYPE_MAP[wire_dtype]
+
+
+def _normalize_row_indices(
+    indices: torch.Tensor | Sequence[int],
+    num_rows: int,
+) -> torch.Tensor:
+    if isinstance(indices, torch.Tensor):
+        idx = indices.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
+    else:
+        idx = torch.tensor(list(indices), dtype=torch.int64, device="cpu").reshape(-1)
+    if idx.numel() == 0:
+        return torch.empty((0,), dtype=torch.int64, device="cpu")
+    if bool((idx < 0).any()) or bool((idx >= num_rows).any()):
+        raise ValueError(f"Particle row indices out of range [0, {num_rows})")
+    return torch.unique(idx, sorted=True)
+
+
+def _optimizer_param_id_map(optimizer: Any) -> dict[int, int]:
+    """Replicate PyTorch Optimizer.state_dict() integer parameter ID mapping."""
+    mapping: dict[int, int] = {}
+    start_index = 0
+    for group in getattr(optimizer, "param_groups", ()):
+        for offset, p in enumerate(group.get("params", ())):
+            pid = id(p)
+            if pid not in mapping:
+                mapping[pid] = start_index + offset
+        start_index += len(group.get("params", ()))
+    return mapping
+
+
+def _critic_allowed_ema_keys(module: nn.Module, pretrained_cls: type | None) -> set[str]:
+    """Return state_dict keys of a critic module that are trainable params or mutable buffers."""
+    allowed: set[str] = set()
+    for key, param in module.named_parameters():
+        if param.requires_grad is True:
+            allowed.add(key)
+    frozen_prefixes = _frozen_subtree_prefixes(module, pretrained_cls)
+    for key, _buf in module.named_buffers():
+        if not _buffer_in_frozen_subtree(key, frozen_prefixes):
+            allowed.add(key)
+    return allowed
+
+
+def _flush_optimizer_caches(optimizer: Any) -> None:
+    flush_fast = getattr(optimizer, "_flush_fast_cache", None)
+    if callable(flush_fast):
+        flush_fast()
+    flush_scalars = getattr(optimizer, "_flush_scalars", None)
+    if callable(flush_scalars):
+        flush_scalars()
+    record = getattr(optimizer, "record", None)
+    flush_ema = getattr(record, "_flush_ema", None) if record is not None else None
+    if callable(flush_ema):
+        flush_ema()
+
+
+def _extract_prior_regularizer(trainer: Any) -> dict[str, Any] | None:
+    recipe = getattr(trainer, "recipe", None)
+    spread = getattr(trainer, "spread", None)
+    if recipe is None or not callable(getattr(recipe, "prior_regularizer_checkpoint", None)):
+        return None
+    ckpt = recipe.prior_regularizer_checkpoint(spread)
+    if not ckpt:
+        return None
+    if isinstance(ckpt, dict) and "prior_regularizer" in ckpt:
+        return _to_cpu_clone(ckpt["prior_regularizer"])
+    return _to_cpu_clone(ckpt)
+
+
+@dataclass
+class FederatedStateSpec:
+    """Partition of trainer state into trainable/mutable wire keys vs frozen keys."""
+
+    trainable_param_keys: tuple[tuple[str, str], ...]
+    frozen_param_keys: tuple[tuple[str, str], ...]
+    frozen_buffer_keys: tuple[tuple[str, str], ...]
+    mutable_buffer_keys: tuple[tuple[str, str], ...]
+    prior_particle_keys: set[str]
+    prior_num_particles: int | None
+    critic_trainable_keys: dict[str, set[str]]
+    optimizer_critic_names: tuple[str | None, ...] = ()
+    optimizer_prior_param_ids: dict[int, set[int]] = field(default_factory=dict)
+    param_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    param_dtypes: dict[str, torch.dtype] = field(default_factory=dict)
+
+    @property
+    def canonical_trainable_param_keys(self) -> tuple[str, ...]:
+        return tuple(f"{root}.{key}" for root, key in self.trainable_param_keys)
+
+    @property
+    def canonical_frozen_param_keys(self) -> tuple[str, ...]:
+        return tuple(f"{root}.{key}" for root, key in self.frozen_param_keys)
+
+    @property
+    def canonical_mutable_buffer_keys(self) -> tuple[str, ...]:
+        return tuple(f"{root}.{key}" for root, key in self.mutable_buffer_keys)
+
+    @property
+    def canonical_frozen_buffer_keys(self) -> tuple[str, ...]:
+        return tuple(f"{root}.{key}" for root, key in self.frozen_buffer_keys)
+
+    @classmethod
+    def from_trainer(cls, trainer: Any) -> "FederatedStateSpec":
+        pretrained_cls = _get_pretrained_cls()
+        particle_prior_cls = _get_particle_prior_cls()
+
+        trainable_params: list[tuple[str, str]] = []
+        frozen_params: list[tuple[str, str]] = []
+        frozen_buffers: list[tuple[str, str]] = []
+        mutable_buffers: list[tuple[str, str]] = []
+        prior_particle_keys: set[str] = set()
+        prior_particle_param_obj_ids: set[int] = set()
+        prior_num_particles: int | None = None
+        param_shapes: dict[str, tuple[int, ...]] = {}
+        param_dtypes: dict[str, torch.dtype] = {}
+
+        prior_mod = getattr(trainer, "prior", None)
+        prior_is_frozen_cloud = _is_frozen_particle_prior(prior_mod) if isinstance(prior_mod, nn.Module) else False
+        prior_base = _unwrap_prior_module(prior_mod) if isinstance(prior_mod, nn.Module) else None
+
+        for root in ("graph", "prior"):
+            mod = getattr(trainer, root, None)
+            if not isinstance(mod, nn.Module):
+                continue
+
+            for key, param in mod.named_parameters():
+                canon = f"{root}.{key}"
+                param_shapes[canon] = tuple(param.shape)
+                param_dtypes[canon] = param.dtype
+                if param.requires_grad is True:
+                    trainable_params.append((root, key))
+                    if root == "prior" and param.ndim == 2 and param.shape[0] > 0:
+                        is_z_name = key == "z" or key.endswith(".z")
+                        is_particle_z = (
+                            prior_base is not None
+                            and particle_prior_cls is not None
+                            and isinstance(prior_base, particle_prior_cls)
+                            and param is getattr(prior_base, "z", None)
+                        )
+                        if is_z_name or is_particle_z:
+                            prior_particle_keys.add(canon)
+                            prior_particle_param_obj_ids.add(id(param))
+                            if prior_num_particles is None:
+                                prior_num_particles = int(param.shape[0])
+                else:
+                    frozen_params.append((root, key))
+
+            frozen_prefixes = _frozen_subtree_prefixes(mod, pretrained_cls)
+            for key, _buf in mod.named_buffers():
+                if (root == "prior" and prior_is_frozen_cloud) or _buffer_in_frozen_subtree(key, frozen_prefixes):
+                    frozen_buffers.append((root, key))
+                else:
+                    mutable_buffers.append((root, key))
+
+        # Per-critic trainable + mutable-buffer keys for stripping frozen weights from EMA critics.
+        critic_trainable_keys: dict[str, set[str]] = {}
+        critic_opts = getattr(trainer, "critic_optimizers", None)
+        opt_obj_to_critic: dict[int, str] = {}
+        graph_models = getattr(getattr(trainer, "graph", None), "models", None)
+
+        if isinstance(critic_opts, Mapping):
+            for critic_name, opt in critic_opts.items():
+                opt_obj_to_critic[id(opt)] = critic_name
+                live_critic = getattr(opt, "critic", None)
+                if not isinstance(live_critic, nn.Module) and isinstance(graph_models, Mapping):
+                    live_critic = graph_models.get(critic_name)
+                if isinstance(live_critic, nn.Module):
+                    critic_trainable_keys[critic_name] = _critic_allowed_ema_keys(live_critic, pretrained_cls)
+                else:
+                    ema_critic = getattr(opt, "ema_critic", None)
+                    if isinstance(ema_critic, nn.Module):
+                        critic_trainable_keys[critic_name] = _critic_allowed_ema_keys(ema_critic, pretrained_cls)
+
+        optimizers = list(getattr(trainer, "optimizers", ()) or ())
+        optimizer_critic_names: list[str | None] = []
+        optimizer_prior_param_ids: dict[int, set[int]] = {}
+        for opt_idx, opt in enumerate(optimizers):
+            critic_name = opt_obj_to_critic.get(id(opt))
+            if critic_name is None and getattr(opt, "ema_critic", None) is not None:
+                critic_name = f"critic_{opt_idx}"
+                live_critic = getattr(opt, "critic", None)
+                if isinstance(live_critic, nn.Module):
+                    critic_trainable_keys[critic_name] = _critic_allowed_ema_keys(live_critic, pretrained_cls)
+                else:
+                    critic_trainable_keys[critic_name] = _critic_allowed_ema_keys(opt.ema_critic, pretrained_cls)
+            optimizer_critic_names.append(critic_name)
+
+            if prior_particle_param_obj_ids:
+                id_map = _optimizer_param_id_map(opt)
+                matched = {
+                    state_pid
+                    for obj_id, state_pid in id_map.items()
+                    if obj_id in prior_particle_param_obj_ids
+                }
+                if matched:
+                    optimizer_prior_param_ids[opt_idx] = matched
+
+        return cls(
+            trainable_param_keys=tuple(trainable_params),
+            frozen_param_keys=tuple(frozen_params),
+            frozen_buffer_keys=tuple(frozen_buffers),
+            mutable_buffer_keys=tuple(mutable_buffers),
+            prior_particle_keys=prior_particle_keys,
+            prior_num_particles=prior_num_particles,
+            critic_trainable_keys=critic_trainable_keys,
+            optimizer_critic_names=tuple(optimizer_critic_names),
+            optimizer_prior_param_ids=optimizer_prior_param_ids,
+            param_shapes=param_shapes,
+            param_dtypes=param_dtypes,
+        )
+
+
+def compute_frozen_digest(trainer: Any, spec: FederatedStateSpec) -> str:
+    """Deterministic SHA-256 hex digest over all frozen params and frozen buffers."""
+    hasher = hashlib.sha256()
+    hasher.update(b"hypergan.federated.frozen.v1\0")
+
+    root_params: dict[str, dict[str, torch.Tensor]] = {}
+    root_buffers: dict[str, dict[str, torch.Tensor]] = {}
+    for root in ("graph", "prior"):
+        mod = getattr(trainer, root, None)
+        if isinstance(mod, nn.Module):
+            root_params[root] = dict(mod.named_parameters())
+            root_buffers[root] = dict(mod.named_buffers())
+        else:
+            root_params[root] = {}
+            root_buffers[root] = {}
+
+    for root, key in sorted(spec.frozen_param_keys):
+        tensor = root_params[root][key]
+        hasher.update(b"param\0")
+        hasher.update(f"{root}.{key}".encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(repr(tuple(tensor.shape)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(str(tensor.dtype).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(_tensor_raw_bytes(tensor))
+        hasher.update(b"\0")
+
+    for root, key in sorted(spec.frozen_buffer_keys):
+        tensor = root_buffers[root][key]
+        hasher.update(b"buffer\0")
+        hasher.update(f"{root}.{key}".encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(repr(tuple(tensor.shape)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(str(tensor.dtype).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(_tensor_raw_bytes(tensor))
+        hasher.update(b"\0")
+
+    return hasher.hexdigest()
+
+
+@dataclass
+class TrainableState:
+    """CPU-contiguous snapshot of strictly trainable parameters and mutable state."""
+
+    params: dict[str, torch.Tensor]
+    buffers: dict[str, torch.Tensor]
+    ema_params: dict[str, torch.Tensor] | None = None
+    optimizers: list[dict[str, Any]] | None = None
+    prior_regularizer: dict[str, Any] | None = None
+    prior_touched_rows: dict[str, torch.Tensor] | None = None
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    def clone(self) -> "TrainableState":
+        return TrainableState(
+            params={k: v.detach().to(device="cpu").contiguous().clone() for k, v in self.params.items()},
+            buffers={k: v.detach().to(device="cpu").contiguous().clone() for k, v in self.buffers.items()},
+            ema_params=(
+                None
+                if self.ema_params is None
+                else {k: v.detach().to(device="cpu").contiguous().clone() for k, v in self.ema_params.items()}
+            ),
+            optimizers=None if self.optimizers is None else _to_cpu_clone(self.optimizers),
+            prior_regularizer=None if self.prior_regularizer is None else _to_cpu_clone(self.prior_regularizer),
+            prior_touched_rows=(
+                None
+                if self.prior_touched_rows is None
+                else {
+                    k: v.detach().to(device="cpu", dtype=torch.int64).contiguous().clone()
+                    for k, v in self.prior_touched_rows.items()
+                }
+            ),
+            stats=copy.deepcopy(self.stats),
+        )
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "trainable_state",
+            "params": self.params,
+            "buffers": self.buffers,
+            "ema_params": self.ema_params,
+            "optimizers": self.optimizers,
+            "prior_regularizer": self.prior_regularizer,
+            "prior_touched_rows": self.prior_touched_rows,
+            "stats": self.stats,
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableState":
+        return cls(
+            params=dict(data["params"]),
+            buffers=dict(data.get("buffers") or {}),
+            ema_params=None if data.get("ema_params") is None else dict(data["ema_params"]),
+            optimizers=None if data.get("optimizers") is None else list(data["optimizers"]),
+            prior_regularizer=data.get("prior_regularizer"),
+            prior_touched_rows=(
+                None if data.get("prior_touched_rows") is None else dict(data["prior_touched_rows"])
+            ),
+            stats=dict(data.get("stats") or {}),
+        )
+
+
+@dataclass
+class TrainableDelta:
+    """Wire delta from worker base state to current trainable state."""
+
+    delta_params: dict[str, torch.Tensor]
+    sparse_delta_params: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    buffers: dict[str, torch.Tensor] = field(default_factory=dict)
+    ema_params: dict[str, torch.Tensor] | None = None
+    optimizers: list[dict[str, Any]] | None = None
+    prior_regularizer: dict[str, Any] | None = None
+    prior_touched_rows: dict[str, torch.Tensor] = field(default_factory=dict)
+    wire_dtype: str = "float32"
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "trainable_delta",
+            "delta_params": self.delta_params,
+            "sparse_delta_params": {k: [idx, rows] for k, (idx, rows) in self.sparse_delta_params.items()},
+            "buffers": self.buffers,
+            "ema_params": self.ema_params,
+            "optimizers": self.optimizers,
+            "prior_regularizer": self.prior_regularizer,
+            "prior_touched_rows": self.prior_touched_rows,
+            "wire_dtype": self.wire_dtype,
+            "stats": self.stats,
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableDelta":
+        raw_sparse = data.get("sparse_delta_params") or {}
+        sparse = {k: (pair[0], pair[1]) for k, pair in raw_sparse.items()}
+        return cls(
+            delta_params=dict(data.get("delta_params") or {}),
+            sparse_delta_params=sparse,
+            buffers=dict(data.get("buffers") or {}),
+            ema_params=None if data.get("ema_params") is None else dict(data["ema_params"]),
+            optimizers=None if data.get("optimizers") is None else list(data["optimizers"]),
+            prior_regularizer=data.get("prior_regularizer"),
+            prior_touched_rows=dict(data.get("prior_touched_rows") or {}),
+            wire_dtype=str(data.get("wire_dtype", "float32")),
+            stats=dict(data.get("stats") or {}),
+        )
+
+
+def compute_touched_prior_rows(
+    current_params: Mapping[str, torch.Tensor],
+    base_params: Mapping[str, torch.Tensor],
+    spec: FederatedStateSpec,
+) -> dict[str, torch.Tensor]:
+    """Compute sorted 1D int64 CPU row indices that changed in each particle table.
+
+    Any row containing a non-finite value in ``current_params`` is also marked
+    touched so downstream finite guards always inspect corrupted particle rows.
+    """
+    touched: dict[str, torch.Tensor] = {}
+    for key in sorted(spec.prior_particle_keys):
+        if key not in current_params or key not in base_params:
+            continue
+        cur = current_params[key].detach().to(device="cpu")
+        base = base_params[key].detach().to(device="cpu")
+        if cur.shape != base.shape or cur.ndim != 2:
+            raise ValueError(
+                f"Particle prior tensor {key!r} shape mismatch: {tuple(cur.shape)} vs {tuple(base.shape)}"
+            )
+        diff = cur - base
+        changed = (diff != 0).any(dim=-1)
+        if cur.is_floating_point():
+            changed = changed | (~torch.isfinite(cur)).any(dim=-1)
+        idx = torch.nonzero(changed, as_tuple=False).reshape(-1).to(dtype=torch.int64).contiguous()
+        touched[key] = idx
+    return touched
+
+
+def extract_trainable_state(
+    trainer: Any,
+    spec: FederatedStateSpec,
+    *,
+    base_buffers: Mapping[str, torch.Tensor] | None = None,
+    include_optimizer: bool = True,
+    include_ema: bool = False,
+) -> TrainableState:
+    """Extract strictly trainable parameters and mutable state from ``trainer`` onto CPU."""
+    root_params: dict[str, dict[str, torch.Tensor]] = {}
+    root_buffers: dict[str, dict[str, torch.Tensor]] = {}
+    for root in ("graph", "prior"):
+        mod = getattr(trainer, root, None)
+        if isinstance(mod, nn.Module):
+            root_params[root] = dict(mod.named_parameters())
+            root_buffers[root] = dict(mod.named_buffers())
+        else:
+            root_params[root] = {}
+            root_buffers[root] = {}
+
+    params: dict[str, torch.Tensor] = {}
+    trainable_param_count = 0
+    trainable_bytes = 0
+    for root, key in spec.trainable_param_keys:
+        tensor = root_params[root][key].detach().to(device="cpu").contiguous().clone()
+        canon = f"{root}.{key}"
+        params[canon] = tensor
+        trainable_param_count += int(tensor.numel())
+        trainable_bytes += _tensor_nbytes(tensor)
+
+    frozen_param_count = 0
+    excluded_frozen_bytes = 0
+    for root, key in spec.frozen_param_keys:
+        tensor = root_params[root][key]
+        frozen_param_count += int(tensor.numel())
+        excluded_frozen_bytes += _tensor_nbytes(tensor)
+    for root, key in spec.frozen_buffer_keys:
+        tensor = root_buffers[root][key]
+        excluded_frozen_bytes += _tensor_nbytes(tensor)
+
+    buffers: dict[str, torch.Tensor] = {}
+    for root, key in spec.mutable_buffer_keys:
+        canon = f"{root}.{key}"
+        tensor = root_buffers[root][key].detach().to(device="cpu").contiguous().clone()
+        if base_buffers is not None and canon in base_buffers:
+            if _tensors_bitwise_equal(tensor, base_buffers[canon]):
+                continue
+        buffers[canon] = tensor
+        trainable_bytes += _tensor_nbytes(tensor)
+
+    ema_params: dict[str, torch.Tensor] | None = None
+    if include_ema:
+        ema_params = {}
+        ema_roots = {
+            "graph": getattr(trainer, "ema_graph", None),
+            "prior": getattr(trainer, "ema_prior", None),
+        }
+        ema_named: dict[str, dict[str, torch.Tensor]] = {
+            root: dict(mod.named_parameters()) if isinstance(mod, nn.Module) else {}
+            for root, mod in ema_roots.items()
+        }
+        for root, key in spec.trainable_param_keys:
+            if key in ema_named[root]:
+                canon = f"{root}.{key}"
+                ema_t = ema_named[root][key].detach().to(device="cpu").contiguous().clone()
+                ema_params[canon] = ema_t
+                trainable_bytes += _tensor_nbytes(ema_t)
+
+    optimizers_out: list[dict[str, Any]] | None = None
+    prior_regularizer: dict[str, Any] | None = None
+    if include_optimizer:
+        optimizers_out = []
+        raw_opts = list(getattr(trainer, "optimizers", ()) or ())
+        for opt_idx, opt in enumerate(raw_opts):
+            _flush_optimizer_caches(opt)
+            sd = _to_cpu_clone(opt.state_dict())
+            # Strip frozen backbone weights/buffers from any critic EMA inside regularizer['ema'].
+            reg = sd.get("regularizer")
+            if isinstance(reg, dict) and isinstance(reg.get("ema"), dict):
+                critic_name = (
+                    spec.optimizer_critic_names[opt_idx]
+                    if opt_idx < len(spec.optimizer_critic_names)
+                    else None
+                )
+                allowed = spec.critic_trainable_keys.get(critic_name) if critic_name is not None else None
+                if allowed is not None:
+                    filtered_ema: dict[str, Any] = {}
+                    for ema_k, ema_v in reg["ema"].items():
+                        if ema_k in allowed:
+                            filtered_ema[ema_k] = ema_v
+                        elif isinstance(ema_v, torch.Tensor):
+                            excluded_frozen_bytes += _tensor_nbytes(ema_v)
+                    reg["ema"] = filtered_ema
+            optimizers_out.append(sd)
+
+        prior_regularizer = _extract_prior_regularizer(trainer)
+
+    stats = {
+        "trainable_param_count": trainable_param_count,
+        "frozen_param_count": frozen_param_count,
+        "trainable_bytes": trainable_bytes,
+        "excluded_frozen_bytes": excluded_frozen_bytes,
+    }
+    return TrainableState(
+        params=params,
+        buffers=buffers,
+        ema_params=ema_params,
+        optimizers=optimizers_out,
+        prior_regularizer=prior_regularizer,
+        prior_touched_rows=None,
+        stats=stats,
+    )
+
+
+def compute_delta(
+    current: TrainableState,
+    base: TrainableState,
+    spec: FederatedStateSpec,
+    *,
+    wire_dtype: str = "float32",
+) -> TrainableDelta:
+    """Compute wire delta from ``base`` to ``current`` with sparse particle deltas and changed buffers."""
+    wire_dtype_name, target_dtype = _resolve_wire_dtype(wire_dtype)
+    prior_touched_rows = compute_touched_prior_rows(current.params, base.params, spec)
+
+    delta_params: dict[str, torch.Tensor] = {}
+    sparse_delta_params: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    wire_bytes = 0
+
+    for root, key in spec.trainable_param_keys:
+        canon = f"{root}.{key}"
+        if canon not in current.params or canon not in base.params:
+            raise ValueError(f"Missing trainable parameter {canon!r} while computing delta")
+        cur_t = current.params[canon].detach().to(device="cpu")
+        base_t = base.params[canon].detach().to(device="cpu")
+        if cur_t.shape != base_t.shape:
+            raise ValueError(f"Shape mismatch for {canon!r}: {tuple(cur_t.shape)} vs {tuple(base_t.shape)}")
+
+        if canon in spec.prior_particle_keys:
+            touched = prior_touched_rows.get(canon, torch.empty((0,), dtype=torch.int64))
+            num_rows = int(cur_t.shape[0])
+            if num_rows > 0 and int(touched.numel()) * 2 < num_rows:
+                # Sparse representation when strictly fewer than 50% of particle rows participated.
+                if touched.numel() > 0:
+                    diff_rows = cur_t[touched] - base_t[touched]
+                    if diff_rows.is_floating_point():
+                        diff_rows = diff_rows.to(dtype=target_dtype)
+                    diff_rows = diff_rows.contiguous()
+                else:
+                    out_dt = target_dtype if cur_t.is_floating_point() else cur_t.dtype
+                    diff_rows = torch.empty((0, *cur_t.shape[1:]), dtype=out_dt, device="cpu")
+                idx_clone = touched.clone()
+                sparse_delta_params[canon] = (idx_clone, diff_rows)
+                wire_bytes += _tensor_nbytes(idx_clone) + _tensor_nbytes(diff_rows)
+            else:
+                diff = cur_t - base_t
+                if diff.is_floating_point():
+                    diff = diff.to(dtype=target_dtype)
+                diff = diff.contiguous()
+                delta_params[canon] = diff
+                wire_bytes += _tensor_nbytes(diff)
+        else:
+            diff = cur_t - base_t
+            if diff.is_floating_point():
+                diff = diff.to(dtype=target_dtype)
+            diff = diff.contiguous()
+            delta_params[canon] = diff
+            wire_bytes += _tensor_nbytes(diff)
+
+    changed_buffers: dict[str, torch.Tensor] = {}
+    for canon, cur_buf in current.buffers.items():
+        cur_cpu = cur_buf.detach().to(device="cpu").contiguous()
+        base_buf = base.buffers.get(canon)
+        if base_buf is not None and _tensors_bitwise_equal(cur_cpu, base_buf):
+            continue
+        changed_buffers[canon] = cur_cpu.clone()
+        wire_bytes += _tensor_nbytes(cur_cpu)
+
+    ema_out: dict[str, torch.Tensor] | None = None
+    if current.ema_params is not None:
+        ema_out = {
+            k: v.detach().to(device="cpu").contiguous().clone()
+            for k, v in current.ema_params.items()
+        }
+        for t in ema_out.values():
+            wire_bytes += _tensor_nbytes(t)
+
+    stats = {
+        "trainable_param_count": int(current.stats.get("trainable_param_count", 0)),
+        "frozen_param_count": int(current.stats.get("frozen_param_count", 0)),
+        "trainable_bytes": wire_bytes,
+        "excluded_frozen_bytes": int(current.stats.get("excluded_frozen_bytes", 0)),
+        "wire_dtype": wire_dtype_name,
+        "sparse_keys": sorted(sparse_delta_params.keys()),
+        "changed_buffer_count": len(changed_buffers),
+    }
+    return TrainableDelta(
+        delta_params=delta_params,
+        sparse_delta_params=sparse_delta_params,
+        buffers=changed_buffers,
+        ema_params=ema_out,
+        optimizers=None if current.optimizers is None else _to_cpu_clone(current.optimizers),
+        prior_regularizer=None if current.prior_regularizer is None else _to_cpu_clone(current.prior_regularizer),
+        prior_touched_rows=prior_touched_rows,
+        wire_dtype=wire_dtype_name,
+        stats=stats,
+    )
+
+
+def _clamp_scalar_float(key: str | None, value: float) -> float:
+    if not math.isfinite(value):
+        return value
+    if key is None:
+        return value
+    bounds = _FLOAT_RANGE_CLAMPS.get(key)
+    if bounds is not None:
+        return max(bounds[0], min(bounds[1], value))
+    if key in _STRICTLY_POSITIVE_FLOAT_KEYS:
+        return max(1e-6, value)
+    lower = key.lower()
+    if any(sub in lower for sub in _NONNEGATIVE_FLOAT_SUBSTRINGS):
+        return max(0.0, value)
+    return value
+
+
+def _postprocess_blended_tensor(key: str | None, tensor: torch.Tensor) -> torch.Tensor:
+    if key is None or not tensor.is_floating_point():
+        return tensor
+    if key in _SIMPLEX_TENSOR_KEYS:
+        clamped = tensor.clamp_min(0.0)
+        total = float(clamped.sum().item())
+        if math.isfinite(total) and total > 1e-30:
+            return clamped / total
+        return clamped
+    if key in _POSITIVE_TENSOR_KEYS:
+        return tensor.clamp_min(1e-8)
+    if key in _NONNEGATIVE_TENSOR_KEYS:
+        return tensor.clamp_min(0.0)
+    return tensor
+
+
+def _blend_tensor(
+    master_t: torch.Tensor,
+    worker_t: torch.Tensor,
+    alpha: float,
+    *,
+    key: str | None = None,
+    prior_touched_idx: torch.Tensor | None = None,
+    prior_num_particles: int | None = None,
+    allow_row_mask: bool = True,
+) -> torch.Tensor:
+    m_cpu = master_t.detach().to(device="cpu").contiguous()
+    w_cpu = worker_t.detach().to(device="cpu").contiguous()
+    if m_cpu.shape != w_cpu.shape or m_cpu.dtype != w_cpu.dtype:
+        return m_cpu.clone()
+    if not m_cpu.is_floating_point() or key == "step":
+        return m_cpu.clone()
+
+    is_particle_tensor = (
+        allow_row_mask
+        and prior_num_particles is not None
+        and m_cpu.ndim >= 1
+        and int(m_cpu.shape[0]) == int(prior_num_particles)
+        and prior_touched_idx is not None
+    )
+    if is_particle_tensor:
+        out = m_cpu.clone()
+        idx = _normalize_row_indices(prior_touched_idx, int(prior_num_particles))
+        if idx.numel() == 0:
+            return out
+        work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
+        m_rows = m_cpu[idx].to(dtype=work_dtype)
+        w_rows = w_cpu[idx].to(dtype=work_dtype)
+        blended_rows = (1.0 - alpha) * m_rows + alpha * w_rows
+        blended_rows = _postprocess_blended_tensor(key, blended_rows)
+        out[idx] = blended_rows.to(dtype=m_cpu.dtype)
+        return out
+
+    work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
+    blended = (1.0 - alpha) * m_cpu.to(dtype=work_dtype) + alpha * w_cpu.to(dtype=work_dtype)
+    if key is not None and "sketch" in key.lower():
+        norm = blended.norm()
+        if bool(torch.isfinite(norm)) and float(norm.item()) > 1e-30:
+            blended = blended / norm
+        else:
+            return m_cpu.clone()
+    blended = _postprocess_blended_tensor(key, blended)
+    return blended.to(dtype=m_cpu.dtype).contiguous()
+
+
+def _adopt_worker_leaf(
+    worker_val: Any,
+    alpha: float,
+    *,
+    key: str | None = None,
+    prior_touched_idx: torch.Tensor | None = None,
+    prior_num_particles: int | None = None,
+    allow_row_mask: bool = True,
+) -> Any:
+    """Adopt an entry that exists in worker state but was not yet initialized on master."""
+    if isinstance(worker_val, torch.Tensor):
+        w_cpu = worker_val.detach().to(device="cpu").contiguous()
+        if (
+            allow_row_mask
+            and prior_num_particles is not None
+            and w_cpu.ndim >= 1
+            and int(w_cpu.shape[0]) == int(prior_num_particles)
+            and prior_touched_idx is not None
+        ):
+            out = torch.zeros_like(w_cpu)
+            idx = _normalize_row_indices(prior_touched_idx, int(prior_num_particles))
+            if idx.numel() > 0:
+                if w_cpu.is_floating_point():
+                    work_dtype = torch.float64 if w_cpu.dtype == torch.float64 else torch.float32
+                    scaled = alpha * w_cpu[idx].to(dtype=work_dtype)
+                    scaled = _postprocess_blended_tensor(key, scaled)
+                    out[idx] = scaled.to(dtype=w_cpu.dtype)
+                else:
+                    out[idx] = w_cpu[idx]
+            return out
+        return w_cpu.clone()
+    if isinstance(worker_val, dict):
+        return {
+            k: _adopt_worker_leaf(
+                v,
+                alpha,
+                key=str(k),
+                prior_touched_idx=prior_touched_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=allow_row_mask,
+            )
+            for k, v in worker_val.items()
+        }
+    if isinstance(worker_val, list):
+        return [
+            _adopt_worker_leaf(
+                v,
+                alpha,
+                key=key,
+                prior_touched_idx=prior_touched_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=allow_row_mask,
+            )
+            for v in worker_val
+        ]
+    if isinstance(worker_val, tuple):
+        return tuple(
+            _adopt_worker_leaf(
+                v,
+                alpha,
+                key=key,
+                prior_touched_idx=prior_touched_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=allow_row_mask,
+            )
+            for v in worker_val
+        )
+    return copy.deepcopy(worker_val)
+
+
+def _merge_coherent_group(
+    out: dict[str, Any],
+    master_dict: Mapping[str, Any],
+    worker_dict: Mapping[str, Any],
+    alpha: float,
+    *,
+    flag_key: str,
+    tensor_keys: tuple[str, ...],
+    shape_anchor_key: str,
+    prior_touched_idx: torch.Tensor | None,
+    prior_num_particles: int | None,
+    particle_group: bool = False,
+    adopt_if_master_uninit: bool = True,
+) -> set[str]:
+    """Merge a coupled (initialized_flag, tensors...) group without violating schema invariants."""
+    handled: set[str] = set()
+    if flag_key not in master_dict or flag_key not in worker_dict:
+        return handled
+    present_keys = tuple(k for k in tensor_keys if k in master_dict and k in worker_dict)
+    if not present_keys:
+        return handled
+
+    handled.add(flag_key)
+    handled.update(present_keys)
+
+    m_init = bool(master_dict[flag_key])
+    w_init = bool(worker_dict[flag_key])
+
+    if not m_init and not w_init:
+        out[flag_key] = False
+        for k in present_keys:
+            out[k] = _to_cpu_clone(master_dict[k])
+        return handled
+
+    if m_init and not w_init:
+        out[flag_key] = True
+        for k in present_keys:
+            out[k] = _to_cpu_clone(master_dict[k])
+        return handled
+
+    if not m_init and w_init:
+        if not adopt_if_master_uninit:
+            out[flag_key] = False
+            for k in present_keys:
+                out[k] = _to_cpu_clone(master_dict[k])
+            return handled
+        if particle_group and prior_touched_idx is not None and prior_num_particles is not None:
+            idx = _normalize_row_indices(prior_touched_idx, int(prior_num_particles))
+            if idx.numel() == 0:
+                out[flag_key] = False
+                for k in present_keys:
+                    out[k] = _to_cpu_clone(master_dict[k])
+                return handled
+        out[flag_key] = True
+        for k in present_keys:
+            out[k] = _adopt_worker_leaf(
+                worker_dict[k],
+                alpha,
+                key=k,
+                prior_touched_idx=prior_touched_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=particle_group,
+            )
+        return handled
+
+    # Both initialized: require matching anchor shape before blending non-particle groups.
+    m_anchor = master_dict.get(shape_anchor_key)
+    w_anchor = worker_dict.get(shape_anchor_key)
+    shapes_ok = (
+        isinstance(m_anchor, torch.Tensor)
+        and isinstance(w_anchor, torch.Tensor)
+        and m_anchor.shape == w_anchor.shape
+        and m_anchor.dtype == w_anchor.dtype
+    )
+    out[flag_key] = True
+    if not shapes_ok:
+        for k in present_keys:
+            out[k] = _to_cpu_clone(master_dict[k])
+        return handled
+
+    for k in present_keys:
+        mv, wv = master_dict[k], worker_dict[k]
+        if k in _MASTER_ONLY_KEYS:
+            out[k] = _to_cpu_clone(mv)
+        elif isinstance(mv, torch.Tensor) and isinstance(wv, torch.Tensor):
+            out[k] = _blend_tensor(
+                mv,
+                wv,
+                alpha,
+                key=k,
+                prior_touched_idx=prior_touched_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=particle_group,
+            )
+        else:
+            out[k] = _to_cpu_clone(mv)
+    return handled
+
+
+def merge_nested_state(
+    master_obj: Any,
+    worker_obj: Any,
+    alpha: float,
+    *,
+    prior_touched_idx: torch.Tensor | Sequence[int] | None = None,
+    prior_num_particles: int | None = None,
+    prior_state_param_ids: set[int] | frozenset[int] | None = None,
+) -> Any:
+    """Recursively blend optimizer or ``prior_regularizer`` state dicts.
+
+    - Matching floating-point tensors blend via ``(1 - alpha) * m + alpha * w``.
+    - Any tensor with ``ndim >= 1`` and ``shape[0] == prior_num_particles`` (in a
+      particle-eligible context) blends ONLY on ``prior_touched_idx``, leaving
+      untouched particle rows bit-for-bit identical to Master.
+    - ``*sketch*`` unit vectors (``torch.Tensor`` or ``list[float]``) are
+      re-normalized to unit L2 norm after blending.
+    - Continuous EMA/scale floats are blended with safe range clamps.
+    - Monotonic counters, phases, schemas, discrete ledgers, ``param_groups``,
+      ``sampled_rows``, and ``row_valid`` remain Master's values.
+    """
+    alpha_f = max(0.0, min(1.0, float(alpha)))
+    if master_obj is None:
+        return None
+    if worker_obj is None or alpha_f <= 0.0:
+        return _to_cpu_clone(master_obj)
+
+    norm_idx: torch.Tensor | None = None
+    if prior_touched_idx is not None and prior_num_particles is not None:
+        norm_idx = _normalize_row_indices(prior_touched_idx, int(prior_num_particles))
+
+    def _walk(
+        m_val: Any,
+        w_val: Any,
+        *,
+        key: str | None = None,
+        in_opt_state: bool = False,
+        allow_row_mask: bool = True,
+    ) -> Any:
+        if key is not None and key in _MASTER_ONLY_KEYS:
+            return _to_cpu_clone(m_val)
+        if m_val is None or w_val is None:
+            return _to_cpu_clone(m_val)
+
+        if isinstance(m_val, torch.Tensor) and isinstance(w_val, torch.Tensor):
+            return _blend_tensor(
+                m_val,
+                w_val,
+                alpha_f,
+                key=key,
+                prior_touched_idx=norm_idx,
+                prior_num_particles=prior_num_particles,
+                allow_row_mask=allow_row_mask,
+            )
+
+        if type(m_val) is bool or type(w_val) is bool:
+            return bool(m_val)
+
+        if isinstance(m_val, int) and isinstance(w_val, int):
+            # Integer counters/schemas stay Master's.
+            return int(m_val)
+
+        if isinstance(m_val, (int, float)) and isinstance(w_val, (int, float)):
+            blended = (1.0 - alpha_f) * float(m_val) + alpha_f * float(w_val)
+            return float(_clamp_scalar_float(key, blended))
+
+        if isinstance(m_val, list) and isinstance(w_val, list):
+            if (
+                key is not None
+                and "sketch" in key.lower()
+                and len(m_val) == len(w_val)
+                and len(m_val) > 0
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in m_val)
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in w_val)
+            ):
+                vec = torch.tensor(
+                    [(1.0 - alpha_f) * float(a) + alpha_f * float(b) for a, b in zip(m_val, w_val)],
+                    dtype=torch.float64,
+                )
+                nrm = vec.norm()
+                if bool(torch.isfinite(nrm)) and float(nrm.item()) > 1e-30:
+                    return [float(x) for x in (vec / nrm).tolist()]
+                return list(m_val)
+            if len(m_val) != len(w_val):
+                return _to_cpu_clone(m_val)
+            return [
+                _walk(mv, wv, key=key, in_opt_state=False, allow_row_mask=allow_row_mask)
+                for mv, wv in zip(m_val, w_val)
+            ]
+
+        if isinstance(m_val, tuple) and isinstance(w_val, tuple):
+            if len(m_val) != len(w_val):
+                return _to_cpu_clone(m_val)
+            return tuple(
+                _walk(mv, wv, key=key, in_opt_state=False, allow_row_mask=allow_row_mask)
+                for mv, wv in zip(m_val, w_val)
+            )
+
+        if isinstance(m_val, dict) and isinstance(w_val, dict):
+            # Axiom chart_state / atlas subdicts carry coupled prototype arrays + ledger:
+            # only blend if both initialized with matching proto_c shape.
+            if key in ("chart_state", "atlas") and "initialized" in m_val and "initialized" in w_val:
+                if not (m_val.get("initialized") and w_val.get("initialized")):
+                    return _to_cpu_clone(m_val)
+                mc, wc = m_val.get("proto_c"), w_val.get("proto_c")
+                if not (
+                    isinstance(mc, torch.Tensor)
+                    and isinstance(wc, torch.Tensor)
+                    and mc.shape == wc.shape
+                    and mc.dtype == wc.dtype
+                ):
+                    return _to_cpu_clone(m_val)
+
+            out: dict[Any, Any] = {}
+            handled: set[str] = set()
+
+            # Coherent schema-validated initialization groups.
+            handled.update(
+                _merge_coherent_group(
+                    out, m_val, w_val, alpha_f,
+                    flag_key="quantizer_initialized",
+                    tensor_keys=_QUANTIZER_KEYS,
+                    shape_anchor_key="proto_c",
+                    prior_touched_idx=norm_idx,
+                    prior_num_particles=prior_num_particles,
+                    particle_group=False,
+                    adopt_if_master_uninit=True,
+                )
+            )
+            handled.update(
+                _merge_coherent_group(
+                    out, m_val, w_val, alpha_f,
+                    flag_key="rows_initialized",
+                    tensor_keys=_ROW_STATE_KEYS,
+                    shape_anchor_key="row_m",
+                    prior_touched_idx=norm_idx,
+                    prior_num_particles=prior_num_particles,
+                    particle_group=True,
+                    adopt_if_master_uninit=True,
+                )
+            )
+            handled.update(
+                _merge_coherent_group(
+                    out, m_val, w_val, alpha_f,
+                    flag_key="ledger_initialized",
+                    tensor_keys=_LEDGER_STATE_KEYS,
+                    shape_anchor_key="row_pos",
+                    prior_touched_idx=norm_idx,
+                    prior_num_particles=prior_num_particles,
+                    particle_group=True,
+                    adopt_if_master_uninit=False,
+                )
+            )
+            handled.update(
+                _merge_coherent_group(
+                    out, m_val, w_val, alpha_f,
+                    flag_key="chart_initialized",
+                    tensor_keys=_CHART_KEYS,
+                    shape_anchor_key="chart_sum",
+                    prior_touched_idx=norm_idx,
+                    prior_num_particles=prior_num_particles,
+                    particle_group=False,
+                    adopt_if_master_uninit=True,
+                )
+            )
+            handled.update(
+                _merge_coherent_group(
+                    out, m_val, w_val, alpha_f,
+                    flag_key="proto_initialized",
+                    tensor_keys=_EMPF_PROTO_KEYS,
+                    shape_anchor_key="proto_sum",
+                    prior_touched_idx=norm_idx,
+                    prior_num_particles=prior_num_particles,
+                    particle_group=False,
+                    adopt_if_master_uninit=True,
+                )
+            )
+
+            is_opt_state_map = key == "state" and not in_opt_state
+
+            for k, mv in m_val.items():
+                if k in handled:
+                    continue
+                if k not in w_val:
+                    out[k] = _to_cpu_clone(mv)
+                    continue
+                k_str = k if isinstance(k, str) else None
+                child_allow_mask = allow_row_mask
+                if k_str in _NON_PARTICLE_SUBTREE_KEYS or k_str in _NON_PARTICLE_TENSOR_KEYS:
+                    child_allow_mask = False
+                elif is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
+                    child_allow_mask = k in prior_state_param_ids
+                out[k] = _walk(
+                    mv,
+                    w_val[k],
+                    key=k_str,
+                    in_opt_state=is_opt_state_map,
+                    allow_row_mask=child_allow_mask,
+                )
+
+            # Inside PyTorch optimizer["state"] (or a per-parameter state entry),
+            # adopt lazily initialized keys (e.g. step-0 Master or lazy m_prior/m_unit).
+            if is_opt_state_map or in_opt_state:
+                for k, wv in w_val.items():
+                    if k in out:
+                        continue
+                    k_str = k if isinstance(k, str) else None
+                    child_allow_mask = allow_row_mask
+                    if k_str in _NON_PARTICLE_SUBTREE_KEYS or k_str in _NON_PARTICLE_TENSOR_KEYS:
+                        child_allow_mask = False
+                    elif is_opt_state_map and prior_state_param_ids is not None and isinstance(k, int):
+                        child_allow_mask = k in prior_state_param_ids
+                    out[k] = _adopt_worker_leaf(
+                        wv,
+                        alpha_f,
+                        key=k_str,
+                        prior_touched_idx=norm_idx,
+                        prior_num_particles=prior_num_particles,
+                        allow_row_mask=child_allow_mask,
+                    )
+
+            # Keep coupled Axiom thermal_locked flag synchronized with thermal_scale.
+            if "thermal_locked" in out and "thermal_scale" in out:
+                ts = out["thermal_scale"]
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                    out["thermal_locked"] = bool(float(ts) <= 1e-4)
+
+            return out
+
+        return _to_cpu_clone(m_val)
+
+    return _walk(master_obj, worker_obj, key=None, in_opt_state=False, allow_row_mask=True)
+
+
+def _skip_cpu_capture_guard_if_needed(optimizer: Any) -> None:
+    if not isinstance(optimizer, torch.optim.Adam):
+        return
+    if all(p.device.type == "cpu" for group in optimizer.param_groups for p in group.get("params", ())):
+        for guard in ("_accelerator_graph_capture_health_check", "_cuda_graph_capture_health_check"):
+            if hasattr(optimizer, guard) and guard not in optimizer.__dict__:
+                setattr(optimizer, guard, lambda: None)
+
+
+def apply_trainable_state(
+    trainer: Any,
+    spec: FederatedStateSpec,
+    state: TrainableState,
+    *,
+    sync_step: int | None = None,
+    sync_optimizer_mode: str = "merge",
+    apply_ema: bool = False,
+) -> None:
+    """Apply a ``TrainableState`` onto ``trainer`` without ever mutating frozen state.
+
+    - Copies trainable parameters and mutable buffers in-place (preserving
+      ``requires_grad``, parameter identity, and ``channels_last`` memory format).
+    - Restores optimizer state when ``sync_optimizer_mode`` is ``"merge"`` or
+      ``"master"`` (re-attaching stripped frozen EMA critic keys from the live
+      critic, fixing ``fused``/``capturable`` step tensor devices, invalidating
+      ``_fast_cache``), restores ``prior_regularizer``, and synchronizes
+      ``trainer.thermal_coordinator``.
+    - Leaves local optimizers untouched when ``sync_optimizer_mode == "local"``.
+    - Updates ``trainer.step`` when ``sync_step is not None``.
+    """
+    if sync_optimizer_mode not in _VALID_OPT_SYNC_MODES:
+        raise ValueError(
+            f"sync_optimizer_mode must be one of {_VALID_OPT_SYNC_MODES}, got {sync_optimizer_mode!r}"
+        )
+
+    root_params: dict[str, dict[str, nn.Parameter]] = {}
+    root_buffers: dict[str, dict[str, torch.Tensor]] = {}
+    for root in ("graph", "prior"):
+        mod = getattr(trainer, root, None)
+        if isinstance(mod, nn.Module):
+            root_params[root] = dict(mod.named_parameters())
+            root_buffers[root] = dict(mod.named_buffers())
+        else:
+            root_params[root] = {}
+            root_buffers[root] = {}
+
+    with torch.no_grad():
+        for root, key in spec.trainable_param_keys:
+            canon = f"{root}.{key}"
+            if canon not in state.params:
+                raise ValueError(f"TrainableState is missing trainable parameter {canon!r}")
+            param = root_params[root][key]
+            src = state.params[canon]
+            if src.shape != param.shape:
+                raise ValueError(
+                    f"Shape mismatch applying {canon!r}: expected {tuple(param.shape)}, got {tuple(src.shape)}"
+                )
+            was_requires_grad = param.requires_grad
+            # In-place copy_ preserves tensor identity and memory format (e.g. channels_last).
+            param.data.copy_(src.to(device=param.device, dtype=param.dtype))
+            if param.requires_grad != was_requires_grad:
+                param.requires_grad_(was_requires_grad)
+
+        for root, key in spec.mutable_buffer_keys:
+            canon = f"{root}.{key}"
+            if canon not in state.buffers:
+                continue
+            buf = root_buffers[root][key]
+            src = state.buffers[canon]
+            if src.shape != buf.shape:
+                raise ValueError(
+                    f"Shape mismatch applying buffer {canon!r}: expected {tuple(buf.shape)}, got {tuple(src.shape)}"
+                )
+            buf.copy_(src.to(device=buf.device, dtype=buf.dtype))
+
+        if apply_ema and state.ema_params is not None:
+            ema_roots = {
+                "graph": getattr(trainer, "ema_graph", None),
+                "prior": getattr(trainer, "ema_prior", None),
+            }
+            for root, ema_mod in ema_roots.items():
+                if not isinstance(ema_mod, nn.Module):
+                    continue
+                ema_named_params = dict(ema_mod.named_parameters())
+                ema_named_buffers = dict(ema_mod.named_buffers())
+                for r, key in spec.trainable_param_keys:
+                    if r != root:
+                        continue
+                    canon = f"{root}.{key}"
+                    if canon in state.ema_params and key in ema_named_params:
+                        ep = ema_named_params[key]
+                        ep.data.copy_(state.ema_params[canon].to(device=ep.device, dtype=ep.dtype))
+                for r, key in spec.mutable_buffer_keys:
+                    if r != root:
+                        continue
+                    canon = f"{root}.{key}"
+                    if canon in state.buffers and key in ema_named_buffers:
+                        eb = ema_named_buffers[key]
+                        eb.copy_(state.buffers[canon].to(device=eb.device, dtype=eb.dtype))
+
+    target_device = torch.device(getattr(trainer, "device", "cpu"))
+
+    if sync_optimizer_mode in ("merge", "master"):
+        if state.optimizers is not None:
+            live_opts = list(getattr(trainer, "optimizers", ()) or ())
+            if len(state.optimizers) != len(live_opts):
+                raise ValueError(
+                    f"Optimizer count mismatch: state has {len(state.optimizers)}, trainer has {len(live_opts)}"
+                )
+            for opt, saved_opt in zip(live_opts, state.optimizers):
+                saved_copy = copy.deepcopy(saved_opt)
+                # Preserve live device-specific flags (fused / capturable) and param group inventory.
+                for actual_grp, saved_grp in zip(opt.param_groups, saved_copy.get("param_groups", ())):
+                    for dev_flag in ("fused", "capturable"):
+                        if dev_flag in actual_grp:
+                            saved_grp[dev_flag] = actual_grp[dev_flag]
+                        elif target_device.type == "cpu" and saved_grp.get(dev_flag):
+                            saved_grp[dev_flag] = False
+
+                reg = saved_copy.get("regularizer")
+                if isinstance(reg, dict):
+                    # Restore stripped frozen EMA critic keys from live trainer's ema_critic before loading.
+                    if isinstance(reg.get("ema"), dict):
+                        ema_critic = getattr(opt, "ema_critic", None)
+                        if isinstance(ema_critic, nn.Module):
+                            full_ema = {
+                                k: v.detach().clone()
+                                for k, v in ema_critic.state_dict().items()
+                            }
+                            for k, v in reg["ema"].items():
+                                if k in full_ema:
+                                    full_ema[k] = v.to(
+                                        device=full_ema[k].device,
+                                        dtype=full_ema[k].dtype,
+                                    ).clone()
+                            reg["ema"] = full_ema
+                    saved_copy["regularizer"] = _move_tensors_to_device(reg, target_device)
+
+                opt.load_state_dict(saved_copy)
+
+                # Ensure Adam fused/capturable step tensors reside on the expected device.
+                for group in opt.param_groups:
+                    use_device_step = bool(group.get("fused") or group.get("capturable")) and target_device.type != "cpu"
+                    step_device = target_device if use_device_step else torch.device("cpu")
+                    for p in group.get("params", ()):
+                        p_state = opt.state.get(p)
+                        if isinstance(p_state, dict) and isinstance(p_state.get("step"), torch.Tensor):
+                            p_state["step"] = p_state["step"].to(step_device)
+                if target_device.type == "cpu":
+                    _skip_cpu_capture_guard_if_needed(opt)
+                if hasattr(opt, "_fast_cache") and getattr(opt, "_fast_cache", None) is not None:
+                    opt._fast_cache = None
+
+        if state.prior_regularizer is not None:
+            recipe = getattr(trainer, "recipe", None)
+            if recipe is not None and callable(getattr(recipe, "restore_prior_regularizer", None)):
+                pr_payload = _move_tensors_to_device(copy.deepcopy(state.prior_regularizer), target_device)
+                recipe.restore_prior_regularizer(getattr(trainer, "spread", None), pr_payload)
+
+    thermal_coordinator = getattr(trainer, "thermal_coordinator", None)
+    if thermal_coordinator is not None and callable(getattr(thermal_coordinator, "synchronize", None)):
+        thermal_coordinator.synchronize()
+
+    if sync_step is not None:
+        trainer.step = int(sync_step)
+
+
+__all__ = [
+    "FederatedStateSpec",
+    "TrainableDelta",
+    "TrainableState",
+    "WIRE_DTYPE_MAP",
+    "apply_trainable_state",
+    "compute_delta",
+    "compute_frozen_digest",
+    "compute_touched_prior_rows",
+    "extract_trainable_state",
+    "merge_nested_state",
+]

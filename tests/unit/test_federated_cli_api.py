@@ -462,9 +462,17 @@ def test_local_eager_island_validation_fails_fast_at_prepare_time(tmp_path):
     assert prep_cpu.federated.islands == ("cpu", "cpu")
 
 
+def _allow_cuda_visible_devices_remap(monkeypatch):
+    """Allow routing tests to exercise _set_visible_devices even if prior tests initialized CUDA."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and hasattr(torch_mod, "cuda"):
+        monkeypatch.setattr(torch_mod.cuda, "is_initialized", lambda: False)
+
+
 def test_master_single_gpu_and_megacluster_inner_profile_dispatch(tmp_path, monkeypatch):
     cfg_path = _make_project(tmp_path, device="cuda")
     calls = _install_runtime_stubs(monkeypatch)
+    _allow_cuda_visible_devices_remap(monkeypatch)
 
     # 1-GPU master -> SingleDeviceIsland (inner_profile=None)
     prep_single = execution.prepare_train(
@@ -517,6 +525,7 @@ def test_master_single_gpu_and_megacluster_inner_profile_dispatch(tmp_path, monk
 def test_worker_single_gpu_megacluster_and_existing_dir_handling(tmp_path, monkeypatch):
     cfg_path = _make_project(tmp_path, device="cuda")
     calls = _install_runtime_stubs(monkeypatch)
+    _allow_cuda_visible_devices_remap(monkeypatch)
 
     # Worker skips _is_run check even when run_dir already exists with non-run files OR manifest.json
     worker_dir = tmp_path / "worker_existing"

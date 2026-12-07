@@ -58,6 +58,53 @@ def _shell_blocks(text):
             lines.append(line)
 
 
+def _split_shell_commands(line):
+    """Split a shell line on unquoted &&, ||, ;, or | separators without breaking quoted values."""
+    parts, buf = [], []
+    quote = None
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote is None:
+            if ch == '\\' and i + 1 < n:
+                buf.extend((ch, line[i + 1]))
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if line[i : i + 2] in ('&&', '||'):
+                parts.append(''.join(buf))
+                buf = []
+                i += 2
+                continue
+            if ch in (';', '|'):
+                parts.append(''.join(buf))
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        elif quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        else:
+            if ch == '\\' and i + 1 < n:
+                buf.extend((ch, line[i + 1]))
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+    parts.append(''.join(buf))
+    return parts
+
+
 def _documented_commands():
     for relative in DOC_FILES:
         for lines in _shell_blocks(_read(relative)):
@@ -72,7 +119,7 @@ def _documented_commands():
                 line = line.strip().removeprefix('$ ')
                 if line.startswith('#'):
                     continue
-                for part in re.split(r'\s*(?:&&|\|\||;|\|)\s*', line):
+                for part in _split_shell_commands(line):
                     match = COMMAND.match(part.strip())
                     if match:
                         yield relative, part.strip(), re.sub(r'\s+#.*$', '', match.group(1))

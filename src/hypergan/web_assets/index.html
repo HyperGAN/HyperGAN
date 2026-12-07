@@ -87,11 +87,11 @@
       </section>
       <section class="stats" aria-label="Run summary">
         <article>
-          <span title="One complete discriminator/generator training update. All ranks share the same step.">Completed training step</span><strong id="step">—</strong
+          <span id="step-card-label" title="One complete discriminator/generator training update. All ranks share the same step.">Completed training step</span><strong id="step">—</strong
           ><small id="total-steps">Waiting for run state</small>
         </article>
         <article>
-          <span>Training steps per second</span><strong id="steps-per-second">—</strong
+          <span id="steps-rate-label">Training steps per second</span><strong id="steps-per-second">—</strong
           ><small id="steps-rate-note">Average of recent updates</small>
         </article>
         <article>
@@ -131,6 +131,7 @@
       <section id="model-overview" class="model-overview" aria-label="Model architecture summary" hidden></section>
       <nav id="section-nav" class="section-nav" aria-label="Experiment sections">
         <a href="#learning-curves">Learning curves</a>
+        <a href="#swarm" id="jump-swarm" hidden>Swarm</a>
         <a href="#evaluations" id="jump-evaluations" hidden>Snapshot evaluations</a>
         <a href="#artifacts">Samples &amp; artifacts</a>
         <a href="#model-section">Model &amp; configuration</a>
@@ -154,6 +155,7 @@
             ><button id="preset-losses" class="preset-button" type="button" aria-pressed="false">Losses</button
             ><button id="preset-health" class="preset-button" type="button" title="Health &amp; Gradients" aria-pressed="false">Health</button
             ><button id="preset-diversity" class="preset-button" type="button" aria-pressed="false">Diversity</button
+            ><button id="preset-swarm" class="preset-button" type="button" aria-pressed="false" hidden>Swarm</button
             ><button id="select-none" class="preset-button preset-clear" type="button">Clear</button>
           </div>
           <div id="metric-list"></div>
@@ -177,6 +179,13 @@
                   <option value="0">Off · raw values</option>
                   <option value="0.2">EMA · α 0.2</option>
                   <option value="0.5">EMA · α 0.5</option>
+                </select></label
+              >
+              <label id="swarm-markers-control" hidden
+                >Swarm markers<select id="swarm-markers">
+                  <option value="churn" selected>Churn &amp; guards</option>
+                  <option value="all">All (+ merges)</option>
+                  <option value="off">Off</option>
                 </select></label
               >
             </div>
@@ -230,6 +239,7 @@
           </details>
         </section>
       </div>
+      <section id="swarm" class="swarm-section full-section" aria-label="Federated swarm" hidden></section>
       <section id="evaluations" class="evaluation-list full-section" aria-label="Snapshot evaluations" hidden>
         <div class="section-toolbar">
           <div>

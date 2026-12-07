@@ -221,14 +221,27 @@ function updateRow(row, run) {
         : ['running', 'training', 'initializing', 'starting'].includes(status);
   const url = String(run.url || `/runs/${encodeURIComponent(id)}`);
   const topo = run.topology && typeof run.topology === 'object' ? run.topology : {};
+  const fed = run.federated && typeof run.federated === 'object' ? run.federated : null;
   const step = Math.max(0, Math.trunc(Number(run.step) || 0));
   const total = Math.max(0, Math.trunc(Number(run.total_steps || run.max_steps) || 0));
+  const fedEffStep =
+    fed && isNonNegFinite(fed.effective_steps) ? Math.trunc(fed.effective_steps) : null;
+  const stopOnEff = Boolean(fed && fed.stop_on === 'effective_steps' && fedEffStep !== null);
+  const displayStep = stopOnEff ? fedEffStep : step;
   const bestFid = isFiniteNum(run.best_fid) ? run.best_fid : isFiniteNum(run.fid_best) ? run.fid_best : null;
   const latestFid = isFiniteNum(run.latest_fid) ? run.latest_fid : isFiniteNum(run.fid_latest) ? run.fid_latest : null;
   const sortFid = bestFid ?? latestFid;
   const rawSpeed = run.steps_per_second ?? run.speed_its;
   const speed = isNonNegFinite(rawSpeed) ? rawSpeed : null;
-  const hasActiveSpeed = active && speed !== null;
+  const fedEffSpeed =
+    fed && isFiniteNum(fed.effective_steps_per_second) && fed.effective_steps_per_second > 0
+      ? fed.effective_steps_per_second
+      : null;
+  const fedSpeedup =
+    fed && isFiniteNum(fed.speedup_ratio) && fed.speedup_ratio > 0 ? fed.speedup_ratio : null;
+  const hasActiveEffSpeed = active && fedEffSpeed !== null;
+  const hasActiveSpeed = active && (speed !== null || hasActiveEffSpeed);
+  const sortSpeed = hasActiveEffSpeed ? fedEffSpeed : speed;
   const hasActiveSamples = hasActiveSpeed && isNonNegFinite(run.samples_per_second);
   const diskBytes = isNonNegFinite(run.disk_bytes) ? Math.trunc(run.disk_bytes) : null;
 
@@ -241,9 +254,9 @@ function updateRow(row, run) {
   setDataAttr(row, 'data-active', String(active));
   setDataAttr(row, 'data-created-at', run.created_at || '');
   setDataAttr(row, 'data-fid', sortFid !== null ? String(sortFid) : '');
-  setDataAttr(row, 'data-step', String(step));
+  setDataAttr(row, 'data-step', String(displayStep));
   setDataAttr(row, 'data-total-steps', String(total));
-  setDataAttr(row, 'data-speed', hasActiveSpeed ? String(speed) : '');
+  setDataAttr(row, 'data-speed', hasActiveSpeed && sortSpeed !== null ? String(sortSpeed) : '');
   setDataAttr(row, 'data-disk-bytes', diskBytes !== null ? String(diskBytes) : '');
 
   const runLink = row.querySelector('.run-link');
@@ -340,30 +353,56 @@ function updateRow(row, run) {
 
   formatCreated(row);
 
-  const progressText = total > 0 ? `${step.toLocaleString()} / ${total.toLocaleString()}` : step.toLocaleString();
+  const progressText = stopOnEff
+    ? total > 0
+      ? `${displayStep.toLocaleString()} / ${total.toLocaleString()} eff`
+      : `${displayStep.toLocaleString()} eff`
+    : total > 0
+      ? `${step.toLocaleString()} / ${total.toLocaleString()}`
+      : step.toLocaleString();
   setText(row.querySelector('[data-field="steps"]'), progressText);
   setHidden(row.querySelector('.progress-bar'), total <= 0);
-  const percent = total > 0 ? Math.min(100, Math.max(0, Math.round((step / total) * 100))) : 0;
+  const percent = total > 0 ? Math.min(100, Math.max(0, Math.round((displayStep / total) * 100))) : 0;
   const progressFill = row.querySelector('.progress-fill');
   const widthStr = `${percent}%`;
   if (progressFill && progressFill.style.width !== widthStr) {
     progressFill.style.width = widthStr;
   }
-  const etaText = active ? formatEta(run.eta_seconds) : '';
+  const etaParts = [];
+  if (stopOnEff) etaParts.push(`master ${step.toLocaleString()}`);
+  else if (fedEffStep !== null && fedEffStep > step) etaParts.push(`eff ${fedEffStep.toLocaleString()}`);
+  const etaVal = active ? formatEta(run.eta_seconds) : '';
+  if (etaVal) etaParts.push(etaVal);
+  const etaText = etaParts.join(' · ');
   const etaEl = row.querySelector('[data-field="eta"]');
   setText(etaEl, etaText);
   setHidden(etaEl, !etaText);
 
   const speedPrimaryEl = row.querySelector('[data-field="speed-primary"]');
   const speedSubEl = row.querySelector('[data-field="speed-sub"]');
-  if (speedPrimaryEl) {
-    const wantClass = hasActiveSpeed ? 'speed-primary' : 'muted';
-    if (speedPrimaryEl.className !== wantClass) speedPrimaryEl.className = wantClass;
-    setText(speedPrimaryEl, hasActiveSpeed ? `${speed.toFixed(1)} steps/s` : '—');
-  }
-  if (speedSubEl) {
-    setText(speedSubEl, hasActiveSamples ? `${run.samples_per_second.toFixed(0)} samples/s` : '');
-    setHidden(speedSubEl, !hasActiveSamples);
+  if (hasActiveEffSpeed && fedEffSpeed !== null) {
+    if (speedPrimaryEl) {
+      if (speedPrimaryEl.className !== 'speed-primary') speedPrimaryEl.className = 'speed-primary';
+      setText(speedPrimaryEl, `${fedEffSpeed.toFixed(1)} eff/s`);
+    }
+    if (speedSubEl) {
+      const subBits = [];
+      if (fedSpeedup !== null) subBits.push(`${fedSpeedup.toFixed(2)}×`);
+      if (speed !== null) subBits.push(`${speed.toFixed(1)} master/s`);
+      const subText = subBits.join(' · ');
+      setText(speedSubEl, subText);
+      setHidden(speedSubEl, !subText);
+    }
+  } else {
+    if (speedPrimaryEl) {
+      const wantClass = hasActiveSpeed ? 'speed-primary' : 'muted';
+      if (speedPrimaryEl.className !== wantClass) speedPrimaryEl.className = wantClass;
+      setText(speedPrimaryEl, hasActiveSpeed && speed !== null ? `${speed.toFixed(1)} steps/s` : '—');
+    }
+    if (speedSubEl) {
+      setText(speedSubEl, hasActiveSamples ? `${run.samples_per_second.toFixed(0)} samples/s` : '');
+      setHidden(speedSubEl, !hasActiveSamples);
+    }
   }
 
   setText(row.querySelector('[data-field="disk"]'), run.disk_formatted || '—');

@@ -510,8 +510,24 @@ def write_summary_json(run_dir: Path | str, manifest: dict | None = None, metric
         except (ValueError, TypeError):
             sps = None
 
+    federated = manifest.get("federated") if isinstance(manifest.get("federated"), dict) else None
+    if federated is None and isinstance(existing_summary.get("federated"), dict):
+        federated = existing_summary["federated"]
+
     eta = None
-    if sps and sps > 0 and total_steps is not None and total_steps > step:
+    if isinstance(federated, dict) and federated.get("stop_on") == "effective_steps":
+        if total_steps is not None:
+            raw_eff_steps = federated.get("effective_steps")
+            eff_step = (
+                raw_eff_steps
+                if isinstance(raw_eff_steps, int) and not isinstance(raw_eff_steps, bool) and raw_eff_steps >= 0
+                else step
+            )
+            raw_eff_sps = federated.get("effective_steps_per_second")
+            eff_sps = float(raw_eff_sps) if _is_finite_number(raw_eff_sps) and float(raw_eff_sps) > 0 else sps
+            if eff_sps and eff_sps > 0 and total_steps > eff_step:
+                eta = round((total_steps - eff_step) / eff_sps, 2)
+    elif sps and sps > 0 and total_steps is not None and total_steps > step:
         eta = round((total_steps - step) / sps, 2)
 
     # Collect evaluations
@@ -613,6 +629,8 @@ def write_summary_json(run_dir: Path | str, manifest: dict | None = None, metric
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "error": manifest.get("error"),
     }
+    if isinstance(federated, dict):
+        summary_doc["federated"] = federated
 
     target = run_dir / "summary.json"
     atomic_write_json(target, summary_doc)

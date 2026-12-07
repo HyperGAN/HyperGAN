@@ -35,6 +35,15 @@ FEDERATED_METRICS = {
     'federated/wire_mb_in': ('Federated wire MB received', 'MB'),
     'federated/wire_mb_out': ('Federated wire MB sent', 'MB'),
     'federated/rejected': ('Federated rejected syncs', 'count'),
+    'federated/total_gpus': ('Federated active GPUs', 'GPUs'),
+    'federated/effective_steps_per_second': ('Federated effective steps/s', 'steps/second'),
+    'federated/speedup_ratio': ('Federated speedup vs master', 'ratio'),
+    'federated/delta_norm': ('Federated latest delta L2 norm', 'norm'),
+    'federated/delta_norm_median': ('Federated rolling delta norm median', 'norm'),
+    'federated/queue_depth': ('Federated pending sync queue', 'count'),
+    'federated/workers_dropped': ('Federated dropped workers', 'workers'),
+    'federated/workers_quarantined': ('Federated quarantined workers', 'workers'),
+    'federated/mean_worker_rtt_ms': ('Federated mean worker RTT', 'ms'),
 }
 DEFAULT_METRICS = {'preset': 'standard', 'disable': [], 'every_steps': 10, 'overrides': {}, 'custom': {}}
 MAX_CATALOG_BYTES = 1024 * 1024

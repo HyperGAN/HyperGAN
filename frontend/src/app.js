@@ -1,5 +1,6 @@
 import { evaluationShelf } from "./evaluations.js";
 import { modelPanel } from "./model.js";
+import { buildSwarmMarkLines, mergeSwarmEvents, swarmPanel } from "./swarm.js";
 import { chartColors as colors, chartOptions, init } from "./chart.js";
 import {
   attemptsAfterLoad,
@@ -76,6 +77,10 @@ const state = {
   gapTracker: createGapTracker(),
   pendingEvalSync: false,
   streamCadence: null,
+  federated: null,
+  swarmEvents: [],
+  swarmMarkerMode: "churn",
+  federatedRequest: 0,
 };
 let requestID = 0;
 /* host.js falls back to a portable SHA-256, so a missing Web Crypto API no longer
@@ -213,6 +218,8 @@ const evaluations = evaluationShelf(api, base);
 // The inline Model & configuration section reads the recorded configuration;
 // clicking any loss series button plots it in Learning curves above.
 const model = modelPanel(api, base, { catalog: () => state.catalog, onPlot: plotMetric });
+// The Federated Swarm section tracks heterogeneous islands, guard outliers, and live heartbeats.
+const swarm = swarmPanel();
 
 function metricDefinitions() {
   return state.catalog?.metrics || {};
@@ -250,9 +257,14 @@ const PRESET_BUTTONS = [
   ["preset-losses", "losses"],
   ["preset-health", "health"],
   ["preset-diversity", "diversity"],
+  ["preset-swarm", "swarm"],
 ];
 function updatePresetButtons() {
   const defs = metricDefinitions();
+  const swarmBtn = $("preset-swarm");
+  if (swarmBtn) {
+    swarmBtn.hidden = presetMetrics("swarm", defs).length === 0;
+  }
   for (const [buttonId, presetName] of PRESET_BUTTONS) {
     const button = $(buttonId);
     if (!button) continue;
@@ -356,6 +368,38 @@ function isRunActive(run) {
 function updateTotalStepsSubtext(run, active) {
   const el = $("total-steps");
   if (!el) return;
+  const fed = run.federated && typeof run.federated === "object" ? run.federated : null;
+  const effSteps = fed && Number.isFinite(fed.effective_steps) ? fed.effective_steps : null;
+  const masterStep = Number.isFinite(run.steps)
+    ? run.steps
+    : fed && Number.isFinite(fed.master_step)
+      ? fed.master_step
+      : null;
+  const stopOnEff = Boolean(fed && fed.stop_on === "effective_steps" && effSteps !== null);
+  const progressStep = stopOnEff ? effSteps : masterStep;
+
+  if (fed && effSteps !== null) {
+    const parts = [];
+    if (masterStep !== null) parts.push(`Master step ${fmtInt(masterStep)}`);
+    if (Number.isFinite(run.total_steps) && run.total_steps > 0) {
+      let pct = "";
+      if (Number.isFinite(progressStep) && progressStep >= 0) {
+        const rawPct = Math.min(100, Math.max(0, (progressStep / run.total_steps) * 100));
+        const formatted =
+          rawPct >= 100 || Number.isInteger(rawPct)
+            ? `${Math.round(rawPct)}%`
+            : `${rawPct.toFixed(1)}%`;
+        pct = ` (${formatted})`;
+      }
+      parts.push(`of ${fmtInt(run.total_steps)} ${stopOnEff ? "eff " : ""}steps${pct}`);
+    }
+    if (active && Number.isFinite(run.eta_seconds) && run.eta_seconds >= 0) {
+      parts.push(`ETA ${duration(run.eta_seconds)}`);
+    }
+    el.textContent = parts.join(" · ") || "Effective federated steps";
+    return;
+  }
+
   if (Number.isFinite(run.total_steps) && run.total_steps > 0) {
     let pct = "";
     if (Number.isFinite(run.steps) && run.steps >= 0) {
@@ -471,15 +515,67 @@ function renderHealthAlerts(run) {
   }
   container.hidden = false;
 }
-function updateRun(run) {
+function applyFederatedSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  state.federated = snap;
+  if (Array.isArray(snap.recent_events)) {
+    state.swarmEvents = mergeSwarmEvents(state.swarmEvents, snap.recent_events);
+  }
+  if (state.run && snap.summary && typeof snap.summary === "object") {
+    state.run = {
+      ...state.run,
+      federated: { ...(state.run.federated || {}), ...snap.summary },
+    };
+    updateRun(state.run, { skipSwarm: true });
+  }
+  const markersControl = $("swarm-markers-control");
+  if (markersControl) markersControl.hidden = false;
+  swarm.update(state.federated, state.run, state.swarmEvents);
+  evaluations.setSwarmMarkers(state.swarmEvents, state.swarmMarkerMode);
+  if (state.ready && state.charts.size > 0) render();
+}
+async function refreshFederated() {
+  if (!state.run) return;
+  const isFed =
+    Boolean(state.run.federated) ||
+    Boolean(state.federated) ||
+    Object.keys(metricDefinitions()).some((id) => id.startsWith("federated/"));
+  if (!isFed) {
+    state.federated = null;
+    state.swarmEvents = [];
+    const markersControl = $("swarm-markers-control");
+    if (markersControl) markersControl.hidden = true;
+    swarm.update(null, state.run, []);
+    evaluations.setSwarmMarkers([], "off");
+    return;
+  }
+  const runID = state.run.run_id;
+  const req = ++state.federatedRequest;
+  try {
+    const response = await api(`${base()}/federated`);
+    if (state.run?.run_id !== runID || req !== state.federatedRequest) return;
+    applyFederatedSnapshot(response.data);
+  } catch {
+    if (state.run?.run_id === runID && state.run.federated) {
+      const markersControl = $("swarm-markers-control");
+      if (markersControl) markersControl.hidden = false;
+      swarm.update(null, state.run, state.swarmEvents);
+    }
+  }
+}
+function updateRun(run, { skipSwarm = false } = {}) {
   if (state.run && state.run.run_id !== run.run_id) {
     state.dismissedAlerts.clear();
     state.observedFid = null;
+    state.federated = null;
+    state.swarmEvents = [];
+    swarm.reset();
     clearReceiptPolls();
     disarmStop();
   }
   state.run = run;
   const active = isRunActive(run);
+  const fed = run.federated && typeof run.federated === "object" ? run.federated : null;
   evaluations.update(state.catalog, run);
   syncEvaluationsJumpAndFid();
   $("run-name").textContent =
@@ -514,30 +610,70 @@ function updateRun(run) {
     else delete evalPill.dataset.mode;
   }
 
-  // 1. One step is a completed global training update, shared by all ranks.
-  $("step").textContent = Number.isFinite(run.steps)
-    ? fmtInt(run.steps)
-    : "—";
+  // 1. One step is a completed global training update, shared by all ranks
+  // (or effective steps across master + merged workers in federated swarm mode).
+  const effSteps = fed && Number.isFinite(fed.effective_steps) ? fed.effective_steps : null;
+  const stepCardLabel = $("step-card-label");
+  if (stepCardLabel) {
+    stepCardLabel.textContent = effSteps !== null ? "Effective training steps" : "Completed training step";
+  }
+  $("step").textContent = effSteps !== null
+    ? fmtInt(effSteps)
+    : Number.isFinite(run.steps)
+      ? fmtInt(run.steps)
+      : "—";
   updateTotalStepsSubtext(run, active);
 
-  // 2. Completed global training updates per second.
+  // 2. Completed global training updates per second (or effective swarm it/s + speedup).
   const rawSps = Number.isFinite(run.steps_per_second)
     ? run.steps_per_second
     : null;
+  const effSps =
+    fed && Number.isFinite(fed.effective_steps_per_second)
+      ? fed.effective_steps_per_second
+      : null;
+  const speedup =
+    fed && Number.isFinite(fed.speedup_ratio) ? fed.speedup_ratio : null;
+  const masterSps =
+    fed && Number.isFinite(fed.master_steps_per_second)
+      ? fed.master_steps_per_second
+      : rawSps;
+  const rateCardLabel = $("steps-rate-label");
+  if (rateCardLabel) {
+    rateCardLabel.textContent = effSps !== null ? "Effective steps per second" : "Training steps per second";
+  }
   if (active) {
-    $("steps-per-second").textContent = rate(rawSps);
-    if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent = run.training_paused_for_evaluation
-        ? "Paused for active evaluation"
-        : "Completed global training updates/s";
+    if (effSps !== null) {
+      $("steps-per-second").textContent = rate(effSps);
+      if ($("steps-rate-note")) {
+        const noteParts = [
+          speedup !== null ? `${speedup.toFixed(2)}× vs master` : null,
+          masterSps !== null ? `master ${rate(masterSps)} it/s` : null,
+        ].filter(Boolean);
+        $("steps-rate-note").textContent = run.training_paused_for_evaluation
+          ? "Paused for active evaluation"
+          : noteParts.join(" · ") || "Effective swarm updates/s";
+      }
+    } else {
+      $("steps-per-second").textContent = rate(rawSps);
+      if ($("steps-rate-note")) {
+        $("steps-rate-note").textContent = run.training_paused_for_evaluation
+          ? "Paused for active evaluation"
+          : "Completed global training updates/s";
+      }
     }
   } else {
     $("steps-per-second").textContent = "—";
     if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent =
-        rawSps !== null
-          ? `Last: ${rate(rawSps)} steps/s`
-          : "Run inactive";
+      if (effSps !== null) {
+        const speedupSuffix = speedup !== null ? ` (${speedup.toFixed(2)}×)` : "";
+        $("steps-rate-note").textContent = `Last: ${rate(effSps)} eff it/s${speedupSuffix}`;
+      } else {
+        $("steps-rate-note").textContent =
+          rawSps !== null
+            ? `Last: ${rate(rawSps)} steps/s`
+            : "Run inactive";
+      }
     }
   }
 
@@ -624,6 +760,14 @@ function updateRun(run) {
 
   // Health & contention callouts
   renderHealthAlerts(run);
+
+  // Federated Swarm section visibility & summary sync
+  if (!skipSwarm) {
+    const hasSwarm = Boolean(fed || state.federated);
+    const markersControl = $("swarm-markers-control");
+    if (markersControl) markersControl.hidden = !hasSwarm;
+    swarm.update(state.federated, run, state.swarmEvents);
+  }
 
   $("raw-events").href = `/api/v1${base()}/events`;
   for (const id of ["action-sample", "action-checkpoint", "action-stop"]) {
@@ -1530,6 +1674,7 @@ async function metadata(expectedEpoch = state.epoch, prefetched = null) {
   model.invalidate();
   model.load().catch((error) => notice(error.message));
   refreshArtifacts().catch((error) => notice(error.message));
+  refreshFederated().catch(() => {});
 }
 function resolveRunId(fallbackRunId) {
   const match = location.pathname.match(/\/runs\/([^/]+)/);
@@ -1778,6 +1923,7 @@ function openStream(epoch) {
               .then(() => syncEvaluationsJumpAndFid())
               .catch((error) => notice(error.message));
             refreshArtifacts().catch((error) => notice(error.message));
+            refreshFederated().catch(() => {});
           }
         }
         if (state.ready || controlsOnly) connection("Live stream", "live");
@@ -1812,6 +1958,15 @@ function openStream(epoch) {
   stream.addEventListener("artifacts", () => {
     if (epoch === state.epoch)
       refreshArtifacts().catch((error) => notice(error.message));
+  });
+  stream.addEventListener("federated", (event) => {
+    if (epoch !== state.epoch) return;
+    try {
+      const data = parse(event);
+      applyFederatedSnapshot(data.federated || data);
+    } catch (error) {
+      notice(error.message);
+    }
   });
   stream.addEventListener("gap", (event) => {
     if (epoch !== state.epoch) return;
@@ -1876,7 +2031,9 @@ function openStream(epoch) {
         markViewUpdated();
         if (result.latestStep !== null && result.latestStep !== undefined) {
           state.run.steps = Math.max(state.run.steps || 0, result.latestStep);
-          $("step").textContent = fmtInt(state.run.steps);
+          if (!state.run.federated || !Number.isFinite(state.run.federated.effective_steps)) {
+            $("step").textContent = fmtInt(state.run.steps);
+          }
           updateTotalStepsSubtext(state.run, isRunActive(state.run));
           state.pendingEvalSync = true;
         }
@@ -2126,7 +2283,32 @@ function render() {
     card.note.textContent = alpha
       ? "EMA uses visible envelope points; raw values remain visible."
       : "";
-    card.chart.setOption(chartOptions(series, $("scale").value === "symlog"), true);
+    const allSteps = [];
+    for (const s of series) {
+      for (const pt of s.data) {
+        if (Array.isArray(pt) && Number.isFinite(pt[0])) allSteps.push(pt[0]);
+      }
+    }
+    const minStep =
+      state.stepFrom !== null
+        ? state.stepFrom
+        : allSteps.length
+          ? Math.min(...allSteps)
+          : null;
+    const maxStep =
+      state.stepTo !== null
+        ? state.stepTo
+        : allSteps.length
+          ? Math.max(...allSteps)
+          : null;
+    const markLines = buildSwarmMarkLines(state.swarmEvents, state.swarmMarkerMode, {
+      minStep,
+      maxStep,
+    });
+    card.chart.setOption(
+      chartOptions(series, $("scale").value === "symlog", { markLines }),
+      true,
+    );
   }
   const metricOrder = [...state.selected];
   const rows = [...$("values-table").children].sort(
@@ -2244,6 +2426,7 @@ $("select-defaults").onclick = () => applyPreset("defaults");
 if ($("preset-losses")) $("preset-losses").onclick = () => applyPreset("losses");
 if ($("preset-health")) $("preset-health").onclick = () => applyPreset("health");
 if ($("preset-diversity")) $("preset-diversity").onclick = () => applyPreset("diversity");
+if ($("preset-swarm")) $("preset-swarm").onclick = () => applyPreset("swarm");
 $("select-none").onclick = () => {
   state.selected.clear();
   renderCatalog();
@@ -2259,6 +2442,14 @@ $("smoothing").onchange = () => {
   syncUrlState();
   render();
 };
+if ($("swarm-markers")) {
+  state.swarmMarkerMode = $("swarm-markers").value || "churn";
+  $("swarm-markers").onchange = () => {
+    state.swarmMarkerMode = $("swarm-markers").value || "off";
+    evaluations.setSwarmMarkers(state.swarmEvents, state.swarmMarkerMode);
+    render();
+  };
+}
 $("reconnect").onclick = () =>
   state.run
     ? refreshMetadata(state.epoch)
@@ -2392,6 +2583,7 @@ window.addEventListener("pagehide", () => {
   clearReceiptPolls();
   disarmStop();
   stopStream();
+  swarm.reset();
   state.worker?.close();
 });
 window.addEventListener("popstate", () => {

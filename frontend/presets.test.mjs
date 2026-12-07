@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  PRESET_NAMES,
   buildViewSearch,
   collectHealthAlerts,
   defaultMetrics,
@@ -15,6 +16,14 @@ import {
   presetMetrics,
   reducedSelection,
 } from "./src/presets.js";
+import {
+  SWARM_MARKER_MODES,
+  buildDeltaScatterOption,
+  buildSwarmMarkLines,
+  buildWorkerSpeedStalenessOption,
+  mergeSwarmEvents,
+} from "./src/swarm.js";
+import { chartOptions } from "./src/chart.js";
 
 const STANDARD_GAN_CATALOG = {
   "loss/g_total": { kind: "scalar", label: "Generator total" },
@@ -417,4 +426,132 @@ test("evaluation duration, mode label, and header pill format paused, parallel, 
   );
 
   assert.deepEqual(formatEvalHeaderPill({}), { text: "", mode: "" });
+});
+
+test("federated swarm catalog group, presetMetrics('swarm'), and quarantined worker health alerts", () => {
+  assert.ok(PRESET_NAMES.includes("swarm"));
+
+  const fedCatalog = {
+    ...STANDARD_GAN_CATALOG,
+    "federated/version": { kind: "scalar", label: "Federated master version" },
+    "federated/syncs": { kind: "scalar", label: "Federated worker syncs" },
+    "federated/effective_steps": { kind: "scalar", label: "Federated effective steps" },
+    "federated/merged_worker_steps": { kind: "scalar", label: "Federated merged worker steps" },
+    "federated/active_workers": { kind: "scalar", label: "Federated active workers" },
+    "federated/staleness": { kind: "scalar", label: "Federated merge staleness" },
+    "federated/wire_mb_in": { kind: "scalar", label: "Federated wire MB received" },
+    "federated/wire_mb_out": { kind: "scalar", label: "Federated wire MB sent" },
+    "federated/rejected": { kind: "scalar", label: "Federated rejected syncs" },
+    "federated/total_gpus": { kind: "scalar", label: "Federated active GPUs" },
+    "federated/effective_steps_per_second": { kind: "scalar", label: "Federated effective steps/s" },
+    "federated/speedup_ratio": { kind: "scalar", label: "Federated speedup vs master" },
+    "federated/delta_norm": { kind: "scalar", label: "Federated latest delta L2 norm" },
+    "federated/delta_norm_median": { kind: "scalar", label: "Federated rolling delta norm median" },
+    "federated/queue_depth": { kind: "scalar", label: "Federated pending sync queue" },
+    "federated/workers_dropped": { kind: "scalar", label: "Federated dropped workers" },
+    "federated/workers_quarantined": { kind: "scalar", label: "Federated quarantined workers" },
+    "federated/mean_worker_rtt_ms": { kind: "scalar", label: "Federated mean worker RTT" },
+  };
+
+  // Non-federated catalogs omit the swarm group and return [] for the swarm preset
+  assert.equal(
+    groupCatalogMetrics(STANDARD_GAN_CATALOG).some((g) => g.key === "swarm"),
+    false,
+  );
+  assert.deepEqual(presetMetrics("swarm", STANDARD_GAN_CATALOG), []);
+
+  // Federated catalogs classify all federated/* metrics under the swarm group
+  const groups = groupCatalogMetrics(fedCatalog);
+  const swarmGroup = groups.find((g) => g.key === "swarm");
+  assert.ok(swarmGroup);
+  assert.equal(swarmGroup.title, "Federated Swarm");
+  assert.equal(swarmGroup.defaultOpen, false);
+  assert.equal(swarmGroup.metrics.length, 18);
+  assert.ok(swarmGroup.metrics.every((m) => m.id.startsWith("federated/")));
+
+  assert.deepEqual(presetMetrics("swarm", fedCatalog), [
+    "federated/active_workers",
+    "federated/effective_steps_per_second",
+    "federated/speedup_ratio",
+    "federated/staleness",
+    "federated/delta_norm",
+    "federated/rejected",
+    "federated/total_gpus",
+    "federated/queue_depth",
+  ]);
+
+  // Quarantined workers surface in collectHealthAlerts
+  const alertsOne = collectHealthAlerts({ federated: { quarantined_workers: 1 } });
+  assert.equal(alertsOne.length, 1);
+  assert.match(alertsOne[0], /1 federated worker quarantined/i);
+
+  const alertsTwo = collectHealthAlerts({ federated: { quarantined_workers: 2 } });
+  assert.equal(alertsTwo.length, 1);
+  assert.match(alertsTwo[0], /2 federated workers quarantined/i);
+
+  assert.deepEqual(collectHealthAlerts({ federated: { quarantined_workers: 0 } }), []);
+});
+
+test("swarm event markers, scatter/speed chart options, and chartOptions markLine overlays", () => {
+  assert.deepEqual(SWARM_MARKER_MODES, ["off", "churn", "all"]);
+
+  const events = mergeSwarmEvents(
+    [
+      { ts: 100, step: 50, kind: "worker_joined", worker_id: "w1", worker_label: "rig-4090" },
+      { ts: 110, step: 100, kind: "sync_merged", worker_id: "w1", worker_label: "rig-4090", delta_norm: 0.85, staleness: 1 },
+    ],
+    [
+      { ts: 110, step: 100, kind: "sync_merged", worker_id: "w1", worker_label: "rig-4090", delta_norm: 0.85, staleness: 1 },
+      { ts: 120, step: 140, kind: "sync_rejected", worker_id: "w2", worker_label: "rig-l4", delta_norm: 4.7, staleness: 3, reason: "outlier" },
+      { ts: 130, step: 180, kind: "worker_dropped", worker_id: "w2", worker_label: "rig-l4" },
+      { ts: 140, step: 220, kind: "worker_quarantined", worker_id: "w2", worker_label: "rig-l4" },
+    ],
+  );
+  assert.equal(events.length, 5);
+
+  assert.deepEqual(buildSwarmMarkLines(events, "off"), []);
+
+  const churnLines = buildSwarmMarkLines(events, "churn", { minStep: 0, maxStep: 250 });
+  assert.equal(churnLines.length, 4);
+  assert.equal(churnLines[0].xAxis, 50);
+  assert.equal(churnLines[0].lineStyle.color, "#7ee787");
+  assert.equal(churnLines[1].xAxis, 140);
+  assert.equal(churnLines[1].lineStyle.color, "#f87171");
+  assert.equal(churnLines[2].xAxis, 180);
+  assert.equal(churnLines[2].lineStyle.color, "#f0b28a");
+
+  const allLines = buildSwarmMarkLines(events, "all", { minStep: 0, maxStep: 250 });
+  assert.equal(allLines.length, 5);
+
+  const rangedLines = buildSwarmMarkLines(events, "churn", { minStep: 100, maxStep: 200 });
+  assert.deepEqual(rangedLines.map((l) => l.xAxis), [140, 180]);
+
+  // chartOptions overlays do not mutate caller series and support symlog + markLines
+  const baseSeries = [{ name: "G loss", type: "line", data: [[0, 1.0], [100, 0.8], [200, 0.6]] }];
+  const snapshot = structuredClone(baseSeries);
+  const overlaid = chartOptions(baseSeries, true, { markLines: churnLines });
+  assert.deepEqual(baseSeries, snapshot);
+  assert.equal(overlaid.series[0].markLine.data.length, 4);
+  assert.equal(overlaid.tooltip.formatter({ data: { tooltipText: "Step 50 · worker joined" } }), "Step 50 · worker joined");
+
+  // Delta-norm scatter chart includes per-worker accepted series, red × rejected series, and guard lines
+  const scatter = buildDeltaScatterOption(
+    events,
+    { median_norm: 0.8, mad_sigma: 0.12, soft_threshold: 2.0, reject_threshold: 3.5 },
+    [{ worker_id: "w1", label: "rig-4090" }],
+  );
+  assert.equal(scatter.series.length, 2);
+  assert.equal(scatter.series[0].name, "rig-4090");
+  assert.equal(scatter.series[1].name, "Rejected sync");
+  assert.equal(scatter.series[0].markLine.data.length, 3);
+
+  // Worker speed & staleness view includes Master + workers
+  const speedOpt = buildWorkerSpeedStalenessOption(
+    [{ worker_id: "w1", label: "rig-4090", state: "training", local_steps_per_second: 2.5, mean_staleness: 1.2 }],
+    { hostname: "master", steps_per_second: 1.4, gpu_name: "NVIDIA RTX A6000", gpu_count: 2 },
+  );
+  assert.deepEqual(speedOpt.xAxis.data, ["Master", "rig-4090"]);
+  assert.equal(speedOpt.series.length, 2);
+  assert.equal(speedOpt.series[0].data[0].value, 1.4);
+  assert.equal(speedOpt.series[1].data[1], 1.2);
 });

@@ -85,6 +85,7 @@ class CompletedUpdate:
     step: int
     metrics: dict
     estimated_flops: int | None = None
+    extra_events: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1359,6 +1360,23 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                                 warnings.warn(f'Run event observer failed: {exc}', RuntimeWarning)
                             except Warning:
                                 pass
+            for extra_item in getattr(completed, 'extra_events', ()) or ():
+                if not isinstance(extra_item, dict):
+                    continue
+                extra_event_name = extra_item.get('event')
+                if not isinstance(extra_event_name, str) or not extra_event_name:
+                    continue
+                extra_step = extra_item.get('step')
+                extra_step = extra_step if type(extra_step) is int and extra_step >= 0 else None
+                extra_payload = {
+                    k: v
+                    for k, v in extra_item.items()
+                    if k not in (
+                        'event', 'step', 'schema_version', 'run_id', 'stream_id',
+                        'stream_generation', 'catalog', 'attempt_id', 'sequence', 'seconds',
+                    )
+                }
+                emit(extra_event_name, _step=extra_step, **extra_payload)
             if publication == 'sampled':
                 now_summary = time.monotonic()
                 if (

@@ -89,8 +89,91 @@ def schemas():
         'frames': {'type': 'array', 'items': batch_frame},
         'cadence': {'type': 'object'},
     }, ('stream_id', 'map_revision', 'run_id', 'start_sequence', 'end_sequence', 'cursor', 'frames_count', 'frames'))
-    control = object_schema({'stream_id': {'type': 'string'}, 'run': ref('Run'), 'reason': {'type': 'string'},
-                            'status': {'type': 'string'}, 'job_id': HASH})
+    federated_summary = object_schema({
+        'role': {'type': 'string'},
+        'phase': {'type': 'string'},
+        'merge_rule': {'type': ['string', 'null']},
+        'stop_on': {'type': ['string', 'null']},
+        'master_version': SAFE_INTEGER,
+        'master_step': SAFE_INTEGER,
+        'merged_worker_steps': SAFE_INTEGER,
+        'effective_steps': SAFE_INTEGER,
+        'syncs': SAFE_INTEGER,
+        'rejected': SAFE_INTEGER,
+        'active_workers': SAFE_INTEGER,
+        'stale_workers': SAFE_INTEGER,
+        'dropped_workers': SAFE_INTEGER,
+        'quarantined_workers': SAFE_INTEGER,
+        'total_workers': SAFE_INTEGER,
+        'master_gpu_count': SAFE_INTEGER,
+        'active_swarm_gpus': SAFE_INTEGER,
+        'active_islands': SAFE_INTEGER,
+        'gpu_inventory': {'type': 'object', 'additionalProperties': SAFE_INTEGER},
+        'master_steps_per_second': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'effective_steps_per_second': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'speedup_ratio': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'mean_worker_rtt_ms': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'bytes_in': SAFE_INTEGER,
+        'bytes_out': SAFE_INTEGER,
+        'trainable_bytes': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'excluded_frozen_bytes': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'coordinator_epoch': {'type': ['string', 'integer', 'null']},
+        'uri': {'type': ['string', 'null']},
+        'tls_pin': {'type': ['string', 'null']},
+    })
+    federated_worker = object_schema({
+        'worker_id': {'type': 'string'},
+        'session_id': {'type': ['string', 'null']},
+        'label': {'type': ['string', 'null']},
+        'hostname': {'type': ['string', 'null']},
+        'remote_addr': {'type': ['string', 'null']},
+        'gpu_name': {'type': ['string', 'null']},
+        'gpu_count': SAFE_INTEGER,
+        'batch_size': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'precision': {'type': ['string', 'null']},
+        'state': {'type': 'string'},
+        'local_steps_per_second': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'round_progress_steps': SAFE_INTEGER,
+        'round_target_steps': SAFE_INTEGER,
+        'last_seen_at': {'oneOf': [{'type': 'number'}, {'type': 'null'}]},
+        'lease_seconds': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'heartbeat_age_s': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'lease_remaining_s': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'rtt_ms_ema': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'mean_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'syncs_accepted': SAFE_INTEGER,
+        'syncs_rejected': SAFE_INTEGER,
+        'consecutive_rejections': SAFE_INTEGER,
+        'total_local_steps': SAFE_INTEGER,
+        'bytes_in': SAFE_INTEGER,
+        'bytes_out': SAFE_INTEGER,
+        'joined_at': {'oneOf': [{'type': 'number'}, {'type': 'null'}]},
+        'disconnected_at': {'oneOf': [{'type': 'number'}, {'type': 'null'}]},
+        'disconnect_reason': {'type': ['string', 'null']},
+    })
+    federated_snapshot = object_schema({
+        'schema_version': {'type': 'integer', 'minimum': 1},
+        'role': {'type': 'string'},
+        'phase': {'type': 'string'},
+        'uri': {'type': ['string', 'null']},
+        'coordinator_epoch': {'type': ['string', 'integer', 'null']},
+        'merge_rule': {'type': ['string', 'null']},
+        'stop_on': {'type': ['string', 'null']},
+        'updated_at': {'type': ['string', 'number', 'null']},
+        'trainable_bytes': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'excluded_frozen_bytes': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'summary': ref('FederatedSummary'),
+        'master': {'type': 'object'},
+        'workers': {'type': 'array', 'items': ref('FederatedWorker')},
+        'guard': {'type': 'object'},
+        'recent_events': {'type': 'array', 'items': {'type': 'object'}},
+    }, ('schema_version', 'role', 'phase', 'summary', 'workers'))
+    control = object_schema({'stream_id': {'type': 'string'}, 'run': ref('Run'), 'federated': ref('FederatedSnapshot'),
+                            'reason': {'type': 'string'}, 'status': {'type': 'string'}, 'job_id': HASH})
     run = object_schema({'run_id': {'type': 'string'}, 'attempt_id': {'type': 'string'}, 'name': {'type': 'string'},
         'status': {'type': 'string'}, 'steps': SAFE_INTEGER, 'total_steps': SAFE_INTEGER,
         'last_durable_step': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]}, 'metrics_catalog': HASH,
@@ -139,7 +222,8 @@ def schemas():
         'metric_consistency': object_schema({'status': {'enum': ['pending', 'caught_up', 'unavailable']},
             **{key: {'oneOf': [SAFE_INTEGER, {'type': 'null'}]}
                for key in ('committed_step', 'committed_offset', 'projected_offset')}},
-            ('status', 'committed_step', 'committed_offset', 'projected_offset'))}, ('status',))
+            ('status', 'committed_step', 'committed_offset', 'projected_offset')),
+        'federated': ref('FederatedSummary')}, ('status',))
     graph = object_schema({'status': {'enum': ['built', 'built-no-hndl', 'captured', 'unavailable']},
         'reason': {'type': 'string'}, 'origin': {'type': 'string'}, 'parameters': {'type': 'object'},
         'subgraphs': {'type': 'array', 'maxItems': 64, 'items': object_schema({
@@ -175,6 +259,7 @@ def schemas():
             'Point': point, 'EnvelopeState': envelope, 'Group': group, 'Bootstrap': bootstrap,
             'Page': page, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamFrameBatch': stream_frame_batch, 'StreamControl': control,
             'Run': run, 'Model': model, 'Network': network, 'NetworkGraph': graph, 'LossTerm': loss_term,
+            'FederatedSummary': federated_summary, 'FederatedWorker': federated_worker, 'FederatedSnapshot': federated_snapshot,
             'Error': object_schema({'error': {'type': 'string'}}, ('error',)),
             'Pending': object_schema({'status': {'enum': ['indexing', 'reducing']},
                                      'reason': {'type': 'string'}, 'job_id': HASH}, ('status',))}
@@ -186,7 +271,15 @@ def enrich(document):
         operation = operations.get('get')
         if not operation:
             continue
-        selected = 'Bootstrap' if path.endswith('/bootstrap') else 'Catalog' if path.endswith('/catalog') else 'Page' if path.endswith('/events') else 'Model' if path.endswith('/model') else 'Run' if path.endswith('/{run_id}') else None
+        selected = (
+            'Bootstrap' if path.endswith('/bootstrap')
+            else 'Catalog' if path.endswith('/catalog')
+            else 'Page' if path.endswith('/events')
+            else 'Model' if path.endswith('/model')
+            else 'FederatedSnapshot' if path.endswith('/federated')
+            else 'Run' if path.endswith('/{run_id}')
+            else None
+        )
         if selected:
             operation['responses']['200']['content'] = {'application/json': {'schema': ref(selected)}}
         operation['responses']['202']['content'] = {'application/json': {'schema': ref('Pending')}}
@@ -211,7 +304,7 @@ def enrich(document):
             }
             operation['responses']['200']['content'] = {'text/event-stream': {'schema': {'type': 'string'}}}
             operation['x-sse-events'] = {'frame': ref('StreamFrame'), 'frame_batch': ref('StreamFrameBatch'), **{name: ref('StreamControl') for name in
-                ('ready', 'heartbeat', 'stream_added', 'metadata', 'artifacts', 'bootstrap_ready', 'gap', 'reset_required', 'discovery_error')}}
+                ('ready', 'heartbeat', 'stream_added', 'metadata', 'artifacts', 'federated', 'bootstrap_ready', 'gap', 'reset_required', 'discovery_error')}}
         operation['parameters'].extend({'name': name, 'in': 'query', 'schema': schema,
                                          'required': name == 'series' and path.endswith('/bootstrap')}
                                         for name, schema in query.items())

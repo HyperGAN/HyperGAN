@@ -2,8 +2,9 @@
 // uses bounded concurrency, stays within the server's 4096 streams, and never reduces history.
 // Completed scalar results are grouped by metric across streams and drawn as one
 // chart per metric, source step on the x axis, one visible point per evaluation.
-import { chartStyle, chartColors, init } from './chart.js';
+import { chartOptions, chartColors, init } from './chart.js';
 import { formatEvalDuration, formatEvalModeLabel } from './presets.js';
+import { buildSwarmMarkLines } from './swarm.js';
 
 const FETCH_CONCURRENCY = 6;
 const node = (tag, text, className) => {
@@ -296,6 +297,7 @@ export function evaluationShelf(api, base) {
   const records = new Map();
   const cards = new Map();
   let definitions = {}, run = {}, snapshotAt = Date.now(), tickTimer = null;
+  let swarmEvents = [], swarmMarkerMode = 'off';
   const ready = () => [...records.values()].filter(entry => entry.status === 'ready');
   const training = () => ['running', 'training'].includes(run.status);
 
@@ -630,7 +632,12 @@ export function evaluationShelf(api, base) {
     // echarts measures the element, so it is initialized once the card is attached.
     for (const card of drawn) {
       card.chart ||= init(card.canvas, null, {renderer: 'canvas'});
-      card.chart.setOption({...chartStyle(), series: chartSeries(card.records)}, true);
+      const series = chartSeries(card.records);
+      const steps = series.flatMap(s => s.data.map(pt => pt[0])).filter(finite);
+      const minStep = steps.length ? Math.min(...steps) : null;
+      const maxStep = steps.length ? Math.max(...steps) : null;
+      const markLines = buildSwarmMarkLines(swarmEvents, swarmMarkerMode, {minStep, maxStep});
+      card.chart.setOption(chartOptions(series, false, {markLines}), true);
       card.stale = false;
     }
     document.getElementById('evaluations').hidden = items.length === 0
@@ -643,6 +650,14 @@ export function evaluationShelf(api, base) {
     run = currentRun || {};
     snapshotAt = Date.now();
     renderPanel();
+  }
+  function setSwarmMarkers(events, mode) {
+    const nextEvents = Array.isArray(events) ? events : [];
+    const nextMode = mode || 'off';
+    swarmEvents = nextEvents;
+    swarmMarkerMode = nextMode;
+    for (const card of cards.values()) card.stale = true;
+    if (cards.size > 0) renderPanel();
   }
   let pending = false, again = false, runPath = null, inventoryPath = null, inventory = [];
   const catalogs = new Map();
@@ -725,5 +740,5 @@ export function evaluationShelf(api, base) {
       } while (again);
     } finally { pending = false; }
   }
-  return {refresh, update};
+  return {refresh, update, setSwarmMarkers};
 }

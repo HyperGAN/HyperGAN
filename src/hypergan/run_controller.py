@@ -51,6 +51,8 @@ class ExecutionInfo:
     # Advisory per-layer network description (model_description.record_networks),
     # written as <run>/model.json for the viewer; None when the adapter has none.
     model: dict | None = None
+    # Full audit receipt when the run was warm-started via --init-from.
+    init_transfer: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -371,7 +373,8 @@ def _record_launch(run_dir, attempt, config, config_path):
 
 def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
           stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
-          preview_keep_source=None, preview_name=DEFAULT_NAME, execution_factory=None):
+          preview_keep_source=None, preview_name=DEFAULT_NAME, init_spec=None,
+          execution_factory=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     if execution_factory is None:
         raise TypeError('run_train requires an execution_factory')
@@ -436,6 +439,9 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                         ('data', config['training']['data_seed_offset']),
                         ('prior', config['training']['prior_seed_offset']), ('penalty', 3), ('noise', 5)]}}
             manifest['rng_streams']['sampling'] = config['sampling']['seed']
+            if init_spec is not None:
+                from .weight_transfer import canonical_init_provenance
+                manifest['init_from'] = canonical_init_provenance(init_spec)
             _apply_execution(manifest, descriptor)
             return execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps, on_event,
                                execution=execution, context=context)
@@ -488,18 +494,26 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
             ):
                 raise ValueError('Training configuration differs from the original run; use a new run directory for a different configuration')
         if fingerprint(config) != manifest['config_sha256']:
+            compat = resume_compatible(
+                config,
+                manifest['config'],
+                allow_device_change=allow_device_change,
+                allow_batch_size_change=allow_batch_size_change,
+            )
             if (
-                not resume_compatible(
-                    config,
-                    manifest['config'],
-                    allow_device_change=allow_device_change,
-                    allow_batch_size_change=allow_batch_size_change,
-                )
+                not compat
                 or fingerprint(manifest['config']) != manifest['config_sha256']
             ):
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f" To warm-start a modified architecture from this run's weights, run: "
+                    f"hypergan train <new.toml> --init-from {run_dir}"
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ""
+                )
                 raise ValueError('Resume configuration differs from the original run; only an increased '
                                  'training.steps with unchanged constant learning rate (lr_floor=1), or enabling '
-                                 'pinned training-image skipping, or changing its pixel cache, is allowed')
+                                 'pinned training-image skipping, or changing its pixel cache, is allowed' + hint)
         prepare_custom(config)
         context = _candidate_attempt(run_dir, manifest['run_id'])
         execution = execution_factory(config)
@@ -832,6 +846,31 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         manifest.setdefault('initial_source', _json_value(manifest.get('source', {})))
         manifest.setdefault('initial_source_origin', 'run-start')
         _record_model(run_dir, info.model)
+        init_transfer_summary = None
+        if getattr(info, 'init_transfer', None) is not None:
+            from .weight_transfer import INIT_TRANSFER_FILENAME, compact_init_summary
+            receipt_data = _json_value(info.init_transfer)
+            atomic_json(run_dir / INIT_TRANSFER_FILENAME, receipt_data)
+            init_transfer_summary = compact_init_summary(receipt_data)
+            src_info = receipt_data.get('source') or {}
+            opt_info = receipt_data.get('options') or {}
+            existing_init = manifest.get('init_from') if isinstance(manifest.get('init_from'), dict) else {}
+            manifest['init_from'] = {
+                'checkpoint_path': existing_init.get('checkpoint_path', src_info.get('checkpoint_path')),
+                'source_kind': existing_init.get('source_kind', src_info.get('source_kind')),
+                'source_run_id': existing_init.get('source_run_id', src_info.get('source_run_id')),
+                'source_slug': existing_init.get('source_slug', src_info.get('source_slug')),
+                'source_step': existing_init.get('source_step', src_info.get('source_step')),
+                'source_state_sha256': existing_init.get('source_state_sha256', src_info.get('source_state_sha256')),
+                'optimizer_mode': existing_init.get('optimizer_mode', opt_info.get('optimizer_mode')),
+                'ema_mode': existing_init.get('ema_mode', opt_info.get('ema_mode')),
+                'strict_ambiguous': bool(existing_init.get('strict_ambiguous', opt_info.get('strict_ambiguous', False))),
+                'receipt_path': INIT_TRANSFER_FILENAME,
+                'summary': init_transfer_summary,
+            }
+            for warn_msg in receipt_data.get('warnings') or ():
+                if warn_msg not in manifest['warnings']:
+                    manifest['warnings'].append(warn_msg)
         from .interval_evaluation import IntervalEvaluations
         def evaluation_event(event, **values):
             nonlocal custom_publications
@@ -1195,13 +1234,15 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
 
         publish()  # A start/resume observer can immediately submit an attempt-bound request.
         parent = manifest.get('recovery_parent')
+        start_extra = {'init_transfer': init_transfer_summary} if (not parent and init_transfer_summary is not None) else {}
         emit('resume' if parent else 'start', config_sha256=fingerprint(config),
              observation_sha256=manifest['observation_sha256'],
              warnings=list(manifest.get('resume_warnings', [])),
              parent_attempt_id=parent['attempt_id'] if parent else None,
              restored_step=parent['step'] if parent else 0,
              checkpoint_id=parent['checkpoint_id'] if parent else None,
-             checkpoint_sha256=parent['checkpoint_sha256'] if parent else None)
+             checkpoint_sha256=parent['checkpoint_sha256'] if parent else None,
+             **start_extra)
         if manifest['last_durable_step'] is None or (
                 manifest.get('resumed_from') and not _resume_point_is_current(manifest)):
             # Accepting an older recovery point must also move the default pointer,

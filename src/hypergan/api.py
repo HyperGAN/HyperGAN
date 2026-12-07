@@ -1143,7 +1143,10 @@ def _default_run_dir(model_obj, name=None):
 
 def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service_policy=None,
             devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-            federated=None, checkpoint_every=None, max_seconds=None, stop_after_steps=None,
+            federated=None,
+            init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint',
+            init_strict_ambiguous=False,
+            checkpoint_every=None, max_seconds=None, stop_after_steps=None,
             preview_every=None, previews=None, preview_keep=None, preview_keep_source=None,
             preview_name=None, **extra):
     """Validate and prepare a training run, returning a PreparedExecution.
@@ -1174,6 +1177,9 @@ def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service
                               service_policy=service_policy, devices=devices, device=device,
                               nodes=nodes, node_rank=node_rank, rendezvous=rendezvous,
                               strategy=strategy, sync_every=sync_every, federated=federated,
+                              init_from=init_from, init_checkpoint=init_checkpoint,
+                              init_optimizers=init_optimizers, init_ema=init_ema,
+                              init_strict_ambiguous=init_strict_ambiguous,
                               checkpoint_every=checkpoint_every,
                               max_seconds=max_seconds, stop_after_steps=stop_after_steps,
                               preview_every=pe, preview_keep=preview_keep,
@@ -1371,7 +1377,9 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
 
 def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
           profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-          federated=None, on_event=None, **controls) -> Run:
+          federated=None,
+          init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
+          on_event=None, **controls) -> Run:
     """Train (or continue, if ``run_dir`` exists) and return the ``Run``.
 
     If ``run_dir`` is omitted or None, each call starts a fresh run directory
@@ -1381,7 +1389,10 @@ def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_
     pe = preview_every if preview_every is not None else previews
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
-                   federated=federated, checkpoint_every=checkpoint_every, preview_every=pe, **controls)
+                   federated=federated,
+                   init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
+                   init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
+                   checkpoint_every=checkpoint_every, preview_every=pe, **controls)
     result = prep.run(on_event=on_event)
     if (
         getattr(prep, "federated", None) is not None
@@ -1394,12 +1405,17 @@ def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_
 
 def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
            profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-           federated=None, on_event=None, **controls) -> RunHandle:
+           federated=None,
+           init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
+           on_event=None, **controls) -> RunHandle:
     """Launch a training run asynchronously in a background thread and return a RunHandle."""
     pe = preview_every if preview_every is not None else previews
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
-                   federated=federated, checkpoint_every=checkpoint_every, preview_every=pe, **controls)
+                   federated=federated,
+                   init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
+                   init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
+                   checkpoint_every=checkpoint_every, preview_every=pe, **controls)
     handle = RunHandle(run_dir=prep.run_dir, thread=None)
 
     def _worker():

@@ -32,8 +32,9 @@ from .recipes import execution_device
 class SingleProcessExecution:
     supports_elastic_resume = True
 
-    def __init__(self, config):
+    def __init__(self, config, *, init_spec=None):
         self._config = config
+        self._init_spec = dict(init_spec) if init_spec is not None else None
         apply_backend_policy(config)
         self._device = execution_device(config['training']['device'])
         self._trainer = None
@@ -76,7 +77,21 @@ class SingleProcessExecution:
         self._open()
         rng = capture_rng()
         streams = {name: value.get_state() for name, value in self._trainer.streams.items()}
+        init_receipt = None
         try:
+            if self._init_spec is not None:
+                from .weight_transfer import apply_init_transfer, resolve_init_source
+                source = resolve_init_source(self._init_spec['checkpoint_path'])
+                init_receipt = apply_init_transfer(
+                    self._trainer,
+                    source,
+                    optimizer_mode=self._init_spec['optimizer_mode'],
+                    ema_mode=self._init_spec['ema_mode'],
+                    min_similarity=self._init_spec.get('min_similarity', 0.45),
+                    strict_ambiguous=bool(self._init_spec.get('strict_ambiguous', False)),
+                )
+                if self._device.type == 'cuda':
+                    torch.cuda.synchronize(self._device)
             contract, reasons = _recovery_contract(self._trainer)
             metadata = {'config': config_values(self._config), 'config_sha256': fingerprint(self._config),
                         'runtime': runtime_info(self._trainer.device), 'data_contract': contract,
@@ -89,7 +104,7 @@ class SingleProcessExecution:
         return ExecutionInfo(step=self._trainer.step, data_identity=contract['identity'],
                              recovery_reasons=reasons, checkpoint_metadata=metadata,
                              environment={'runtime': runtime_info(self._trainer.device), 'source': source_info(self._config)},
-                             model=self._model_description())
+                             model=self._model_description(), init_transfer=init_receipt)
 
     def _model_description(self):
         from .model_description import record_networks
@@ -128,23 +143,33 @@ class SingleProcessExecution:
 
         if fingerprint(self._config) != config_sha256:
             saved = json.loads((Path(run_dir) / 'manifest.json').read_text())['config']
-            if (
-                not resume_compatible(
-                    self._config, saved, allow_device_change=True, allow_batch_size_change=True
+            compat = resume_compatible(
+                self._config, saved, allow_device_change=True, allow_batch_size_change=True
+            )
+            if not compat or fingerprint(saved) != config_sha256:
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f' To warm-start a modified architecture from this run\'s weights, run: '
+                    f'hypergan train <new.toml> --init-from {run_dir}'
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ''
                 )
-                or fingerprint(saved) != config_sha256
-            ):
-                raise ValueError('Resume configuration differs from the run manifest')
+                raise ValueError('Resume configuration differs from the run manifest' + hint)
         if fingerprint(self._config) != identity['config_sha256']:
-            if (
-                not resume_compatible(
-                    self._config, identity['config'], allow_device_change=True, allow_batch_size_change=True
+            compat = resume_compatible(
+                self._config, identity['config'], allow_device_change=True, allow_batch_size_change=True
+            )
+            if not compat or fingerprint(identity['config']) != identity['config_sha256']:
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f' To warm-start a modified architecture from this run\'s weights, run: '
+                    f'hypergan train <new.toml> --init-from {run_dir}'
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ''
                 )
-                or fingerprint(identity['config']) != identity['config_sha256']
-            ):
                 raise ValueError('Resume configuration differs from checkpoint; only an increased '
                                  'training.steps with unchanged constant learning rate (lr_floor=1), or enabling '
-                                 'pinned training-image skipping, or changing its pixel cache, is allowed')
+                                 'pinned training-image skipping, or changing its pixel cache, is allowed' + hint)
         apply_backend_policy(self._config)
         self._pin_threads()
         # Warns on stderr as it is detected; the controller also records them on

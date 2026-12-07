@@ -576,7 +576,12 @@ def resolve_init_source(
 
 def _register_symbolic_providers(registry: Any, pretrained_providers: dict[str, Any] | None) -> Any:
     """Register pretrained providers for torch-free symbolic HNDL shape resolution."""
-    from .pretrained_providers import _dinov3_shape_fn, _resnet18_shape_fn, register_providers
+    from .pretrained_providers import (
+        _dinov3_shape_fn,
+        _mae_vitb16_shape_fn,
+        _resnet18_shape_fn,
+        register_providers,
+    )
 
     try:
         return register_providers(registry, pretrained_providers)
@@ -588,6 +593,13 @@ def _register_symbolic_providers(registry: Any, pretrained_providers: dict[str, 
                 "torchvision_resnet18",
                 lambda *a, **kw: None,
                 shape_fn=_resnet18_shape_fn,
+            )
+        if "mae_vitb16" not in registry.pretrained_providers:
+            registry.pretrained_provider(
+                "mae_vitb16",
+                lambda *a, **kw: None,
+                readouts={"patch_tokens": lambda m, x: x, "multidepth": lambda m, x: x},
+                shape_fn=_mae_vitb16_shape_fn,
             )
         if isinstance(pretrained_providers, dict):
             for name in pretrained_providers:

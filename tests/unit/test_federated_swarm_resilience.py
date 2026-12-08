@@ -1430,3 +1430,267 @@ def test_throughput_window_spans_two_sync_cycles_and_preserves_speedup(tmp_path:
         assert summary["effective_steps_per_second"] > summary["master_steps_per_second"] > 0.0
     finally:
         master.shutdown()
+
+
+# ==============================================================================
+# 11. End-to-End bfloat16 Snapshots, Weights-Only Preemption Flush, GPU Events & Worker Logs
+# ==============================================================================
+
+
+def test_master_bfloat16_wire_and_preemption_fast_flush_omits_optimizers(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=50, batch_size=8, seed=112)
+    master_dir = tmp_path / "master-bf16-flush"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=100,
+        sync_optimizer_state="moments_only",
+        wire_dtype="bfloat16",
+        heartbeat_interval=0.08,
+        worker_lease_seconds=10.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    w_proc = None
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        # Master's published snapshot must honor wire_dtype="bfloat16"!
+        latest_snap = master.coordinator.latest_state_payload
+        assert isinstance(latest_snap, dict)
+        assert latest_snap.get("wire_dtype") == "bfloat16"
+        assert any(
+            isinstance(t, torch.Tensor) and t.dtype == torch.bfloat16
+            for t in latest_snap["params"].values()
+        )
+
+        # Spy on drained PendingSync payloads to verify preemption flush strips optimizer moments!
+        captured_syncs: list[dict[str, Any]] = []
+        orig_drain = master.coordinator.drain_pending
+
+        def _spy_drain(*args, **kwargs):
+            batch = orig_drain(*args, **kwargs)
+            for item in batch:
+                captured_syncs.append(
+                    {
+                        "final_flush": item.final_flush,
+                        "want_state": item.want_state,
+                        "has_optimizers": item.payload.get("optimizers") is not None,
+                        "has_prior_reg": item.payload.get("prior_regularizer") is not None,
+                        "wire_dtype": item.payload.get("wire_dtype"),
+                    }
+                )
+            return batch
+
+        master.coordinator.drain_pending = _spy_drain  # type: ignore[method-assign]
+
+        w_dir = tmp_path / "worker-bf16-preempt"
+        w_proc = _spawn_worker_subproc(
+            tmp_path / "worker-bf16-preempt.json",
+            cfg,
+            w_dir,
+            {
+                "role": "worker",
+                "master": master.coordinator.uri,
+                "sync_every_steps": 100,
+                "min_flush_steps": 3,
+                "preemption_flush_timeout": 10.0,
+                "heartbeat_interval": 0.08,
+                "worker_lease_seconds": 10.0,
+                "label": "bf16-spot-worker",
+            },
+        )
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            roster = master.coordinator.roster_snapshot()
+            if roster and roster[0]["round_progress_steps"] >= 3:
+                break
+            time.sleep(0.02)
+        assert master.coordinator.roster_snapshot()[0]["round_progress_steps"] >= 3
+
+        w_proc.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 10.0
+        while w_proc.poll() is None and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.02)
+        out, err = w_proc.communicate(timeout=5.0)
+        assert w_proc.returncode == 0, f"Preempted worker failed:\n{out}\n{err}"
+
+        # Worker lifecycle logs emitted cleanly to stderr (and NOT stdout)!
+        assert "[hypergan-worker] registered" in err
+        assert "[hypergan-worker] preemption (SIGTERM): flushing" in err
+        assert "[hypergan-worker] preemption flush complete" in err
+        assert "[hypergan-worker] exiting" in err
+
+        assert len(captured_syncs) == 1
+        assert captured_syncs[0]["final_flush"] is True
+        assert captured_syncs[0]["want_state"] is False
+        assert captured_syncs[0]["has_optimizers"] is False
+        assert captured_syncs[0]["has_prior_reg"] is False
+        assert captured_syncs[0]["wire_dtype"] == "bfloat16"
+
+        assert master._master_version == 1
+        # Master's post-merge snapshot also honors wire_dtype="bfloat16"!
+        post_snap = master.coordinator.latest_state_payload
+        assert post_snap is not None and post_snap.get("wire_dtype") == "bfloat16"
+        master.update()
+    finally:
+        if w_proc is not None and w_proc.poll() is None:
+            w_proc.kill()
+            w_proc.wait(timeout=5.0)
+        master.shutdown()
+
+
+def test_master_swarm_events_gpu_metadata_and_worker_lifecycle_logs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _make_fast_mlp_config(steps=40, batch_size=8, seed=113)
+    master_dir = tmp_path / "master-obs-events"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        heartbeat_interval=0.05,
+        worker_lease_seconds=0.35,
+        worker_strike_limit=1,
+        outlier_mad_sigma=4.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        # 1. Worker with quiet=False writes crisp lifecycle logs ONLY to stderr (stdout stays empty!).
+        capsys.readouterr()
+        done_loud = threading.Event()
+
+        def _run_loud() -> None:
+            FederatedWorkerRunner(
+                cfg,
+                tmp_path / "worker-loud",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "sync_every_steps": 2,
+                    "label": "loud-worker",
+                },
+                stop_after_steps=2,
+                quiet=False,
+            ).run()
+            done_loud.set()
+
+        t_loud = threading.Thread(target=_run_loud, daemon=True)
+        t_loud.start()
+        deadline = time.monotonic() + 10.0
+        while not done_loud.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.015)
+        t_loud.join(timeout=5.0)
+        assert done_loud.is_set()
+
+        cap_loud = capsys.readouterr()
+        assert cap_loud.out == ""
+        assert "[hypergan-worker] registered" in cap_loud.err
+        assert "[hypergan-worker] sync round=1" in cap_loud.err
+        assert "[hypergan-worker] exiting" in cap_loud.err
+
+        # 2. Worker with quiet=True suppresses all stdout and stderr output!
+        done_quiet = threading.Event()
+
+        def _run_quiet() -> None:
+            FederatedWorkerRunner(
+                cfg,
+                tmp_path / "worker-quiet",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "sync_every_steps": 2,
+                    "label": "quiet-worker",
+                },
+                stop_after_steps=2,
+                quiet=True,
+            ).run()
+            done_quiet.set()
+
+        t_quiet = threading.Thread(target=_run_quiet, daemon=True)
+        t_quiet.start()
+        deadline = time.monotonic() + 10.0
+        while not done_quiet.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.015)
+        t_quiet.join(timeout=5.0)
+        assert done_quiet.is_set()
+
+        cap_quiet = capsys.readouterr()
+        assert cap_quiet.out == ""
+        assert cap_quiet.err == ""
+
+        # 3. Trigger worker_deregistered, worker_dropped, and worker_quarantined with explicit GPU metadata
+        #    and verify recent_events in federated.json carries gpu_name & gpu_count on all three!
+        info = master.island.federated_info()
+        client = FederatedClient(master.coordinator.uri, sync_timeout=5.0)
+        r_dereg = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="gpu-dereg",
+            capabilities={"gpu_name": "RTX 4090", "gpu_count": 1},
+        )
+        r_drop = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="gpu-drop",
+            capabilities={"gpu_name": "A100 80GB", "gpu_count": 2},
+        )
+        r_quar = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="gpu-quar",
+            capabilities={"gpu_name": "H100 SXM", "gpu_count": 4},
+        )
+
+        assert client.deregister(
+            r_dereg.worker_id,
+            reason="done",
+            session_id=r_dereg.session_id,
+            coordinator_epoch=r_dereg.coordinator_epoch,
+        ) is True
+        drop_now = master.coordinator.workers[r_drop.worker_id].last_seen + 1.0
+        assert r_drop.worker_id in master.coordinator.sweep_expired_workers(now=drop_now)
+        assert master.coordinator.quarantine_worker(r_quar.worker_id, reason="byzantine_test") is True
+
+        master._write_federated_json(force=True)
+        fed_doc = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+        recent = fed_doc["recent_events"]
+
+        ev_dereg = [e for e in recent if e["kind"] == "worker_deregistered" and e.get("worker_id") == r_dereg.worker_id]
+        ev_drop = [e for e in recent if e["kind"] == "worker_dropped" and e.get("worker_id") == r_drop.worker_id]
+        ev_quar = [e for e in recent if e["kind"] == "worker_quarantined" and e.get("worker_id") == r_quar.worker_id]
+
+        assert ev_dereg and ev_dereg[-1]["gpu_name"] == "RTX 4090" and ev_dereg[-1]["gpu_count"] == 1
+        assert ev_drop and ev_drop[-1]["gpu_name"] == "A100 80GB" and ev_drop[-1]["gpu_count"] == 2
+        assert ev_quar and ev_quar[-1]["gpu_name"] == "H100 SXM" and ev_quar[-1]["gpu_count"] == 4
+
+        # Also check pending step events emitted into events.jsonl carry gpu_name and gpu_count!
+        upd = master.update()
+        extra_events = getattr(upd, "extra_events", ()) or ()
+        ex_dereg = [e for e in extra_events if e.get("kind") == "worker_deregistered" and e.get("worker_id") == r_dereg.worker_id]
+        ex_drop = [e for e in extra_events if e.get("kind") == "worker_dropped" and e.get("worker_id") == r_drop.worker_id]
+        ex_quar = [e for e in extra_events if e.get("kind") == "worker_quarantined" and e.get("worker_id") == r_quar.worker_id]
+        assert ex_dereg and ex_dereg[-1]["gpu_name"] == "RTX 4090" and ex_dereg[-1]["gpu_count"] == 1
+        assert ex_drop and ex_drop[-1]["gpu_name"] == "A100 80GB" and ex_drop[-1]["gpu_count"] == 2
+        assert ex_quar and ex_quar[-1]["gpu_name"] == "H100 SXM" and ex_quar[-1]["gpu_count"] == 4
+    finally:
+        master.shutdown()
+

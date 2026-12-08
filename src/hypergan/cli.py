@@ -276,7 +276,7 @@ def _add_federated_options(parser):
     )
     group.add_argument(
         "--fed-wire-dtype", choices=WIRE_DTYPES, default=None,
-        help="wire tensor dtype for federated deltas: float32 (default), bfloat16, or float16",
+        help="wire tensor dtype for federated deltas, optimizer moments, and outbound snapshots: float32 (default), bfloat16, or float16",
     )
     group.add_argument(
         "--fed-max-delta-norm", type=_non_negative_float, default=None, metavar="NORM",
@@ -2816,23 +2816,28 @@ def _dispatch(args, *, output=None):
 
             from .federated.worker import join_federated_swarm
 
+            join_kwargs = {
+                "token": eff_token,
+                "tls_pin": tls_pin,
+                "devices": args.devices,
+                "device": args.device,
+                "batch_size": args.batch_size,
+                "precision": args.precision,
+                "data_root": args.data_root,
+                "label": args.label,
+                "max_round_seconds": args.max_round_seconds,
+                "sync_every_steps": args.sync_every,
+                "federated_overrides": (fed_ov or None),
+                "trust_remote_config": bool(args.trust_remote_config),
+                "max_seconds": args.max_seconds,
+                "stop_after_steps": args.stop_after_steps,
+            }
+            if getattr(args, "quiet", False):
+                join_kwargs["quiet"] = True
             receipt = join_federated_swarm(
                 master_uri,
                 join_run_dir,
-                token=eff_token,
-                tls_pin=tls_pin,
-                devices=args.devices,
-                device=args.device,
-                batch_size=args.batch_size,
-                precision=args.precision,
-                data_root=args.data_root,
-                label=args.label,
-                max_round_seconds=args.max_round_seconds,
-                sync_every_steps=args.sync_every,
-                federated_overrides=(fed_ov or None),
-                trust_remote_config=bool(args.trust_remote_config),
-                max_seconds=args.max_seconds,
-                stop_after_steps=args.stop_after_steps,
+                **join_kwargs,
             )
             if getattr(args, "json", False):
                 _print_json(receipt)

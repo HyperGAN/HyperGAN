@@ -2265,3 +2265,285 @@ def test_sync_timeout_marks_pending_abandoned_and_config_stays_torch_free() -> N
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
+# ==============================================================================
+# 11. In-Flight Transfer Lease Protection, Bounded Transfer Concurrency & GPU Events
+# ==============================================================================
+
+
+def test_inflight_slow_transfer_prevents_lease_expiry_and_dead_socket_cap_sweeps() -> None:
+    events: list[dict[str, object]] = []
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        worker_lease_seconds=0.35,
+        heartbeat_interval=0.1,
+        sync_timeout=10.0,
+        dead_socket_timeout=20.0,
+        on_swarm_event=events.append,
+    ) as server:
+        snap = {"params": {"w": torch.randn(32, 32)}}
+        server.publish_active(1, 10, 10, snap)
+
+        orig_send_reply = server._send_reply
+        entered_slow_send = threading.Event()
+        release_slow_send = threading.Event()
+
+        def _slow_send_reply(sock, header, blob=b"", *, worker_id=None):
+            if header.get("has_state") and worker_id == 1:
+                entered_slow_send.set()
+                release_slow_send.wait(timeout=5.0)
+            return orig_send_reply(sock, header, blob, worker_id=worker_id)
+
+        server._send_reply = _slow_send_reply  # type: ignore[method-assign]
+
+        client = FederatedClient(server.uri, connect_timeout=5.0, sync_timeout=10.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reg_fut = pool.submit(
+                client.register,
+                "cfg",
+                "frz",
+                capabilities={"gpu_name": "RTX 4090", "gpu_count": 1},
+            )
+            assert entered_slow_send.wait(timeout=3.0)
+            assert server.workers[1].active_rpc_count >= 1
+
+            # Stretch the in-flight REGISTER download well past worker_lease_seconds=0.35s
+            # while actively running the lease sweeper!
+            for _ in range(5):
+                time.sleep(0.11)
+                swept = server.sweep_expired_workers()
+                assert swept == []
+                assert server.workers[1].active is True
+                assert server.workers[1].state == "training"
+
+            send_done_ref = time.time()
+            release_slow_send.set()
+            reg = reg_fut.result(timeout=5.0)
+
+        assert reg.worker_id == 1
+        assert reg.state_payload is not None
+        _assert_tensors_equal(reg.state_payload["params"]["w"], snap["params"]["w"])
+
+        rec = server.workers[1]
+        assert rec.active_rpc_count == 0
+        assert rec.active is True
+        assert rec.state == "training"
+        # Lease was refreshed AFTER the slow outbound send completed!
+        assert rec.last_seen >= send_done_ref - 0.05
+        assert rec.lease_deadline > send_done_ref
+        assert not any(e["event"] in ("worker_stale", "worker_dropped") for e in events)
+
+        # Same lease protection applies to a slow SYNC reply write!
+        entered_slow_send.clear()
+        release_slow_send.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sync_fut = pool.submit(
+                client.sync,
+                reg.worker_id,
+                base_version=1,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"delta_params": {"w": torch.zeros(32, 32)}},
+                sync_id="slow-sync-reply-1",
+                session_id=reg.session_id,
+                coordinator_epoch=reg.coordinator_epoch,
+            )
+            deadline = time.monotonic() + 3.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            pending = server.drain_pending()[0]
+            server.complete_sync(
+                pending,
+                merge_status="merged",
+                master_version=2,
+                master_step=15,
+                effective_steps=15,
+                phase="active",
+                reply_state_payload=snap,
+            )
+            assert entered_slow_send.wait(timeout=3.0)
+            for _ in range(5):
+                time.sleep(0.11)
+                assert server.sweep_expired_workers() == []
+                assert server.workers[1].active is True
+            release_slow_send.set()
+            sync_resp = sync_fut.result(timeout=5.0)
+            assert sync_resp.merge_status == "merged"
+            assert server.workers[1].active_rpc_count == 0
+
+        # Truly wedged socket (active_rpc_count > 0 past dead_socket_timeout=20s) IS still swept!
+        with server._cond:
+            server._workers[1].active_rpc_count = 1
+            wedged_now = server._workers[1].last_seen + 25.0
+        swept_wedged = server.sweep_expired_workers(now=wedged_now)
+        assert swept_wedged == [1]
+        assert server.workers[1].active is False
+        assert server.workers[1].state == "dropped"
+        dropped_ev = [e for e in events if e["event"] == "worker_dropped" and e["worker_id"] == 1]
+        assert len(dropped_ev) == 1
+        assert dropped_ev[0]["gpu_name"] == "RTX 4090"
+        assert dropped_ev[0]["gpu_count"] == 1
+
+
+def test_bounded_concurrent_transfers_semaphore_and_heartbeat_bypass() -> None:
+    assert FederatedConfig().max_concurrent_transfers == 4
+    with pytest.raises(ValueError, match="max_concurrent_transfers"):
+        validate_federated_table({"role": "master", "max_concurrent_transfers": 0})
+
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        worker_lease_seconds=10.0,
+        max_concurrent_transfers=2,
+    ) as server:
+        snap = {"params": {"w": torch.randn(64, 64)}}
+        server.publish_active(1, 20, 20, snap)
+
+        # Register 1 control worker up front before saturating the heavy transfer slots.
+        ctrl_client = FederatedClient(server.uri, connect_timeout=5.0, sync_timeout=10.0)
+        ctrl_reg = ctrl_client.register("cfg", "frz")
+
+        orig_send_reply = server._send_reply
+        lock = threading.Lock()
+        in_flight_heavy = 0
+        peak_heavy = 0
+        saturated_evt = threading.Event()
+
+        def _counting_send_reply(sock, header, blob=b"", *, worker_id=None):
+            nonlocal in_flight_heavy, peak_heavy
+            is_heavy = bool(header.get("has_state"))
+            if is_heavy:
+                with lock:
+                    in_flight_heavy += 1
+                    if in_flight_heavy > peak_heavy:
+                        peak_heavy = in_flight_heavy
+                    if in_flight_heavy >= 2:
+                        saturated_evt.set()
+                try:
+                    time.sleep(0.14)
+                    return orig_send_reply(sock, header, blob, worker_id=worker_id)
+                finally:
+                    with lock:
+                        in_flight_heavy -= 1
+            return orig_send_reply(sock, header, blob, worker_id=worker_id)
+
+        server._send_reply = _counting_send_reply  # type: ignore[method-assign]
+
+        def _join_worker(idx: int) -> RegisterResponse:
+            c = FederatedClient(server.uri, connect_timeout=5.0, sync_timeout=10.0)
+            return c.register("cfg", "frz", label=f"herd-{idx}")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_join_worker, i) for i in range(6)]
+            assert saturated_evt.wait(timeout=3.0)
+
+            # While both heavy transfer slots are saturated, HEARTBEAT and STATUS must NOT block!
+            t0 = time.monotonic()
+            hb = ctrl_client.heartbeat(
+                ctrl_reg.worker_id,
+                session_id=ctrl_reg.session_id,
+                coordinator_epoch=ctrl_reg.coordinator_epoch,
+            )
+            st = ctrl_client.status()
+            ctrl_elapsed = time.monotonic() - t0
+            assert hb["status"] == "ok"
+            assert st["status"] == "ok"
+            assert st["max_concurrent_transfers"] == 2
+            assert ctrl_elapsed < 0.12
+
+            regs = [f.result(timeout=10.0) for f in futs]
+
+        assert len(regs) == 6
+        for reg in regs:
+            assert reg.state_payload is not None
+            _assert_tensors_equal(reg.state_payload["params"]["w"], snap["params"]["w"])
+        assert peak_heavy == 2
+        assert server.active_transfers == 0
+        assert server.max_concurrent_transfers == 2
+
+
+def test_disconnect_drop_and_quarantine_events_include_gpu_metadata() -> None:
+    events: list[dict[str, object]] = []
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        worker_lease_seconds=0.25,
+        heartbeat_interval=0.05,
+        on_swarm_event=events.append,
+    ) as server:
+        client = FederatedClient(server.uri, connect_timeout=5.0, sync_timeout=5.0)
+        r_dereg = client.register("cfg", "frz", label="w-dereg", capabilities={"gpu_name": "RTX 4090", "gpu_count": 1})
+        r_flush = client.register("cfg", "frz", label="w-flush", capabilities={"gpu_name": "H100 80GB", "gpu_count": 2})
+        r_drop = client.register("cfg", "frz", label="w-drop", capabilities={"gpu_name": "A100-SXM4", "gpu_count": 4})
+        r_quar = client.register("cfg", "frz", label="w-quar", capabilities={"gpu_name": "RTX 3090", "gpu_count": 1})
+
+        # 1. Explicit DEREGISTER
+        assert client.deregister(
+            r_dereg.worker_id,
+            reason="graceful_exit",
+            session_id=r_dereg.session_id,
+            coordinator_epoch=r_dereg.coordinator_epoch,
+        ) is True
+
+        # 2. Preemption final_flush SYNC deregistration
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                client.sync,
+                r_flush.worker_id,
+                base_version=0,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"delta_params": {"w": torch.tensor([0.1])}},
+                sync_id="flush-gpu-ev",
+                session_id=r_flush.session_id,
+                coordinator_epoch=r_flush.coordinator_epoch,
+                final_flush=True,
+                want_state=False,
+                disconnect_reason="sigterm",
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            pending = server.drain_pending()[0]
+            server.complete_sync(
+                pending,
+                merge_status="merged",
+                master_version=1,
+                master_step=5,
+                effective_steps=5,
+                phase="active",
+            )
+            fut.result(timeout=3.0)
+
+        # 3. Lease expiry -> stale then dropped
+        stale_now = server.workers[r_drop.worker_id].last_seen + 0.16
+        server.sweep_expired_workers(now=stale_now)
+        drop_now = server.workers[r_drop.worker_id].last_seen + 0.35
+        assert r_drop.worker_id in server.sweep_expired_workers(now=drop_now)
+
+        # 4. Quarantine
+        assert server.quarantine_worker(r_quar.worker_id, reason="nan_strikes") is True
+
+        dereg_ev = [e for e in events if e["event"] == "worker_deregistered" and e["worker_id"] == r_dereg.worker_id]
+        flush_ev = [e for e in events if e["event"] == "worker_deregistered" and e["worker_id"] == r_flush.worker_id]
+        stale_ev = [e for e in events if e["event"] == "worker_stale" and e["worker_id"] == r_drop.worker_id]
+        drop_ev = [e for e in events if e["event"] == "worker_dropped" and e["worker_id"] == r_drop.worker_id]
+        quar_ev = [e for e in events if e["event"] == "worker_quarantined" and e["worker_id"] == r_quar.worker_id]
+
+        assert len(dereg_ev) == 1 and dereg_ev[0]["gpu_name"] == "RTX 4090" and dereg_ev[0]["gpu_count"] == 1
+        assert len(flush_ev) == 1 and flush_ev[0]["gpu_name"] == "H100 80GB" and flush_ev[0]["gpu_count"] == 2
+        assert len(stale_ev) == 1 and stale_ev[0]["gpu_name"] == "A100-SXM4" and stale_ev[0]["gpu_count"] == 4
+        assert len(drop_ev) == 1 and drop_ev[0]["gpu_name"] == "A100-SXM4" and drop_ev[0]["gpu_count"] == 4
+        assert len(quar_ev) == 1 and quar_ev[0]["gpu_name"] == "RTX 3090" and quar_ev[0]["gpu_count"] == 1
+
+
+

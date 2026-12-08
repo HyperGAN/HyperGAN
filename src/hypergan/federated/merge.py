@@ -505,7 +505,7 @@ def _merge_buffers(
             out[k] = m_cpu.clone()
             continue
         w_cpu = worker_buffers[k].detach().to(device="cpu").contiguous()
-        if m_cpu.shape != w_cpu.shape or m_cpu.dtype != w_cpu.dtype or not m_cpu.is_floating_point():
+        if m_cpu.shape != w_cpu.shape or not m_cpu.is_floating_point() or not w_cpu.is_floating_point():
             out[k] = m_cpu.clone()
             continue
         work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
@@ -534,7 +534,7 @@ def _merge_ema_params(
             out[k] = m_cpu.clone()
             continue
         w_cpu = worker_ema[k].detach().to(device="cpu").contiguous()
-        if m_cpu.shape != w_cpu.shape or m_cpu.dtype != w_cpu.dtype or not m_cpu.is_floating_point():
+        if m_cpu.shape != w_cpu.shape or not m_cpu.is_floating_point() or not w_cpu.is_floating_point():
             out[k] = m_cpu.clone()
             continue
         work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
@@ -657,17 +657,24 @@ def _combine_worker_nested_batch(
 
         if isinstance(tensor_ref, torch.Tensor):
             ref_cpu = tensor_ref.detach().to(device="cpu").contiguous()
+            out_dtype = (
+                ref_cpu.dtype
+                if isinstance(m_val, torch.Tensor) or ref_cpu.dtype not in (torch.bfloat16, torch.float16)
+                else torch.float32
+            )
             matching = [
                 (v.detach().to(device="cpu").contiguous(), w, tidx)
                 for v, w, tidx in non_none
-                if isinstance(v, torch.Tensor) and v.shape == ref_cpu.shape and v.dtype == ref_cpu.dtype
+                if isinstance(v, torch.Tensor)
+                and v.shape == ref_cpu.shape
+                and (v.dtype == ref_cpu.dtype or (v.is_floating_point() and ref_cpu.is_floating_point()))
             ]
             if not matching:
-                return ref_cpu.clone()
+                return ref_cpu.to(dtype=out_dtype).clone()
             if not ref_cpu.is_floating_point() or key == "step":
                 return ref_cpu.clone()
 
-            work_dtype = torch.float64 if ref_cpu.dtype == torch.float64 else torch.float32
+            work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
             is_particle = (
                 allow_row_mask
                 and prior_num_particles is not None
@@ -676,7 +683,7 @@ def _combine_worker_nested_batch(
                 and any(tidx is not None for _, _, tidx in matching)
             )
             if is_particle:
-                out = ref_cpu.clone() if isinstance(m_val, torch.Tensor) else torch.zeros_like(ref_cpu)
+                out = ref_cpu.to(dtype=out_dtype).clone() if isinstance(m_val, torch.Tensor) else torch.zeros(ref_cpu.shape, dtype=out_dtype)
                 n_rows = int(ref_cpu.shape[0])
                 val_acc = torch.zeros(ref_cpu.shape, dtype=work_dtype)
                 w_acc = torch.zeros((n_rows,), dtype=work_dtype)
@@ -691,16 +698,16 @@ def _combine_worker_nested_batch(
                 participated = torch.nonzero(w_acc > 0, as_tuple=False).reshape(-1)
                 if participated.numel() > 0:
                     denom = w_acc[participated].reshape((-1,) + (1,) * (ref_cpu.ndim - 1))
-                    out[participated] = (val_acc[participated] / denom).to(dtype=ref_cpu.dtype)
+                    out[participated] = (val_acc[participated] / denom).to(dtype=out_dtype)
                 return out
 
             w_sum = sum(w for _, w, _ in matching)
             if w_sum <= 0.0:
-                return matching[0][0].clone()
+                return matching[0][0].to(dtype=out_dtype).clone()
             acc = torch.zeros(ref_cpu.shape, dtype=work_dtype)
             for v_t, w_f, _ in matching:
                 acc.add_(v_t.to(dtype=work_dtype), alpha=float(w_f) / w_sum)
-            return acc.to(dtype=ref_cpu.dtype).contiguous()
+            return acc.to(dtype=out_dtype).contiguous()
 
         if type(ref) is bool:
             if key is not None and (key == "initialized" or key.endswith("_initialized")):

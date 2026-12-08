@@ -1954,4 +1954,261 @@ def test_stream_epoch_seeding_prevents_step0_replay() -> None:
         seed_trainer_streams(tr0, 1, stream_epoch=-1)
 
 
+# ==============================================================================
+# 13. End-to-End wire_dtype (State + Optimizer Moments) & Fast Preemption Flush
+# ==============================================================================
+
+
+def _make_medium_v18_config(*, seed: int = 83, defaults: str = "particlegan:unified_v18") -> dict:
+    raw = {
+        "schema_version": 1,
+        "defaults": defaults,
+        "training": {"steps": 20, "batch_size": 16, "device": "cpu", "seed": seed},
+        "optimizer": {"betas": [0.5, 0.999]},
+        "prior": {"kind": "particles", "args": {"num_particles": 128, "z_dim": 16}},
+        "components": {
+            "generator": {
+                "factory": "mlp",
+                "inputs": {"x": "latent"},
+                "args": {"input_dim": 16, "output_dim": 2, "hidden": [128, 128]},
+            },
+            "discriminator": {
+                "factory": "mlp",
+                "inputs": {"x": "candidate"},
+                "args": {"input_dim": 2, "output_dim": 1, "hidden": [128, 128]},
+            },
+        },
+        "data": {"factory": "gaussian_grid", "args": {"side": 4}},
+    }
+    return resolve_config(raw)
+
+
+def _wire_packed_size(wire_obj: dict) -> int:
+    import json as _json
+    from hypergan.federated.transport import pack_payload
+
+    meta, blob = pack_payload(wire_obj)
+    return len(_json.dumps(meta, separators=(",", ":")).encode("utf-8")) + len(blob)
+
+
+@pytest.mark.parametrize("defaults", ["particlegan:unified_v18", "particlegan:ka2"])
+def test_wire_dtype_bfloat16_and_float16_cuts_state_and_delta_bytes_and_roundtrips(defaults: str) -> None:
+    from hypergan.federated.transport import pack_payload, unpack_payload
+
+    cfg = _make_medium_v18_config(seed=83, defaults=defaults)
+    master = ReferenceTrainer(cfg)
+    worker = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master)
+
+    # Populate all UnifiedV18Optimizer moments & prior_regularizer per-row state.
+    for _ in range(3):
+        master.update()
+    base_state = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    apply_trainable_state(worker, spec, base_state, sync_step=master.step, sync_optimizer_mode="master", apply_ema=True)
+    for _ in range(3):
+        worker.update()
+    worker_state = extract_trainable_state(worker, spec, include_optimizer=True, include_ema=True)
+
+    # 1. Measure packed wire size of TrainableState (snapshot) and TrainableDelta (upload)
+    #    across float32 vs bfloat16 vs float16.
+    state_fp32_wire = base_state.to_wire_dict(wire_dtype="float32")
+    state_bf16_wire = base_state.to_wire_dict(wire_dtype="bfloat16")
+    state_fp16_wire = base_state.to_wire_dict(wire_dtype="float16")
+
+    delta_fp32_wire = compute_delta(worker_state, base_state, spec, wire_dtype="float32").to_wire_dict()
+    delta_bf16_wire = compute_delta(worker_state, base_state, spec, wire_dtype="bfloat16").to_wire_dict()
+    delta_fp16_wire = compute_delta(worker_state, base_state, spec, wire_dtype="float16").to_wire_dict()
+
+    state_fp32_bytes = _wire_packed_size(state_fp32_wire)
+    state_bf16_bytes = _wire_packed_size(state_bf16_wire)
+    state_fp16_bytes = _wire_packed_size(state_fp16_wire)
+
+    delta_fp32_bytes = _wire_packed_size(delta_fp32_wire)
+    delta_bf16_bytes = _wire_packed_size(delta_bf16_wire)
+    delta_fp16_bytes = _wire_packed_size(delta_fp16_wire)
+
+    # Both snapshot and delta must achieve ~45-50% wire byte reduction under bfloat16/float16!
+    assert state_bf16_bytes <= 0.56 * state_fp32_bytes, (state_bf16_bytes, state_fp32_bytes)
+    assert state_fp16_bytes <= 0.56 * state_fp32_bytes, (state_fp16_bytes, state_fp32_bytes)
+    assert delta_bf16_bytes <= 0.58 * delta_fp32_bytes, (delta_bf16_bytes, delta_fp32_bytes)
+    assert delta_fp16_bytes <= 0.58 * delta_fp32_bytes, (delta_fp16_bytes, delta_fp32_bytes)
+
+    # 2. Verify wire dtypes: large floating moments (>= 64 elems) are bfloat16, while scalars (< 64)
+    #    and int/bool tensors stay in native dtype!
+    assert state_bf16_wire["wire_dtype"] == "bfloat16"
+    for p_tensor in state_bf16_wire["params"].values():
+        if p_tensor.is_floating_point():
+            assert p_tensor.dtype == torch.bfloat16
+
+    saw_bf16_moment = False
+    saw_preserved_small_float = False
+    for opt_sd in state_bf16_wire["optimizers"]:
+        for entry in opt_sd.get("state", {}).values():
+            if not isinstance(entry, dict):
+                continue
+            for k, v in entry.items():
+                if not isinstance(v, torch.Tensor):
+                    continue
+                if v.is_floating_point():
+                    if v.numel() >= 64:
+                        assert v.dtype == torch.bfloat16, f"Expected bfloat16 for {k} shape={v.shape}"
+                        saw_bf16_moment = True
+                    else:
+                        assert v.dtype == torch.float32, f"Expected preserved float32 for small {k} shape={v.shape}"
+                        saw_preserved_small_float = True
+                else:
+                    assert v.dtype not in (torch.bfloat16, torch.float16)
+    assert saw_bf16_moment
+    assert saw_preserved_small_float
+
+    # 3. Pack -> unpack -> from_wire_dict upcasts cleanly back to float32 and passes
+    #    UnifiedV18Optimizer.validate_state_dict() + real training steps!
+    for dtype_name, raw_state_wire in (("bfloat16", state_bf16_wire), ("float16", state_fp16_wire)):
+        meta, blob = pack_payload(raw_state_wire)
+        unpacked = unpack_payload(meta["payload"], meta["tensors"], blob)
+        restored_state = TrainableState.from_wire_dict(unpacked)
+        for p_tensor in restored_state.params.values():
+            if p_tensor.is_floating_point():
+                assert p_tensor.dtype == torch.float32
+                assert torch.isfinite(p_tensor).all()
+        for opt_sd in restored_state.optimizers or []:
+            for entry in opt_sd.get("state", {}).values():
+                if isinstance(entry, dict):
+                    for v in entry.values():
+                        if isinstance(v, torch.Tensor) and v.is_floating_point():
+                            assert v.dtype == torch.float32
+                            assert torch.isfinite(v).all()
+
+        fresh = ReferenceTrainer(cfg)
+        apply_trainable_state(fresh, spec, restored_state, sync_step=3, sync_optimizer_mode="master", apply_ema=True)
+        for opt in fresh.optimizers:
+            if hasattr(opt, "validate_state_dict"):
+                opt.validate_state_dict(opt.state_dict())
+        fresh.update()
+
+    # 4. Round-trip bfloat16 wire payloads through ALL 4 merge rules under BOTH moments_only and merge!
+    meta_d, blob_d = pack_payload(delta_bf16_wire)
+    unpacked_delta = TrainableDelta.from_wire_dict(unpack_payload(meta_d["payload"], meta_d["tensors"], blob_d))
+    meta_s, blob_s = pack_payload(worker_state.to_wire_dict(wire_dtype="bfloat16"))
+    unpacked_wstate = TrainableState.from_wire_dict(unpack_payload(meta_s["payload"], meta_s["tensors"], blob_s))
+    unpacked_wstate.prior_touched_rows = compute_touched_prior_rows(worker_state.params, base_state.params, spec)
+
+    touched_rows = set(unpacked_delta.prior_touched_rows["prior.z"].tolist())
+    untouched = torch.tensor([i for i in range(128) if i not in touched_rows], dtype=torch.int64)
+    assert len(untouched) > 0
+
+    for opt_mode in ("moments_only", "merge"):
+        for rule_name in ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"):
+            quorum = 2 if rule_name == "quorum_diloco" else 1
+            rule = create_federated_merge_rule(
+                rule_name,
+                outer_lr=0.5,
+                outer_momentum=0.9,
+                mix_alpha=0.25,
+                staleness_decay="constant",
+                quorum=quorum,
+                sync_optimizer_state=opt_mode,
+                ema_mode="merge",
+            )
+            payload = unpacked_delta if rule.payload_kind == "delta" else unpacked_wstate
+            outcome = None
+            for wid in range(1, quorum + 1):
+                outcome = rule.merge(
+                    base_state,
+                    WorkerSubmission(wid, 0, 3, rule.payload_kind, payload),
+                    spec,
+                    master_version=0,
+                )
+            assert outcome is not None and outcome.accepted and outcome.new_state is not None
+            # Untouched particle rows stay bit-for-bit identical!
+            assert torch.equal(outcome.new_state.params["prior.z"][untouched], base_state.params["prior.z"][untouched])
+            # Merged state applies cleanly to a real ReferenceTrainer and trains without error!
+            probe = ReferenceTrainer(cfg)
+            apply_trainable_state(
+                probe,
+                spec,
+                outcome.new_state,
+                sync_step=6,
+                sync_optimizer_mode=opt_mode,
+                apply_ema=True,
+            )
+            for opt in probe.optimizers:
+                if hasattr(opt, "validate_state_dict"):
+                    opt.validate_state_dict(opt.state_dict())
+            probe.update()
+
+
+def test_preemption_fast_flush_omits_optimizers_and_merges_cleanly() -> None:
+    cfg = _make_medium_v18_config(seed=89)
+    master = ReferenceTrainer(cfg)
+    worker = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master)
+
+    for _ in range(3):
+        master.update()
+    base_state = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    apply_trainable_state(worker, spec, base_state, sync_step=master.step, sync_optimizer_mode="master", apply_ema=True)
+    for _ in range(3):
+        worker.update()
+
+    full_worker = extract_trainable_state(worker, spec, include_optimizer=True, include_ema=True)
+    flush_worker = extract_trainable_state(worker, spec, include_optimizer=False, include_ema=True)
+    assert flush_worker.optimizers is None
+    assert flush_worker.prior_regularizer is None
+
+    full_delta = compute_delta(full_worker, base_state, spec, wire_dtype="bfloat16")
+    flush_delta = compute_delta(flush_worker, base_state, spec, wire_dtype="bfloat16")
+    assert flush_delta.optimizers is None
+    assert flush_delta.prior_regularizer is None
+
+    full_bytes = _wire_packed_size(full_delta.to_wire_dict())
+    flush_bytes = _wire_packed_size(flush_delta.to_wire_dict())
+    # Dropping optimizer moments cuts preemption flush size roughly in half vs full bfloat16 sync!
+    assert flush_bytes < 0.56 * full_bytes, (flush_bytes, full_bytes)
+
+    flush_weights = flush_worker.clone()
+    flush_weights.prior_touched_rows = compute_touched_prior_rows(flush_worker.params, base_state.params, spec)
+
+    gen_key = next(k for k in base_state.params if "generator" in k)
+
+    for opt_mode in ("merge", "moments_only"):
+        for rule_name in ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco"):
+            quorum = 2 if rule_name == "quorum_diloco" else 1
+            rule = create_federated_merge_rule(
+                rule_name,
+                outer_lr=0.5,
+                outer_momentum=0.9,
+                mix_alpha=0.25,
+                staleness_decay="constant",
+                quorum=quorum,
+                sync_optimizer_state=opt_mode,
+            )
+            payload = flush_delta if rule.payload_kind == "delta" else flush_weights
+            outcome = None
+            for wid in range(1, quorum + 1):
+                outcome = rule.merge(
+                    base_state,
+                    WorkerSubmission(wid, 0, 3, rule.payload_kind, payload),
+                    spec,
+                    master_version=0,
+                )
+            assert outcome is not None and outcome.accepted and outcome.new_state is not None
+            # Parameter update was applied!
+            assert not torch.equal(outcome.new_state.params[gen_key], base_state.params[gen_key])
+            # Master's optimizer and prior_regularizer state were preserved untouched & valid!
+            assert outcome.new_state.optimizers is not None
+            assert len(outcome.new_state.optimizers) == len(base_state.optimizers)
+            probe = ReferenceTrainer(cfg)
+            apply_trainable_state(
+                probe,
+                spec,
+                outcome.new_state,
+                sync_step=6,
+                sync_optimizer_mode=opt_mode,
+                apply_ema=True,
+            )
+            probe.update()
+
+
+
 

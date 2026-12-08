@@ -641,14 +641,52 @@ def _extract_profile_federated(profile):
     return None
 
 
-def _resolve_federated_options(config, profile, federated):
-    """Resolve FederatedConfig from (1) profile [federated], (2) config [federated], (3) explicit overrides."""
+def _load_saved_federated_config(run_dir, manifest=None, checkpoint=None):
+    """Load persisted non-secret FederatedConfig dict from checkpoint federated_state.json or manifest."""
+    from .federated.config import sanitize_saved_federated_config
+
+    saved_raw = None
+    if run_dir is not None:
+        run_path = Path(run_dir)
+        if run_path.is_dir():
+            ckpt_dir = None
+            try:
+                from .checkpoints import resolve_resume_checkpoint_dir
+                ckpt_dir, _ = resolve_resume_checkpoint_dir(run_path, checkpoint, run_manifest=manifest)
+            except Exception:
+                ckpt_dir = None
+            if ckpt_dir is not None:
+                fed_state_path = Path(ckpt_dir) / 'federated_state.json'
+                if fed_state_path.is_file():
+                    try:
+                        fed_state = _read_metadata(fed_state_path)
+                        fc = fed_state.get('federated_config')
+                        if isinstance(fc, dict) and fc:
+                            saved_raw = fc
+                    except Exception:
+                        pass
+    if saved_raw is None and isinstance(manifest, dict):
+        mfed = manifest.get('federated')
+        if isinstance(mfed, dict):
+            fc = mfed.get('config')
+            if isinstance(fc, dict) and fc:
+                saved_raw = fc
+            elif mfed.get('role') == 'master':
+                saved_raw = {
+                    k: v for k, v in mfed.items()
+                    if v is not None and k not in ('token', 'tls_pin')
+                }
+    return sanitize_saved_federated_config(saved_raw)
+
+
+def _resolve_federated_options(config, profile, federated, saved_federated=None):
+    """Resolve FederatedConfig from saved run policy, profile [federated], config [federated], and explicit overrides."""
     profile_fed = _extract_profile_federated(profile)
     config_fed = config.get('federated') if isinstance(config, dict) else None
-    if profile_fed is None and config_fed is None and federated is None:
+    if saved_federated is None and profile_fed is None and config_fed is None and federated is None:
         return None
 
-    from .federated.config import FederatedConfig, resolve_federated_config
+    from .federated.config import FederatedConfig, resolve_federated_config, sanitize_saved_federated_config
 
     if isinstance(federated, FederatedConfig):
         return resolve_federated_config(federated)
@@ -666,25 +704,37 @@ def _resolve_federated_options(config, profile, federated):
             return dict(value)
         raise ValueError(f'{source_name} must be a table or FederatedConfig, got {type(value).__name__}')
 
+    saved_table = sanitize_saved_federated_config(saved_federated) if saved_federated is not None else None
     prof_table = _to_table(profile_fed, 'profile.federated')
     cfg_table = _to_table(config_fed, 'config.federated')
 
-    if prof_table is not None and cfg_table is not None:
-        defaults = FederatedConfig().to_dict()
-        base = dict(prof_table)
-        for key, value in cfg_table.items():
-            if key not in base:
-                base[key] = value
-            elif value is None or (key == 'islands' and not value):
-                continue
-            elif value != defaults.get(key):
-                base[key] = value
-    elif prof_table is not None:
-        base = prof_table
-    elif cfg_table is not None:
-        base = cfg_table
-    else:
-        base = None
+    base = dict(saved_table) if saved_table is not None else None
+    if prof_table is not None:
+        if base is None:
+            base = dict(prof_table)
+        else:
+            base.update(prof_table)
+    if cfg_table is not None:
+        if base is None:
+            base = dict(cfg_table)
+        else:
+            defaults = FederatedConfig().to_dict()
+            for key, value in cfg_table.items():
+                if key not in base:
+                    base[key] = value
+                elif value is None or (key == 'islands' and not value):
+                    continue
+                elif value != defaults.get(key):
+                    base[key] = value
+
+    if (
+        base is not None
+        and isinstance(federated, dict)
+        and federated.get('role') == 'local'
+        and base.get('role') == 'master'
+        and federated.get('bind') is None
+    ):
+        base.pop('bind', None)
 
     return resolve_federated_config(base, cli_overrides=federated)
 
@@ -1158,7 +1208,12 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
                 raise ValueError('Federated worker resume requires an explicit configuration (pass --config or recipe.toml)')
             raise ValueError('Follower node resume without shared filesystem requires an explicit configuration (pass --config or recipe.toml)')
 
-    fed_cfg = _resolve_federated_options(config, raw_profile, federated)
+    saved_fed = (
+        _load_saved_federated_config(run_dir, manifest, checkpoint=checkpoint)
+        if not is_follower and not is_fed_worker
+        else None
+    )
+    fed_cfg = _resolve_federated_options(config, raw_profile, federated, saved_federated=saved_fed)
     is_fed_local = fed_cfg is not None and fed_cfg.role == 'local'
     is_fed_worker = fed_cfg is not None and fed_cfg.role == 'worker'
     eff_local_opts = None

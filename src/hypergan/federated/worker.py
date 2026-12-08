@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import random
 import socket
+import sys
 import threading
 import time
 from typing import Any
@@ -581,9 +582,11 @@ class FederatedWorkerRunner:
         max_seconds: float | None = None,
         stop_after_steps: int | None = None,
         explicit_keys: Collection[str] | None = None,
+        quiet: bool = False,
     ) -> None:
         self.config = config
         self.run_dir = Path(run_dir).resolve()
+        self.quiet: bool = bool(quiet)
         self.federated_config, inferred_explicit = _normalize_worker_federated_config(federated_config)
         self._explicit_keys: frozenset[str] = (
             frozenset(str(k) for k in explicit_keys) if explicit_keys is not None else inferred_explicit
@@ -601,6 +604,15 @@ class FederatedWorkerRunner:
         self._payload_kind: str = str(merge_rule.payload_kind)
         self._island: SingleDeviceIsland | ReplicatedIsland | None = None
         self._hostname: str = socket.gethostname()
+
+    def _log(self, message: str) -> None:
+        if self.quiet:
+            return
+        try:
+            sys.stderr.write(f"[hypergan-worker] {message}\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
 
     def _build_island(self) -> SingleDeviceIsland | ReplicatedIsland:
         if self._resolved_inner_profile is None:
@@ -828,6 +840,9 @@ class FederatedWorkerRunner:
                         cap = min(float(cfg.reconnect_max_backoff), 0.1 * (2 ** min(attempt, 16)))
                         attempt += 1
                         delay = min(rem_after, max(min(0.02, cap), random.uniform(0.0, cap)))
+                        self._log(
+                            f"disconnected (register, attempt={attempt}): {exc}; retrying in {delay:.2f}s"
+                        )
                         if _sleep_interruptible(delay, _should_stop):
                             exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
                             return None
@@ -842,6 +857,25 @@ class FederatedWorkerRunner:
 
                 if is_reregister:
                     stream_epoch += 1
+                    self._log(
+                        f"re-registering worker_id={worker_id} stream_epoch={stream_epoch} uri={cfg.master}"
+                    )
+                    if cfg.reconnect_max_seconds > 0.0:
+                        hb_ref = (
+                            hb_thread._interval
+                            if hb_thread is not None
+                            else float(cfg.heartbeat_interval)
+                        )
+                        jitter_cap = min(
+                            2.0,
+                            0.25 * max(0.0, float(hb_ref)),
+                            max(0.0, float(budget_seconds) * 0.25),
+                        )
+                        if jitter_cap > 0.0:
+                            jitter_s = random.uniform(0.0, jitter_cap)
+                            if _sleep_interruptible(jitter_s, _should_stop):
+                                exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                                return None
 
                 reg_deadline = time.monotonic() + max(0.05, float(budget_seconds))
                 while True:
@@ -858,6 +892,11 @@ class FederatedWorkerRunner:
                     adopted = self._adopt_swarm_policy(reg)
                     eff_merge_rule = adopted["merge_rule"]
                     eff_payload_kind = adopted["payload_kind"]
+                    self._log(
+                        f"registered worker_id={worker_id} master_version={reg.master_version} "
+                        f"phase={reg.phase} uri={cfg.master} wire_dtype={adopted['wire_dtype']} "
+                        f"opt_sync={adopted['sync_optimizer_state']}"
+                    )
 
                     if hb_thread is None:
                         hb_thread = _WorkerHeartbeatThread(
@@ -917,7 +956,7 @@ class FederatedWorkerRunner:
                             except ReRegisterRequiredError:
                                 need_rereg = True
                                 break
-                            except TransportError:
+                            except TransportError as exc:
                                 if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
                                     exit_reason = f"master_{hb_thread.master_phase}"
                                     return None
@@ -929,6 +968,9 @@ class FederatedWorkerRunner:
                                 delay = min(
                                     max(0.0, poll_reconnect_deadline - time.monotonic()),
                                     max(min(0.05, cap), random.uniform(0.0, cap)),
+                                )
+                                self._log(
+                                    f"disconnected (poll_warmup, attempt={poll_attempt}): {exc}; retrying in {delay:.2f}s"
                                 )
                                 if _sleep_interruptible(delay, _should_stop):
                                     exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
@@ -950,10 +992,33 @@ class FederatedWorkerRunner:
                             m_step = int(active.master_step)
                             if active.coordinator_epoch:
                                 coordinator_epoch = active.coordinator_epoch
+                            self._log(
+                                f"warmup complete worker_id={worker_id} "
+                                f"master_version={base_ver} master_step={m_step}"
+                            )
                             break
 
                         if need_rereg:
                             stream_epoch += 1
+                            self._log(
+                                f"re-registering worker_id={worker_id} stream_epoch={stream_epoch} uri={cfg.master}"
+                            )
+                            if cfg.reconnect_max_seconds > 0.0:
+                                hb_ref = (
+                                    hb_thread._interval
+                                    if hb_thread is not None
+                                    else float(cfg.heartbeat_interval)
+                                )
+                                jitter_cap = min(
+                                    2.0,
+                                    0.25 * max(0.0, float(hb_ref)),
+                                    max(0.0, float(remaining_budget) * 0.25),
+                                )
+                                if jitter_cap > 0.0:
+                                    jitter_s = random.uniform(0.0, jitter_cap)
+                                    if _sleep_interruptible(jitter_s, _should_stop):
+                                        exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                                        return None
                             continue
 
                     if init_payload is None:
@@ -1165,10 +1230,11 @@ class FederatedWorkerRunner:
                             "precision": str(info.get("precision", "float32")),
                         }
 
-                        def _build_wire_payload() -> dict[str, Any]:
+                        def _build_wire_payload(*, include_optimizer_override: bool | None = None) -> dict[str, Any]:
+                            use_opt = include_opt if include_optimizer_override is None else bool(include_optimizer_override)
                             cur_state = island.extract_trainable_state(
                                 base_buffers=base_state.buffers,
-                                include_optimizer=include_opt,
+                                include_optimizer=use_opt,
                                 include_ema=include_ema,
                             )
                             if eff_payload_kind == "delta":
@@ -1186,7 +1252,7 @@ class FederatedWorkerRunner:
                                 base_state.params,
                                 spec,
                             )
-                            return cur_state.to_wire_dict()
+                            return cur_state.to_wire_dict(wire_dtype=eff_wire_dtype)
 
                         # Spot preemption fast-flush path on SIGTERM/SIGINT mid-round.
                         if stop.reason:
@@ -1194,7 +1260,12 @@ class FederatedWorkerRunner:
                                 round_steps_history.append(local_steps_done)
                                 round_seq += 1
                                 flush_sync_id = f"{session_id}:{round_seq}"
-                                wire_payload = _build_wire_payload()
+                                # Preemption fast-flush omits heavy optimizer moments so the
+                                # final weight delta uploads well inside a cloud spot kill window.
+                                self._log(
+                                    f"preemption ({stop.reason}): flushing {local_steps_done} steps (weights-only)"
+                                )
+                                wire_payload = _build_wire_payload(include_optimizer_override=False)
                                 if hb_thread is not None:
                                     hb_thread.update_progress(state="syncing")
                                 try:
@@ -1214,11 +1285,17 @@ class FederatedWorkerRunner:
                                         round_metrics=round_metrics,
                                         io_timeout=float(cfg.preemption_flush_timeout),
                                     )
-                                except (TransportError, OSError):
+                                except (TransportError, OSError) as exc:
+                                    self._log(f"preemption flush failed: {exc}")
                                     exit_reason = f"signal:{stop.reason}"
                                 else:
                                     bytes_sent += int(flush_reply.bytes_sent)
                                     bytes_received += int(flush_reply.bytes_received)
+                                    self._log(
+                                        f"preemption flush complete status={flush_reply.merge_status} "
+                                        f"ver={flush_reply.master_version} "
+                                        f"mb_sent={flush_reply.bytes_sent / (1024.0 * 1024.0):.2f}"
+                                    )
                                     if flush_reply.merge_status != "phase_ended":
                                         sync_count += 1
                                         if str(flush_reply.merge_status).startswith("rejected"):
@@ -1229,6 +1306,10 @@ class FederatedWorkerRunner:
                                     else:
                                         exit_reason = f"master_{flush_reply.phase}"
                             else:
+                                self._log(
+                                    f"preemption ({stop.reason}): skipping flush "
+                                    f"({local_steps_done} < min_flush_steps={cfg.min_flush_steps})"
+                                )
                                 exit_reason = f"signal:{stop.reason}"
                             break
 
@@ -1273,7 +1354,7 @@ class FederatedWorkerRunner:
                             except ReRegisterRequiredError:
                                 need_reregister = True
                                 break
-                            except TransportError:
+                            except TransportError as exc:
                                 if hb_thread is not None and hb_thread.quarantined.is_set():
                                     exit_reason = "quarantined"
                                     break
@@ -1294,6 +1375,9 @@ class FederatedWorkerRunner:
                                 delay = min(
                                     max(0.0, sync_reconnect_deadline - time.monotonic()),
                                     max(min(0.05, cap), random.uniform(0.0, cap)),
+                                )
+                                self._log(
+                                    f"disconnected (sync, attempt={sync_attempt}): {exc}; retrying in {delay:.2f}s"
                                 )
                                 if _sleep_interruptible(delay, _should_stop):
                                     exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
@@ -1328,6 +1412,12 @@ class FederatedWorkerRunner:
                         sync_count += 1
                         if str(reply.merge_status).startswith("rejected"):
                             rejected_count += 1
+                        self._log(
+                            f"sync round={round_idx + 1} steps={local_steps_done} "
+                            f"ver={reply.master_version} status={reply.merge_status} "
+                            f"mb_sent={reply.bytes_sent / (1024.0 * 1024.0):.2f} "
+                            f"mb_recv={reply.bytes_received / (1024.0 * 1024.0):.2f}"
+                        )
 
                         if reply.state_payload is not None:
                             new_state = TrainableState.from_wire_dict(reply.state_payload)
@@ -1384,6 +1474,12 @@ class FederatedWorkerRunner:
             "exit_reason": exit_reason,
             "seconds": round(time.monotonic() - started, 4),
         }
+        self._log(
+            f"exiting worker_id={worker_id} reason={exit_reason} "
+            f"local_steps={total_local_steps} syncs={sync_count} rejected={rejected_count} "
+            f"mb_sent={bytes_sent / (1024.0 * 1024.0):.2f} "
+            f"mb_recv={bytes_received / (1024.0 * 1024.0):.2f}"
+        )
         atomic_json(self.run_dir / "worker_receipt.json", receipt)
         return receipt
 
@@ -1472,6 +1568,7 @@ def join_federated_swarm(
     stop_after_steps: int | None = None,
     connect_timeout: float = 30.0,
     sync_timeout: float = 120.0,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Fetch contract from Master, validate factory safety, apply local hardware overrides, and join."""
     eff_token = token
@@ -1579,6 +1676,7 @@ def join_federated_swarm(
         max_seconds=max_seconds,
         stop_after_steps=stop_after_steps,
         explicit_keys=explicit_keys,
+        quiet=quiet,
     )
     return runner.run()
 
@@ -1593,6 +1691,7 @@ def run_federated_worker(
     service_policy: dict[str, Any] | None = None,
     max_seconds: float | None = None,
     stop_after_steps: int | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Run a federated Worker island until Master enters cooldown/stopped or a budget ends."""
     fed_cfg, explicit = _normalize_worker_federated_config(federated_config)
@@ -1620,6 +1719,7 @@ def run_federated_worker(
         max_seconds=max_seconds,
         stop_after_steps=stop_after_steps,
         explicit_keys=explicit,
+        quiet=quiet,
     )
     return runner.run()
 

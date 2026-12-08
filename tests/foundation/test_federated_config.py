@@ -76,6 +76,7 @@ def test_constants_match_contract():
         "min_flush_steps",
         "max_snapshot_lag",
         "max_connections",
+        "max_concurrent_transfers",
         "label",
         "tls",
         "tls_cert",

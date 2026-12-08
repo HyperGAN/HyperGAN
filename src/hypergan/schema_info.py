@@ -706,7 +706,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "wire_dtype": {
                     "type": "string",
-                    "description": "Tensor precision used when serializing deltas/weights over the network.",
+                    "description": "Tensor precision used when serializing parameter deltas, outbound snapshots, EMA weights, and multi-element (>= 64 elements) floating optimizer moments over the network (scalars, step counters, and positive/simplex vectors stay float32; master merges stay float32/float64).",
                     "choices": list(WIRE_DTYPES),
                     "default": _FED_DEFAULTS.wire_dtype,
                 },
@@ -779,6 +779,11 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "integer",
                     "description": "Maximum concurrent TCP/TLS worker connections (>= 1) served by the master coordinator.",
                     "default": _FED_DEFAULTS.max_connections,
+                },
+                "max_concurrent_transfers": {
+                    "type": "integer",
+                    "description": "Maximum concurrent large outbound snapshot/state transfers (>= 1) serialized by the master coordinator to prevent uplink thundering-herd starvation.",
+                    "default": _FED_DEFAULTS.max_concurrent_transfers,
                 },
                 "label": {
                     "type": "string",

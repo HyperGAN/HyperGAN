@@ -1269,3 +1269,187 @@ for mod in ('torch', 'numpy', 'particlegan'):
     )
     assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
+
+def test_hypergan_join_quiet_flag_forwarded(tmp_path, monkeypatch, capsys):
+    calls: list[tuple[tuple, dict]] = []
+
+    def _fake_join(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"worker_id": 7, "exit_reason": "stop_after_steps", "local_steps": 10, "syncs": 1}
+
+    worker_mod = types.ModuleType("hypergan.federated.worker")
+    worker_mod.join_federated_swarm = _fake_join
+    monkeypatch.setitem(sys.modules, "hypergan.federated.worker", worker_mod)
+
+    rc = cli.main([
+        "join",
+        "tcp://10.0.0.5:29600",
+        "--run-dir", str(tmp_path / "quiet_worker"),
+        "--quiet",
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["worker_id"] == 7
+    assert len(calls) == 1
+    assert calls[0][1]["quiet"] is True
+
+
+def test_resume_restores_persisted_non_secret_federated_config_and_cli_overrides(
+    tmp_path, monkeypatch
+):
+    from hypergan.config import resolve_config
+    from hypergan.federated.master import resume_federated_master, run_federated_master
+
+    raw_cfg = {
+        "schema_version": 1,
+        "defaults": "particlegan:unified_v18",
+        "training": {"steps": 10, "batch_size": 8, "device": "cpu", "seed": 211},
+        "prior": {"kind": "particles", "args": {"num_particles": 32, "z_dim": 4}},
+        "components": {
+            "generator": {
+                "factory": "mlp",
+                "inputs": {"x": "latent"},
+                "args": {"input_dim": 4, "output_dim": 2, "hidden": [8]},
+            },
+            "discriminator": {
+                "factory": "mlp",
+                "inputs": {"x": "candidate"},
+                "args": {"input_dim": 2, "output_dim": 1, "hidden": [8]},
+            },
+        },
+        "data": {"factory": "gaussian_grid", "args": {"side": 4}},
+    }
+    cfg = resolve_config(raw_cfg)
+    run_dir = tmp_path / "persisted_master_run"
+    secret_token = "SUPER_SECRET_BEARER_TOKEN_NEVER_ON_DISK"
+
+    initial_fed = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token=secret_token,
+        merge_rule="delayed_nesterov",
+        sync_optimizer_state="moments_only",
+        wire_dtype="bfloat16",
+        sync_every_steps=50,
+        max_round_seconds=90.0,
+        stagger_offset=25,
+        warmup_steps=0,
+        cooldown_steps=0,
+        heartbeat_interval=8.0,
+        worker_lease_seconds=35.0,
+        max_concurrent_transfers=6,
+        tls="auto",
+    )
+
+    manifest = run_federated_master(
+        cfg,
+        run_dir,
+        federated_config=initial_fed,
+        checkpoint_every=2,
+        stop_after_steps=4,
+        preview_every=0,
+    )
+    assert manifest["status"] == "stopped"
+    assert manifest["steps"] == 4
+
+    # 1. Verify bearer token is NEVER written to manifest.json, federated.json, or federated_state.json!
+    manifest_text = (run_dir / "manifest.json").read_text(encoding="utf-8")
+    assert secret_token not in manifest_text
+    fed_json_text = (run_dir / "federated.json").read_text(encoding="utf-8")
+    assert secret_token not in fed_json_text
+
+    ckpt_fed_states = list((run_dir / "checkpoints").glob("*/federated_state.json"))
+    assert ckpt_fed_states, "Expected checkpoint federated_state.json to be written"
+    for p in ckpt_fed_states:
+        txt = p.read_text(encoding="utf-8")
+        assert secret_token not in txt
+        doc = json.loads(txt)
+        assert "federated_config" in doc
+        assert "token" not in doc["federated_config"]
+        assert doc["federated_config"]["sync_optimizer_state"] == "moments_only"
+        assert doc["federated_config"]["wire_dtype"] == "bfloat16"
+        assert doc["federated_config"]["max_round_seconds"] == 90.0
+        assert doc["federated_config"]["stagger_offset"] == 25
+        assert doc["federated_config"]["max_concurrent_transfers"] == 6
+
+    manifest_doc = json.loads(manifest_text)
+    assert "token" not in manifest_doc["federated"]["config"]
+    assert manifest_doc["federated"]["config"]["merge_rule"] == "delayed_nesterov"
+
+    # 2. Supply secret via HYPERGAN_FED_TOKEN env var and verify bare `prepare_resume(run_dir)`
+    #    restores EVERY non-secret policy field automatically!
+    monkeypatch.setenv("HYPERGAN_FED_TOKEN", "ENV_RESUMED_TOKEN")
+    prep_bare = execution.prepare_resume(run_dir)
+    fc_bare = prep_bare.federated
+    assert isinstance(fc_bare, FederatedConfig)
+    assert fc_bare.role == "master"
+    assert fc_bare.bind == "127.0.0.1:0"
+    assert fc_bare.token == "ENV_RESUMED_TOKEN"
+    assert fc_bare.merge_rule == "delayed_nesterov"
+    assert fc_bare.sync_optimizer_state == "moments_only"
+    assert fc_bare.wire_dtype == "bfloat16"
+    assert fc_bare.sync_every_steps == 50
+    assert fc_bare.max_round_seconds == 90.0
+    assert fc_bare.stagger_offset == 25
+    assert fc_bare.heartbeat_interval == 8.0
+    assert fc_bare.worker_lease_seconds == 35.0
+    assert fc_bare.max_concurrent_transfers == 6
+    assert fc_bare.tls == "auto"
+
+    # 3. `hypergan resume <run_dir> --federated master` (only role passed) also preserves all saved fields!
+    prep_role_only = execution.prepare_resume(run_dir, federated={"role": "master"})
+    assert prep_role_only.federated == fc_bare
+
+    # 4. Explicit CLI overrides win over saved values while keeping unspecified saved fields intact!
+    prep_override = execution.prepare_resume(
+        run_dir,
+        federated={"role": "master", "max_round_seconds": 45.0, "wire_dtype": "float32"},
+    )
+    fc_ov = prep_override.federated
+    assert isinstance(fc_ov, FederatedConfig)
+    assert fc_ov.max_round_seconds == 45.0
+    assert fc_ov.wire_dtype == "float32"
+    assert fc_ov.merge_rule == "delayed_nesterov"
+    assert fc_ov.sync_optimizer_state == "moments_only"
+    assert fc_ov.stagger_offset == 25
+    assert fc_ov.heartbeat_interval == 8.0
+    assert fc_ov.worker_lease_seconds == 35.0
+    assert fc_ov.tls == "auto"
+    assert fc_ov.token == "ENV_RESUMED_TOKEN"
+
+    # 5. Direct resume_federated_master(run_dir) with federated_config=None resumes seamlessly!
+    resumed_manifest = resume_federated_master(
+        run_dir,
+        checkpoint_every=2,
+        stop_after_steps=2,
+        preview_every=0,
+    )
+    assert resumed_manifest["steps"] == 6
+    assert resumed_manifest["federated"]["config"]["sync_optimizer_state"] == "moments_only"
+    assert resumed_manifest["federated"]["config"]["wire_dtype"] == "bfloat16"
+    assert "token" not in resumed_manifest["federated"]["config"]
+    assert "ENV_RESUMED_TOKEN" not in (run_dir / "manifest.json").read_text(encoding="utf-8")
+
+    # 6. CLI `hypergan resume <run_dir> --fed-max-round-seconds 60` merges CLI overrides cleanly!
+    calls = _install_runtime_stubs(monkeypatch)
+    rc = cli.main([
+        "resume",
+        str(run_dir),
+        "--fed-max-round-seconds", "60",
+        "--stop-after-steps", "2",
+        "--no-server",
+        "--no-previews",
+    ])
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0][0] == "resume_federated_master"
+    cli_fc = calls[0][2]["federated_config"]
+    assert cli_fc.role == "master"
+    assert cli_fc.max_round_seconds == 60.0
+    assert cli_fc.sync_optimizer_state == "moments_only"
+    assert cli_fc.wire_dtype == "bfloat16"
+    assert cli_fc.stagger_offset == 25
+    assert cli_fc.token == "ENV_RESUMED_TOKEN"
+
+

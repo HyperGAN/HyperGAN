@@ -122,6 +122,7 @@ def schemas():
         'coordinator_epoch': {'type': ['string', 'integer', 'null']},
         'uri': {'type': ['string', 'null']},
         'tls_pin': {'type': ['string', 'null']},
+        'config': {'type': ['object', 'null']},
     })
     federated_worker = object_schema({
         'worker_id': {'type': ['string', 'integer']},

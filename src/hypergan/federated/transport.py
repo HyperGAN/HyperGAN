@@ -746,14 +746,23 @@ def unpack_payload(
 # ==============================================================================
 
 
-def _sendall_chunked(sock: socket.socket, data: bytes | bytearray | memoryview) -> None:
+def _sendall_chunked(
+    sock: socket.socket,
+    data: bytes | bytearray | memoryview,
+    *,
+    on_chunk_sent: Callable[[int], None] | None = None,
+) -> None:
     view = memoryview(data).cast("B") if len(data) else memoryview(b"")
     total = len(view)
     pos = 0
+    chunk_bytes = _IO_CHUNK_BYTES if on_chunk_sent is None else min(_IO_CHUNK_BYTES, 1024 * 1024)
     while pos < total:
-        end = min(pos + _IO_CHUNK_BYTES, total)
+        end = min(pos + chunk_bytes, total)
         sock.sendall(view[pos:end])
+        chunk_len = end - pos
         pos = end
+        if on_chunk_sent is not None:
+            on_chunk_sent(chunk_len)
 
 
 def _recv_exact_into(
@@ -790,6 +799,7 @@ def send_frame(
     blob: bytes | bytearray | memoryview = b"",
     *,
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+    on_chunk_sent: Callable[[int], None] | None = None,
 ) -> int:
     """Write a length-prefixed, SHA-256-authenticated binary frame to ``sock``.
 
@@ -834,10 +844,10 @@ def send_frame(
 
     try:
         sock.sendall(prefix)
-        _sendall_chunked(sock, header_bytes)
+        _sendall_chunked(sock, header_bytes, on_chunk_sent=on_chunk_sent)
         sock.sendall(blob_len_bytes)
         if blob_len:
-            _sendall_chunked(sock, blob_view)
+            _sendall_chunked(sock, blob_view, on_chunk_sent=on_chunk_sent)
         sock.sendall(digest)
     except TimeoutError as exc:
         raise TransportError("Socket timed out while sending frame") from exc
@@ -974,6 +984,7 @@ class WorkerRecord:
     bytes_in: int = 0
     bytes_out: int = 0
     disconnect_reason: str | None = None
+    active_rpc_count: int = 0
 
 
 @dataclass
@@ -1241,6 +1252,8 @@ class FederatedCoordinatorServer:
         tls_cert: str | None = None,
         tls_key: str | None = None,
         max_connections: int = 256,
+        max_concurrent_transfers: int = 4,
+        dead_socket_timeout: float | None = None,
         coordinator_epoch: str | None = None,
         next_worker_id: int = 1,
         worker_lease_seconds: float = 45.0,
@@ -1278,6 +1291,10 @@ class FederatedCoordinatorServer:
             raise ValueError("tls_cert and tls_key are required when tls == 'cert'")
         if max_connections < 1:
             raise ValueError("max_connections must be >= 1")
+        if max_concurrent_transfers < 1:
+            raise ValueError("max_concurrent_transfers must be >= 1")
+        if dead_socket_timeout is not None and dead_socket_timeout <= 0:
+            raise ValueError("dead_socket_timeout must be positive")
         if next_worker_id < 1:
             raise ValueError("next_worker_id must be >= 1")
         if worker_lease_seconds <= 0:
@@ -1303,6 +1320,14 @@ class FederatedCoordinatorServer:
             float(socket_timeout) if socket_timeout is not None else min(self._sync_timeout, 60.0)
         )
         self._max_connections = int(max_connections)
+        self._max_concurrent_transfers = int(max_concurrent_transfers)
+        self._transfer_sem = threading.BoundedSemaphore(self._max_concurrent_transfers)
+        self._active_transfers: int = 0
+        self._dead_socket_timeout: float = (
+            float(dead_socket_timeout)
+            if dead_socket_timeout is not None
+            else max(300.0, float(sync_timeout), float(worker_lease_seconds) * 2.0)
+        )
 
         self._tls_mode = str(tls)
         self._tls_cert_path: str | None = str(tls_cert) if tls_cert else None
@@ -1624,6 +1649,15 @@ class FederatedCoordinatorServer:
         with self._cond:
             return self._rejected_connections
 
+    @property
+    def max_concurrent_transfers(self) -> int:
+        return self._max_concurrent_transfers
+
+    @property
+    def active_transfers(self) -> int:
+        with self._cond:
+            return self._active_transfers
+
     def status_snapshot(self) -> dict[str, Any]:
         """Return a lightweight JSON-serializable summary of coordinator telemetry."""
         with self._cond:
@@ -1650,6 +1684,8 @@ class FederatedCoordinatorServer:
                 "bytes_out": self._bytes_out,
                 "active_connections": self.active_connections,
                 "max_connections": self._max_connections,
+                "active_transfers": self._active_transfers,
+                "max_concurrent_transfers": self._max_concurrent_transfers,
                 "rejected_connections": self._rejected_connections,
                 "tls_enabled": self._ssl_context is not None,
             }
@@ -1778,6 +1814,12 @@ class FederatedCoordinatorServer:
                 if not rec.active:
                     continue
                 silent_s = max(0.0, ts - rec.last_seen)
+                if rec.active_rpc_count > 0 and silent_s < self._dead_socket_timeout:
+                    # Worker has an active in-flight RPC/transfer (e.g. downloading a large
+                    # REGISTER/POLL_WARMUP/SYNC snapshot or waiting for a transfer slot).
+                    # Never mark stale or dropped during live RPCs unless silent past the
+                    # generous dead-socket cap.
+                    continue
                 if rec.lease_deadline > 0.0 and ts >= rec.lease_deadline:
                     rec.active = False
                     rec.state = "dropped"
@@ -1791,6 +1833,8 @@ class FederatedCoordinatorServer:
                             "worker_id": wid,
                             "session_id": rec.session_id,
                             "label": rec.label,
+                            "gpu_name": rec.gpu_name,
+                            "gpu_count": rec.gpu_count,
                             "reason": "lease_expired",
                             "silent_seconds": silent_s,
                         }
@@ -1804,6 +1848,8 @@ class FederatedCoordinatorServer:
                             "worker_id": wid,
                             "session_id": rec.session_id,
                             "label": rec.label,
+                            "gpu_name": rec.gpu_name,
+                            "gpu_count": rec.gpu_count,
                             "silent_seconds": silent_s,
                         }
                     )
@@ -1871,6 +1917,8 @@ class FederatedCoordinatorServer:
                 "worker_id": wid,
                 "session_id": rec.session_id,
                 "label": rec.label,
+                "gpu_name": rec.gpu_name,
+                "gpu_count": rec.gpu_count,
                 "reason": str(reason),
             }
 
@@ -2013,6 +2061,8 @@ class FederatedCoordinatorServer:
                     "worker_id": rec.worker_id,
                     "session_id": rec.session_id,
                     "label": rec.label,
+                    "gpu_name": rec.gpu_name,
+                    "gpu_count": rec.gpu_count,
                     "reason": reason,
                 }
 
@@ -2095,6 +2145,48 @@ class FederatedCoordinatorServer:
             return False
         return hmac.compare_digest(provided.encode("utf-8"), self._token_bytes)
 
+    def _end_worker_rpc(self, worker_id: int) -> None:
+        with self._cond:
+            rec = self._workers.get(worker_id)
+            if rec is not None:
+                rec.active_rpc_count = max(0, rec.active_rpc_count - 1)
+
+    def _touch_worker_lease(self, worker_id: int) -> None:
+        with self._cond:
+            rec = self._workers.get(worker_id)
+            if rec is not None:
+                now = time.time()
+                rec.last_seen = now
+                if rec.active:
+                    rec.lease_deadline = now + self._worker_lease_seconds
+                    if rec.state == "stale":
+                        rec.state = "warmup" if self._phase == "warmup" else "training"
+
+    def _acquire_transfer_slot(self) -> bool:
+        while not self._stop_event.is_set():
+            if self._transfer_sem.acquire(timeout=0.25):
+                return True
+        return False
+
+    def _send_heavy_reply(
+        self,
+        sock: socket.socket,
+        header: dict[str, Any],
+        blob: bytes | bytearray | memoryview = b"",
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
+        if not self._acquire_transfer_slot():
+            return False
+        with self._cond:
+            self._active_transfers += 1
+        try:
+            return self._send_reply(sock, header, blob, worker_id=worker_id)
+        finally:
+            with self._cond:
+                self._active_transfers = max(0, self._active_transfers - 1)
+            self._transfer_sem.release()
+
     def _send_reply(
         self,
         sock: socket.socket,
@@ -2103,21 +2195,44 @@ class FederatedCoordinatorServer:
         *,
         worker_id: int | None = None,
     ) -> bool:
+        if worker_id is not None:
+            self._touch_worker_lease(worker_id)
+
+        last_touch = time.monotonic()
+
+        def _on_chunk(_nbytes: int) -> None:
+            nonlocal last_touch
+            if worker_id is None:
+                return
+            now_mono = time.monotonic()
+            if now_mono - last_touch >= 0.5:
+                last_touch = now_mono
+                self._touch_worker_lease(worker_id)
+
+        chunk_cb = _on_chunk if (worker_id is not None and len(blob) > 0) else None
         try:
             bytes_out = send_frame(
                 sock,
                 header,
                 blob,
                 max_payload_bytes=self._max_payload_bytes,
+                on_chunk_sent=chunk_cb,
             )
         except (OSError, TransportError):
             return False
+
         with self._cond:
+            now = time.time()
             self._bytes_out += bytes_out
             if worker_id is not None:
                 rec = self._workers.get(worker_id)
                 if rec is not None:
                     rec.bytes_out += bytes_out
+                    rec.last_seen = now
+                    if rec.active:
+                        rec.lease_deadline = now + self._worker_lease_seconds
+                        if rec.state == "stale":
+                            rec.state = "warmup" if self._phase == "warmup" else "training"
         return True
 
     def _dispatch_rpc(
@@ -2415,6 +2530,7 @@ class FederatedCoordinatorServer:
                     state="warmup" if self._phase == "warmup" else "training",
                     lease_deadline=now + self._worker_lease_seconds,
                     bytes_in=bytes_in,
+                    active_rpc_count=1,
                 )
                 self._workers[worker_id] = rec
                 assigned_wid = worker_id
@@ -2461,15 +2577,24 @@ class FederatedCoordinatorServer:
         if early_reply is not None:
             return self._send_reply(sock, early_reply)
 
-        if reg_event is not None:
-            self._emit_swarm_event(reg_event)
+        try:
+            if reg_event is not None:
+                self._emit_swarm_event(reg_event)
 
-        if should_send_state is not None:
-            packed_meta, blob_view = should_send_state
-            reply["payload"] = packed_meta["payload"]
-            reply["tensors"] = packed_meta["tensors"]
-            return self._send_reply(sock, reply, blob_view, worker_id=assigned_wid)
-        return self._send_reply(sock, reply, worker_id=assigned_wid)
+            if should_send_state is not None:
+                packed_meta, blob_view = should_send_state
+                reply["payload"] = packed_meta["payload"]
+                reply["tensors"] = packed_meta["tensors"]
+                return self._send_heavy_reply(
+                    sock,
+                    reply,
+                    blob_view,
+                    worker_id=assigned_wid,
+                )
+            return self._send_reply(sock, reply, worker_id=assigned_wid)
+        finally:
+            if assigned_wid is not None:
+                self._end_worker_rpc(assigned_wid)
 
     def _handle_heartbeat(
         self,
@@ -2602,88 +2727,100 @@ class FederatedCoordinatorServer:
         early_wid: int | None = None
         should_send_state: tuple[dict[str, Any], memoryview] | None = None
         reply: dict[str, Any] = {}
+        tracked_wid: int | None = None
 
-        with self._cond:
-            if req_epoch is not None and not hmac.compare_digest(
-                str(req_epoch).encode("utf-8"),
-                self._coordinator_epoch.encode("utf-8"),
-            ):
-                early_reply = {
-                    "status": "re_register_required",
-                    "reason": "coordinator_epoch_mismatch",
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "error": "Coordinator epoch mismatch; worker must re-register",
-                }
-            elif wid_int is not None:
-                rec = self._workers.get(wid_int)
-                if rec is not None and rec.state == "quarantined":
-                    early_reply = {
-                        "status": "quarantined",
-                        "phase": "stopped",
-                        "merge_status": "quarantined",
-                        "coordinator_epoch": self._coordinator_epoch,
-                        "error": rec.disconnect_reason or f"Worker {wid_int} is quarantined",
-                    }
-                    early_wid = wid_int
-                elif req_session is not None and (
-                    rec is None
-                    or not rec.active
-                    or (
-                        rec.session_id
-                        and not hmac.compare_digest(
-                            str(req_session).encode("utf-8"),
-                            rec.session_id.encode("utf-8"),
-                        )
-                    )
+        try:
+            with self._cond:
+                if req_epoch is not None and not hmac.compare_digest(
+                    str(req_epoch).encode("utf-8"),
+                    self._coordinator_epoch.encode("utf-8"),
                 ):
                     early_reply = {
                         "status": "re_register_required",
-                        "reason": "invalid_session" if rec is None else rec.state,
+                        "reason": "coordinator_epoch_mismatch",
                         "coordinator_epoch": self._coordinator_epoch,
-                        "error": f"Worker {wid_int} session invalid; re-registration required",
+                        "error": "Coordinator epoch mismatch; worker must re-register",
                     }
-                elif rec is not None and rec.active:
-                    now = time.time()
-                    rec.last_seen = now
-                    rec.lease_deadline = now + self._worker_lease_seconds
-                    rec.bytes_in += bytes_in
-
-            if early_reply is None:
-                while self._phase == "warmup":
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._cond.wait(timeout=remaining)
-
-                if wid_int is not None:
+                elif wid_int is not None:
                     rec = self._workers.get(wid_int)
-                    if rec is not None and rec.active:
+                    if rec is not None and rec.state == "quarantined":
+                        early_reply = {
+                            "status": "quarantined",
+                            "phase": "stopped",
+                            "merge_status": "quarantined",
+                            "coordinator_epoch": self._coordinator_epoch,
+                            "error": rec.disconnect_reason or f"Worker {wid_int} is quarantined",
+                        }
+                        early_wid = wid_int
+                    elif req_session is not None and (
+                        rec is None
+                        or not rec.active
+                        or (
+                            rec.session_id
+                            and not hmac.compare_digest(
+                                str(req_session).encode("utf-8"),
+                                rec.session_id.encode("utf-8"),
+                            )
+                        )
+                    ):
+                        early_reply = {
+                            "status": "re_register_required",
+                            "reason": "invalid_session" if rec is None else rec.state,
+                            "coordinator_epoch": self._coordinator_epoch,
+                            "error": f"Worker {wid_int} session invalid; re-registration required",
+                        }
+                    elif rec is not None and rec.active:
                         now = time.time()
                         rec.last_seen = now
                         rec.lease_deadline = now + self._worker_lease_seconds
+                        rec.bytes_in += bytes_in
+                        rec.active_rpc_count += 1
+                        tracked_wid = wid_int
 
-                should_send_state = (
-                    self._latest_state_packed if self._phase == "active" else None
+                if early_reply is None:
+                    while self._phase == "warmup":
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._cond.wait(timeout=remaining)
+
+                    if wid_int is not None:
+                        rec = self._workers.get(wid_int)
+                        if rec is not None and rec.active:
+                            now = time.time()
+                            rec.last_seen = now
+                            rec.lease_deadline = now + self._worker_lease_seconds
+
+                    should_send_state = (
+                        self._latest_state_packed if self._phase == "active" else None
+                    )
+                    reply = {
+                        "status": "ok",
+                        "phase": self._phase,
+                        "master_version": self._master_version,
+                        "master_step": self._master_step,
+                        "effective_steps": self._effective_steps,
+                        "coordinator_epoch": self._coordinator_epoch,
+                        "has_state": should_send_state is not None,
+                    }
+
+            if early_reply is not None:
+                return self._send_reply(sock, early_reply, worker_id=early_wid)
+
+            if should_send_state is not None:
+                packed_meta, blob_view = should_send_state
+                reply["payload"] = packed_meta["payload"]
+                reply["tensors"] = packed_meta["tensors"]
+                return self._send_heavy_reply(
+                    sock,
+                    reply,
+                    blob_view,
+                    worker_id=wid_int,
                 )
-                reply = {
-                    "status": "ok",
-                    "phase": self._phase,
-                    "master_version": self._master_version,
-                    "master_step": self._master_step,
-                    "effective_steps": self._effective_steps,
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "has_state": should_send_state is not None,
-                }
-
-        if early_reply is not None:
-            return self._send_reply(sock, early_reply, worker_id=early_wid)
-
-        if should_send_state is not None:
-            packed_meta, blob_view = should_send_state
-            reply["payload"] = packed_meta["payload"]
-            reply["tensors"] = packed_meta["tensors"]
-            return self._send_reply(sock, reply, blob_view, worker_id=wid_int)
-        return self._send_reply(sock, reply, worker_id=wid_int)
+            return self._send_reply(sock, reply, worker_id=wid_int)
+        finally:
+            if tracked_wid is not None:
+                self._end_worker_rpc(tracked_wid)
 
     def _send_pending_sync_reply(
         self,
@@ -2732,7 +2869,19 @@ class FederatedCoordinatorServer:
                 reply_header["payload"] = packed_meta["payload"]
                 reply_header["tensors"] = packed_meta["tensors"]
 
-        return self._send_reply(sock, reply_header, reply_blob, worker_id=worker_id)
+        if reply_header.get("has_state"):
+            return self._send_heavy_reply(
+                sock,
+                reply_header,
+                reply_blob,
+                worker_id=worker_id,
+            )
+        return self._send_reply(
+            sock,
+            reply_header,
+            reply_blob,
+            worker_id=worker_id,
+        )
 
     def _handle_sync(
         self,
@@ -2780,19 +2929,155 @@ class FederatedCoordinatorServer:
         dup_state_packed: tuple[dict[str, Any], memoryview] | None = None
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
+        tracked_wid: int | None = None
 
-        with self._cond:
-            if req_epoch is not None and not hmac.compare_digest(
-                str(req_epoch).encode("utf-8"),
-                self._coordinator_epoch.encode("utf-8"),
-            ):
-                early_reply = {
-                    "status": "re_register_required",
-                    "reason": "coordinator_epoch_mismatch",
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "error": "Coordinator epoch mismatch; worker must re-register",
-                }
-            else:
+        try:
+            with self._cond:
+                if req_epoch is not None and not hmac.compare_digest(
+                    str(req_epoch).encode("utf-8"),
+                    self._coordinator_epoch.encode("utf-8"),
+                ):
+                    early_reply = {
+                        "status": "re_register_required",
+                        "reason": "coordinator_epoch_mismatch",
+                        "coordinator_epoch": self._coordinator_epoch,
+                        "error": "Coordinator epoch mismatch; worker must re-register",
+                    }
+                else:
+                    rec = self._workers.get(worker_id)
+                    if rec is not None and rec.state == "quarantined":
+                        early_reply = {
+                            "status": "quarantined",
+                            "phase": "stopped",
+                            "merge_status": "quarantined",
+                            "master_version": self._master_version,
+                            "master_step": self._master_step,
+                            "effective_steps": self._effective_steps,
+                            "coordinator_epoch": self._coordinator_epoch,
+                            "has_state": False,
+                            "error": rec.disconnect_reason or f"Worker {worker_id} is quarantined",
+                        }
+                        early_wid = worker_id
+
+                    # Idempotent retry fast-path for already-applied sync_id (checked before active check
+                    # so a retried final_flush whose first attempt succeeded still gets duplicate_applied).
+                    if early_reply is None and sync_id is not None and sync_id in self._applied_syncs:
+                        cached = self._applied_syncs[sync_id]
+                        cached_session = cached.get("session_id")
+                        session_ok = (
+                            req_session is None
+                            or cached_session is None
+                            or hmac.compare_digest(str(req_session).encode("utf-8"), str(cached_session).encode("utf-8"))
+                        )
+                        if session_ok and cached.get("worker_id") == worker_id:
+                            self._applied_syncs.move_to_end(sync_id)
+                            if rec is not None and rec.active:
+                                now = time.time()
+                                rec.last_seen = now
+                                rec.lease_deadline = now + self._worker_lease_seconds
+                                rec.bytes_in += bytes_in
+                            dup_state_packed = self._latest_state_packed if want_state else None
+                            dup_reply = {
+                                "status": "ok",
+                                "phase": self._phase,
+                                "merge_status": "duplicate_applied",
+                                "master_version": self._master_version,
+                                "master_step": self._master_step,
+                                "effective_steps": self._effective_steps,
+                                "coordinator_epoch": self._coordinator_epoch,
+                                "has_state": dup_state_packed is not None,
+                            }
+
+                    if early_reply is None and dup_reply is None:
+                        if req_session is not None and (
+                            rec is None
+                            or not rec.active
+                            or rec.state in ("dropped", "deregistered")
+                            or (
+                                rec.session_id
+                                and not hmac.compare_digest(
+                                    str(req_session).encode("utf-8"),
+                                    rec.session_id.encode("utf-8"),
+                                )
+                            )
+                        ):
+                            early_reply = {
+                                "status": "re_register_required",
+                                "reason": "invalid_session" if rec is None else rec.state,
+                                "coordinator_epoch": self._coordinator_epoch,
+                                "error": f"Worker {worker_id} session invalid or expired; re-registration required",
+                            }
+                        else:
+                            if rec is not None:
+                                now = time.time()
+                                rec.last_seen = now
+                                if rec.active:
+                                    rec.lease_deadline = now + self._worker_lease_seconds
+                                rec.bytes_in += bytes_in
+
+                            if sync_id is not None and sync_id in self._inflight_sync_ids:
+                                candidate = self._inflight_sync_ids[sync_id]
+                                if candidate.worker_id == worker_id and not candidate.abandoned:
+                                    existing_inflight = candidate
+
+                            if existing_inflight is None and self._phase in ("cooldown", "stopped"):
+                                early_reply = {
+                                    "status": "ok",
+                                    "phase": self._phase,
+                                    "merge_status": "phase_ended",
+                                    "master_version": self._master_version,
+                                    "master_step": self._master_step,
+                                    "effective_steps": self._effective_steps,
+                                    "coordinator_epoch": self._coordinator_epoch,
+                                    "has_state": False,
+                                }
+                                early_wid = worker_id
+
+                    if early_reply is None and rec is not None and rec.active:
+                        rec.active_rpc_count += 1
+                        tracked_wid = worker_id
+
+            if early_reply is not None:
+                return self._send_reply(sock, early_reply, worker_id=early_wid)
+
+            if dup_reply is not None:
+                if dup_state_packed is not None:
+                    packed_meta, blob_view = dup_state_packed
+                    dup_reply["payload"] = packed_meta["payload"]
+                    dup_reply["tensors"] = packed_meta["tensors"]
+                    return self._send_heavy_reply(
+                        sock,
+                        dup_reply,
+                        blob_view,
+                        worker_id=worker_id,
+                    )
+                return self._send_reply(sock, dup_reply, worker_id=worker_id)
+
+            if existing_inflight is not None:
+                signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
+                if not signaled or existing_inflight.abandoned:
+                    return self._send_reply(
+                        sock,
+                        {
+                            "status": "timeout",
+                            "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
+                        },
+                        worker_id=worker_id,
+                    )
+                return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
+
+            # Unpack tensors outside the coordinator condition lock so master never stalls.
+            try:
+                if "payload" in header:
+                    payload = unpack_payload(header["payload"], header.get("tensors", []), blob_buf)
+                else:
+                    payload = None
+            except TransportError as exc:
+                return self._send_reply(sock, {"status": "error", "error": str(exc)}, worker_id=worker_id)
+
+            pending: PendingSync | None = None
+            early_reply = None
+            with self._cond:
                 rec = self._workers.get(worker_id)
                 if rec is not None and rec.state == "quarantined":
                     early_reply = {
@@ -2806,239 +3091,122 @@ class FederatedCoordinatorServer:
                         "has_state": False,
                         "error": rec.disconnect_reason or f"Worker {worker_id} is quarantined",
                     }
-                    early_wid = worker_id
-
-                # Idempotent retry fast-path for already-applied sync_id (checked before active check
-                # so a retried final_flush whose first attempt succeeded still gets duplicate_applied).
-                if early_reply is None and sync_id is not None and sync_id in self._applied_syncs:
-                    cached = self._applied_syncs[sync_id]
-                    cached_session = cached.get("session_id")
-                    session_ok = (
-                        req_session is None
-                        or cached_session is None
-                        or hmac.compare_digest(str(req_session).encode("utf-8"), str(cached_session).encode("utf-8"))
+                elif sync_id is not None and sync_id in self._applied_syncs:
+                    self._applied_syncs.move_to_end(sync_id)
+                    dup_state_packed = self._latest_state_packed if want_state else None
+                    dup_reply = {
+                        "status": "ok",
+                        "phase": self._phase,
+                        "merge_status": "duplicate_applied",
+                        "master_version": self._master_version,
+                        "master_step": self._master_step,
+                        "effective_steps": self._effective_steps,
+                        "coordinator_epoch": self._coordinator_epoch,
+                        "has_state": dup_state_packed is not None,
+                    }
+                elif sync_id is not None and sync_id in self._inflight_sync_ids:
+                    candidate = self._inflight_sync_ids[sync_id]
+                    if candidate.worker_id == worker_id and not candidate.abandoned:
+                        existing_inflight = candidate
+                elif self._phase in ("cooldown", "stopped"):
+                    early_reply = {
+                        "status": "ok",
+                        "phase": self._phase,
+                        "merge_status": "phase_ended",
+                        "master_version": self._master_version,
+                        "master_step": self._master_step,
+                        "effective_steps": self._effective_steps,
+                        "coordinator_epoch": self._coordinator_epoch,
+                        "has_state": False,
+                    }
+                else:
+                    if rec is not None and rec.active:
+                        now = time.time()
+                        rec.last_seen = now
+                        rec.lease_deadline = now + self._worker_lease_seconds
+                        rec.state = "syncing"
+                    pending = PendingSync(
+                        worker_id=worker_id,
+                        base_version=base_version,
+                        local_steps=local_steps,
+                        payload_kind=payload_kind,
+                        payload=payload,
+                        bytes_in=bytes_in,
+                        enqueued_at=time.monotonic(),
+                        session_id=str(req_session) if req_session is not None else None,
+                        sync_id=sync_id,
+                        base_master_step=base_master_step,
+                        final_flush=final_flush,
+                        want_state=want_state,
+                        disconnect_reason=disconnect_reason,
+                        round_metrics=round_metrics,
                     )
-                    if session_ok and cached.get("worker_id") == worker_id:
-                        self._applied_syncs.move_to_end(sync_id)
-                        if rec is not None and rec.active:
-                            now = time.time()
-                            rec.last_seen = now
-                            rec.lease_deadline = now + self._worker_lease_seconds
-                            rec.bytes_in += bytes_in
-                        dup_state_packed = self._latest_state_packed if want_state else None
-                        dup_reply = {
-                            "status": "ok",
-                            "phase": self._phase,
-                            "merge_status": "duplicate_applied",
-                            "master_version": self._master_version,
-                            "master_step": self._master_step,
-                            "effective_steps": self._effective_steps,
-                            "coordinator_epoch": self._coordinator_epoch,
-                            "has_state": dup_state_packed is not None,
-                        }
+                    self._sync_queue.append(pending)
+                    self._inflight_syncs[id(pending)] = pending
+                    if sync_id is not None:
+                        self._inflight_sync_ids[sync_id] = pending
 
-                if early_reply is None and dup_reply is None:
-                    if req_session is not None and (
-                        rec is None
-                        or not rec.active
-                        or rec.state in ("dropped", "deregistered")
-                        or (
-                            rec.session_id
-                            and not hmac.compare_digest(
-                                str(req_session).encode("utf-8"),
-                                rec.session_id.encode("utf-8"),
-                            )
-                        )
-                    ):
-                        early_reply = {
-                            "status": "re_register_required",
-                            "reason": "invalid_session" if rec is None else rec.state,
-                            "coordinator_epoch": self._coordinator_epoch,
-                            "error": f"Worker {worker_id} session invalid or expired; re-registration required",
-                        }
-                    else:
-                        if rec is not None:
-                            now = time.time()
-                            rec.last_seen = now
-                            if rec.active:
-                                rec.lease_deadline = now + self._worker_lease_seconds
-                            rec.bytes_in += bytes_in
+            if early_reply is not None:
+                return self._send_reply(sock, early_reply, worker_id=worker_id)
 
-                        if sync_id is not None and sync_id in self._inflight_sync_ids:
-                            candidate = self._inflight_sync_ids[sync_id]
-                            if candidate.worker_id == worker_id and not candidate.abandoned:
-                                existing_inflight = candidate
+            if dup_reply is not None:
+                if dup_state_packed is not None:
+                    packed_meta, blob_view = dup_state_packed
+                    dup_reply["payload"] = packed_meta["payload"]
+                    dup_reply["tensors"] = packed_meta["tensors"]
+                    return self._send_heavy_reply(
+                        sock,
+                        dup_reply,
+                        blob_view,
+                        worker_id=worker_id,
+                    )
+                return self._send_reply(sock, dup_reply, worker_id=worker_id)
 
-                        if existing_inflight is None and self._phase in ("cooldown", "stopped"):
-                            early_reply = {
-                                "status": "ok",
-                                "phase": self._phase,
-                                "merge_status": "phase_ended",
-                                "master_version": self._master_version,
-                                "master_step": self._master_step,
-                                "effective_steps": self._effective_steps,
-                                "coordinator_epoch": self._coordinator_epoch,
-                                "has_state": False,
-                            }
-                            early_wid = worker_id
+            if existing_inflight is not None:
+                signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
+                if not signaled or existing_inflight.abandoned:
+                    return self._send_reply(
+                        sock,
+                        {
+                            "status": "timeout",
+                            "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
+                        },
+                        worker_id=worker_id,
+                    )
+                return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
 
-        if early_reply is not None:
-            return self._send_reply(sock, early_reply, worker_id=early_wid)
+            assert pending is not None
+            signaled = pending.reply_event.wait(timeout=self._sync_timeout)
+            if not signaled:
+                timed_out = False
+                with self._cond:
+                    if not pending.reply_event.is_set():
+                        pending.abandoned = True
+                        self._inflight_syncs.pop(id(pending), None)
+                        if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
+                            self._inflight_sync_ids.pop(pending.sync_id, None)
+                        try:
+                            self._sync_queue.remove(pending)
+                        except ValueError:
+                            pass
+                        rec = self._workers.get(worker_id)
+                        if rec is not None and rec.active and rec.state == "syncing":
+                            rec.state = "training"
+                        timed_out = True
+                if timed_out:
+                    return self._send_reply(
+                        sock,
+                        {
+                            "status": "timeout",
+                            "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
+                        },
+                        worker_id=worker_id,
+                    )
 
-        if dup_reply is not None:
-            if dup_state_packed is not None:
-                packed_meta, blob_view = dup_state_packed
-                dup_reply["payload"] = packed_meta["payload"]
-                dup_reply["tensors"] = packed_meta["tensors"]
-                return self._send_reply(sock, dup_reply, blob_view, worker_id=worker_id)
-            return self._send_reply(sock, dup_reply, worker_id=worker_id)
-
-        if existing_inflight is not None:
-            signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
-            if not signaled or existing_inflight.abandoned:
-                return self._send_reply(
-                    sock,
-                    {
-                        "status": "timeout",
-                        "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
-                    },
-                    worker_id=worker_id,
-                )
-            return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
-
-        # Unpack tensors outside the coordinator condition lock so master never stalls.
-        try:
-            if "payload" in header:
-                payload = unpack_payload(header["payload"], header.get("tensors", []), blob_buf)
-            else:
-                payload = None
-        except TransportError as exc:
-            return self._send_reply(sock, {"status": "error", "error": str(exc)}, worker_id=worker_id)
-
-        pending: PendingSync | None = None
-        early_reply = None
-        with self._cond:
-            rec = self._workers.get(worker_id)
-            if rec is not None and rec.state == "quarantined":
-                early_reply = {
-                    "status": "quarantined",
-                    "phase": "stopped",
-                    "merge_status": "quarantined",
-                    "master_version": self._master_version,
-                    "master_step": self._master_step,
-                    "effective_steps": self._effective_steps,
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "has_state": False,
-                    "error": rec.disconnect_reason or f"Worker {worker_id} is quarantined",
-                }
-            elif sync_id is not None and sync_id in self._applied_syncs:
-                self._applied_syncs.move_to_end(sync_id)
-                dup_state_packed = self._latest_state_packed if want_state else None
-                dup_reply = {
-                    "status": "ok",
-                    "phase": self._phase,
-                    "merge_status": "duplicate_applied",
-                    "master_version": self._master_version,
-                    "master_step": self._master_step,
-                    "effective_steps": self._effective_steps,
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "has_state": dup_state_packed is not None,
-                }
-            elif sync_id is not None and sync_id in self._inflight_sync_ids:
-                candidate = self._inflight_sync_ids[sync_id]
-                if candidate.worker_id == worker_id and not candidate.abandoned:
-                    existing_inflight = candidate
-            elif self._phase in ("cooldown", "stopped"):
-                early_reply = {
-                    "status": "ok",
-                    "phase": self._phase,
-                    "merge_status": "phase_ended",
-                    "master_version": self._master_version,
-                    "master_step": self._master_step,
-                    "effective_steps": self._effective_steps,
-                    "coordinator_epoch": self._coordinator_epoch,
-                    "has_state": False,
-                }
-            else:
-                if rec is not None and rec.active:
-                    now = time.time()
-                    rec.last_seen = now
-                    rec.lease_deadline = now + self._worker_lease_seconds
-                    rec.state = "syncing"
-                pending = PendingSync(
-                    worker_id=worker_id,
-                    base_version=base_version,
-                    local_steps=local_steps,
-                    payload_kind=payload_kind,
-                    payload=payload,
-                    bytes_in=bytes_in,
-                    enqueued_at=time.monotonic(),
-                    session_id=str(req_session) if req_session is not None else None,
-                    sync_id=sync_id,
-                    base_master_step=base_master_step,
-                    final_flush=final_flush,
-                    want_state=want_state,
-                    disconnect_reason=disconnect_reason,
-                    round_metrics=round_metrics,
-                )
-                self._sync_queue.append(pending)
-                self._inflight_syncs[id(pending)] = pending
-                if sync_id is not None:
-                    self._inflight_sync_ids[sync_id] = pending
-
-        if early_reply is not None:
-            return self._send_reply(sock, early_reply, worker_id=worker_id)
-
-        if dup_reply is not None:
-            if dup_state_packed is not None:
-                packed_meta, blob_view = dup_state_packed
-                dup_reply["payload"] = packed_meta["payload"]
-                dup_reply["tensors"] = packed_meta["tensors"]
-                return self._send_reply(sock, dup_reply, blob_view, worker_id=worker_id)
-            return self._send_reply(sock, dup_reply, worker_id=worker_id)
-
-        if existing_inflight is not None:
-            signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
-            if not signaled or existing_inflight.abandoned:
-                return self._send_reply(
-                    sock,
-                    {
-                        "status": "timeout",
-                        "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
-                    },
-                    worker_id=worker_id,
-                )
-            return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
-
-        assert pending is not None
-        signaled = pending.reply_event.wait(timeout=self._sync_timeout)
-        if not signaled:
-            timed_out = False
-            with self._cond:
-                if not pending.reply_event.is_set():
-                    pending.abandoned = True
-                    self._inflight_syncs.pop(id(pending), None)
-                    if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
-                        self._inflight_sync_ids.pop(pending.sync_id, None)
-                    try:
-                        self._sync_queue.remove(pending)
-                    except ValueError:
-                        pass
-                    rec = self._workers.get(worker_id)
-                    if rec is not None and rec.active and rec.state == "syncing":
-                        rec.state = "training"
-                    timed_out = True
-            if timed_out:
-                return self._send_reply(
-                    sock,
-                    {
-                        "status": "timeout",
-                        "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
-                    },
-                    worker_id=worker_id,
-                )
-
-        return self._send_pending_sync_reply(sock, worker_id, pending, want_state=want_state)
+            return self._send_pending_sync_reply(sock, worker_id, pending, want_state=want_state)
+        finally:
+            if tracked_wid is not None:
+                self._end_worker_rpc(tracked_wid)
 
     def _handle_deregister(
         self,
@@ -3077,6 +3245,8 @@ class FederatedCoordinatorServer:
                         "worker_id": wid_int,
                         "session_id": rec.session_id,
                         "label": rec.label,
+                        "gpu_name": rec.gpu_name,
+                        "gpu_count": rec.gpu_count,
                         "reason": reason,
                     }
 

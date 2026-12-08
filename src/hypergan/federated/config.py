@@ -40,6 +40,7 @@ FEDERATED_LAUNCH_KEYS: tuple[str, ...] = (
     "min_flush_steps",
     "max_snapshot_lag",
     "max_connections",
+    "max_concurrent_transfers",
     "label",
     "tls",
     "tls_cert",
@@ -111,6 +112,7 @@ class FederatedConfig:
     min_flush_steps: int = 5
     max_snapshot_lag: int = 25
     max_connections: int = 256
+    max_concurrent_transfers: int = 4
     label: str | None = None
     # Heterogeneity & outlier guards
     max_round_seconds: float = 0.0
@@ -170,6 +172,7 @@ class FederatedConfig:
             "min_flush_steps": self.min_flush_steps,
             "max_snapshot_lag": self.max_snapshot_lag,
             "max_connections": self.max_connections,
+            "max_concurrent_transfers": self.max_concurrent_transfers,
             "label": self.label,
             "max_round_seconds": self.max_round_seconds,
             "min_round_steps": self.min_round_steps,
@@ -192,6 +195,12 @@ class FederatedConfig:
         """Return only numerical/protocol fields, excluding FEDERATED_LAUNCH_KEYS."""
         launch = set(FEDERATED_LAUNCH_KEYS)
         return {key: value for key, value in self.to_dict().items() if key not in launch}
+
+    def non_secret_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict of all fields with secret bearer tokens omitted."""
+        data = self.to_dict()
+        data.pop("token", None)
+        return data
 
 
 FEDERATED_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(FederatedConfig))
@@ -629,6 +638,11 @@ def validate_federated_table(raw: dict) -> dict:
     max_connections = _check_int(
         raw.get("max_connections", _DEFAULT.max_connections), "federated.max_connections", minimum=1
     )
+    max_concurrent_transfers = _check_int(
+        raw.get("max_concurrent_transfers", _DEFAULT.max_concurrent_transfers),
+        "federated.max_concurrent_transfers",
+        minimum=1,
+    )
 
     label_raw = raw.get("label", None)
     if label_raw is None:
@@ -760,6 +774,7 @@ def validate_federated_table(raw: dict) -> dict:
         "min_flush_steps": min_flush_steps,
         "max_snapshot_lag": max_snapshot_lag,
         "max_connections": max_connections,
+        "max_concurrent_transfers": max_concurrent_transfers,
         "label": label,
         "max_round_seconds": max_round_seconds,
         "min_round_steps": min_round_steps,
@@ -870,6 +885,7 @@ def resolve_federated_config(
         min_flush_steps=validated["min_flush_steps"],
         max_snapshot_lag=validated["max_snapshot_lag"],
         max_connections=validated["max_connections"],
+        max_concurrent_transfers=validated["max_concurrent_transfers"],
         label=validated["label"],
         max_round_seconds=validated["max_round_seconds"],
         min_round_steps=validated["min_round_steps"],
@@ -887,6 +903,21 @@ def resolve_federated_config(
         tls_key=validated["tls_key"],
         tls_pin=validated["tls_pin"],
     )
+
+
+def sanitize_saved_federated_config(raw: Any) -> dict[str, Any] | None:
+    """Filter a persisted federated config mapping to known non-secret FederatedConfig fields."""
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {
+        k: v
+        for k, v in raw.items()
+        if k in _FEDERATED_FIELD_SET and k != "token"
+    }
+    if not cleaned:
+        return None
+    cleaned.setdefault("role", "master")
+    return cleaned
 
 
 __all__ = [
@@ -908,6 +939,7 @@ __all__ = [
     "FederatedConfig",
     "validate_federated_table",
     "resolve_federated_config",
+    "sanitize_saved_federated_config",
     "parse_island_spec",
     "register_federated_merge_rule_name",
     "registered_federated_merge_rule_names",

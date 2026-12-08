@@ -290,6 +290,7 @@ class FederatedMasterExecution:
             "worker_id": worker_id,
             "worker_label": worker_label,
             "gpu_name": gpu_name,
+            "gpu_count": gpu_count,
             "staleness": staleness,
             "local_steps": local_steps,
             "delta_norm": delta_norm,
@@ -322,6 +323,13 @@ class FederatedMasterExecution:
         label = ev.get("label")
         gpu_name = ev.get("gpu_name")
         gpu_count = ev.get("gpu_count")
+        if (gpu_name is None or gpu_count is None) and self._coordinator is not None and isinstance(wid, int):
+            w_rec = self._coordinator.workers.get(wid)
+            if w_rec is not None:
+                if gpu_name is None:
+                    gpu_name = w_rec.gpu_name
+                if gpu_count is None:
+                    gpu_count = w_rec.gpu_count
         reason = ev.get("reason")
         ts = ev.get("timestamp")
 
@@ -344,6 +352,8 @@ class FederatedMasterExecution:
                 "worker_dropped",
                 worker_id=wid,
                 worker_label=label,
+                gpu_name=gpu_name,
+                gpu_count=gpu_count,
                 reason=str(reason or "lease_expired"),
                 ts=ts,
             )
@@ -353,6 +363,8 @@ class FederatedMasterExecution:
                 "worker_deregistered",
                 worker_id=wid,
                 worker_label=label,
+                gpu_name=gpu_name,
+                gpu_count=gpu_count,
                 reason=str(reason or "deregistered"),
                 ts=ts,
             )
@@ -362,6 +374,8 @@ class FederatedMasterExecution:
                 "worker_quarantined",
                 worker_id=wid,
                 worker_label=label,
+                gpu_name=gpu_name,
+                gpu_count=gpu_count,
                 reason=str(reason or "quarantined"),
                 ts=ts,
             )
@@ -598,7 +612,7 @@ class FederatedMasterExecution:
             return master_wire
 
         if master_wire is None:
-            master_wire = master_state.to_wire_dict()
+            master_wire = master_state.to_wire_dict(wire_dtype=self._federated_config.wire_dtype)
         reply_wire = (
             self._strip_optimizers_wire(master_wire)
             if self._federated_config.sync_optimizer_state == "local"
@@ -690,7 +704,7 @@ class FederatedMasterExecution:
             self._last_delta_norm = float(outcome.delta_norm)
 
         eff_steps = master_step + self._federated_merged_steps
-        snapshot_wire = outcome.new_state.to_wire_dict()
+        snapshot_wire = outcome.new_state.to_wire_dict(wire_dtype=cfg.wire_dtype)
         self._coordinator.update_snapshot(self._master_version, master_step, eff_steps, snapshot_wire)
         reply_wire = (
             self._strip_optimizers_wire(snapshot_wire)
@@ -1005,6 +1019,7 @@ class FederatedMasterExecution:
             tls_cert=cfg.tls_cert,
             tls_key=cfg.tls_key,
             max_connections=cfg.max_connections,
+            max_concurrent_transfers=cfg.max_concurrent_transfers,
             next_worker_id=self._next_worker_id,
             worker_lease_seconds=cfg.worker_lease_seconds,
             heartbeat_interval=cfg.heartbeat_interval,
@@ -1030,7 +1045,7 @@ class FederatedMasterExecution:
                 self._master_version,
                 master_step,
                 effective_steps,
-                v0.to_wire_dict(),
+                v0.to_wire_dict(wire_dtype=cfg.wire_dtype),
             )
         elif self._phase in ("cooldown", "stopped"):
             self._coordinator.set_phase(self._phase)
@@ -1130,7 +1145,7 @@ class FederatedMasterExecution:
                             self._master_version,
                             master_step,
                             effective_steps,
-                            v0.to_wire_dict(),
+                            v0.to_wire_dict(wire_dtype=cfg.wire_dtype),
                         )
         elif self._phase == "active":
             self._drain_and_merge(master_step)
@@ -1143,7 +1158,7 @@ class FederatedMasterExecution:
                         self._master_version,
                         master_step,
                         effective_steps,
-                        fresh_snap.to_wire_dict(),
+                        fresh_snap.to_wire_dict(wire_dtype=cfg.wire_dtype),
                     )
             progress = effective_steps if cfg.stop_on == "effective_steps" else master_step
             if progress >= self._target_steps - cfg.cooldown_steps:
@@ -1257,6 +1272,7 @@ class FederatedMasterExecution:
             "cooldown_remaining": int(self._cooldown_remaining),
             "merge_rule": self._merge_rule.name,
             "has_outer_state": True,
+            "federated_config": self._federated_config.non_secret_dict(),
         }
         atomic_json(ckpt_path / "federated_state.json", fed_state)
         return ckpt_path
@@ -1318,6 +1334,7 @@ class FederatedMasterExecution:
             "coordinator_epoch": coordinator_epoch,
             "uri": uri,
             "tls_pin": tls_pin,
+            "config": self._federated_config.non_secret_dict(),
         }
 
     # --- Delegation of remaining Execution protocol & optional hooks ---
@@ -1508,7 +1525,7 @@ def resume_federated_master(
     checkpoint: Any = None,
     config_path: Any = None,
     *,
-    federated_config: FederatedConfig | Mapping[str, Any],
+    federated_config: FederatedConfig | Mapping[str, Any] | None = None,
     inner_profile: Any = None,
     service_policy: dict[str, Any] | None = None,
     checkpoint_every: int | None = None,
@@ -1525,11 +1542,29 @@ def resume_federated_master(
     allow_batch_size_change: bool = False,
     allow_dependency_change: bool = False,
 ) -> dict[str, Any]:
-    """Resume a federated Master run, preserving version, merged steps, and outer momentum."""
-    fed_cfg = _normalize_master_federated_config(federated_config)
+    """Resume a federated Master run, preserving version, merged steps, saved swarm config, and outer momentum."""
     run_path = Path(run_dir).resolve()
     manifest_path = run_path / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+
+    if isinstance(federated_config, FederatedConfig):
+        fed_cfg = _normalize_master_federated_config(federated_config)
+    else:
+        from ..execution import _load_saved_federated_config
+
+        saved_fed = _load_saved_federated_config(run_path, manifest, checkpoint=checkpoint)
+        overrides = dict(federated_config) if isinstance(federated_config, Mapping) else None
+        if saved_fed is not None:
+            resolved_fed = resolve_federated_config(saved_fed, cli_overrides=overrides)
+            if resolved_fed is None:
+                raise ValueError("Failed to resolve saved federated configuration for resume")
+            fed_cfg = _normalize_master_federated_config(resolved_fed)
+        elif federated_config is not None:
+            fed_cfg = _normalize_master_federated_config(federated_config)
+        else:
+            raise ValueError(
+                "federated_config is required when resuming a run without persisted federated configuration"
+            )
 
     if inner_profile is None:
         saved_exec = manifest.get("execution", {})

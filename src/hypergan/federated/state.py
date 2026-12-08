@@ -357,6 +357,76 @@ def _is_frozen_particle_prior(prior: nn.Module | None) -> bool:
     return False
 
 
+_WIRE_OPT_CAST_MIN_NUMEL: int = 64
+_PRESERVE_FP32_WIRE_KEYS: frozenset[str] = _POSITIVE_TENSOR_KEYS | _SIMPLEX_TENSOR_KEYS
+
+
+def _cast_tensor_for_wire(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    cpu_t = tensor.detach().to(device="cpu")
+    if not cpu_t.is_floating_point() or cpu_t.dtype == target_dtype:
+        return cpu_t.contiguous()
+    if target_dtype == torch.float16 and cpu_t.numel() > 0:
+        max_abs = float(cpu_t.abs().max().item())
+        if math.isfinite(max_abs) and max_abs > float(torch.finfo(torch.float16).max):
+            return cpu_t.contiguous()
+    return cpu_t.to(dtype=target_dtype).contiguous()
+
+
+def _cast_nested_moments_for_wire(
+    obj: Any,
+    target_dtype: torch.dtype,
+    *,
+    min_numel: int = _WIRE_OPT_CAST_MIN_NUMEL,
+    key: str | None = None,
+) -> Any:
+    if target_dtype == torch.float32:
+        return obj
+    if isinstance(obj, torch.Tensor):
+        if (
+            obj.is_floating_point()
+            and int(obj.numel()) >= min_numel
+            and (key is None or key not in _PRESERVE_FP32_WIRE_KEYS)
+        ):
+            return _cast_tensor_for_wire(obj, target_dtype)
+        return obj.detach().to(device="cpu").contiguous()
+    if isinstance(obj, dict):
+        return {
+            k: _cast_nested_moments_for_wire(
+                v,
+                target_dtype,
+                min_numel=min_numel,
+                key=k if isinstance(k, str) else None,
+            )
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key) for v in obj)
+    return obj
+
+
+def _upcast_nested_from_wire(obj: Any, wire_dtype_name: str) -> Any:
+    if wire_dtype_name not in ("bfloat16", "float16"):
+        return obj
+    wire_torch_dt = WIRE_DTYPE_MAP[wire_dtype_name]
+
+    def _walk(val: Any) -> Any:
+        if isinstance(val, torch.Tensor):
+            if val.dtype == wire_torch_dt:
+                return val.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            return val
+        if isinstance(val, dict):
+            return {k: _walk(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_walk(v) for v in val]
+        if isinstance(val, tuple):
+            return tuple(_walk(v) for v in val)
+        return val
+
+    return _walk(obj)
+
+
 def _resolve_wire_dtype(wire_dtype: str | torch.dtype) -> tuple[str, torch.dtype]:
     if isinstance(wire_dtype, torch.dtype):
         for name, dt in WIRE_DTYPE_MAP.items():
@@ -655,26 +725,69 @@ class TrainableState:
             stats=copy.deepcopy(self.stats),
         )
 
-    def to_wire_dict(self) -> dict[str, Any]:
+    def to_wire_dict(self, wire_dtype: str = "float32") -> dict[str, Any]:
+        wire_dtype_name, target_dtype = _resolve_wire_dtype(wire_dtype)
+        if target_dtype == torch.float32:
+            params_wire = self.params
+            ema_wire = self.ema_params
+            opts_wire = self.optimizers
+            pr_wire = self.prior_regularizer
+        else:
+            params_wire = {
+                k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                for k, v in self.params.items()
+            }
+            ema_wire = (
+                None
+                if self.ema_params is None
+                else {
+                    k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                    for k, v in self.ema_params.items()
+                }
+            )
+            opts_wire = (
+                None
+                if self.optimizers is None
+                else _cast_nested_moments_for_wire(self.optimizers, target_dtype)
+            )
+            pr_wire = (
+                None
+                if self.prior_regularizer is None
+                else _cast_nested_moments_for_wire(self.prior_regularizer, target_dtype)
+            )
         return {
             "kind": "trainable_state",
-            "params": self.params,
+            "wire_dtype": wire_dtype_name,
+            "params": params_wire,
             "buffers": self.buffers,
-            "ema_params": self.ema_params,
-            "optimizers": self.optimizers,
-            "prior_regularizer": self.prior_regularizer,
+            "ema_params": ema_wire,
+            "optimizers": opts_wire,
+            "prior_regularizer": pr_wire,
             "prior_touched_rows": self.prior_touched_rows,
             "stats": self.stats,
         }
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableState":
+        wire_dtype_name = str(data.get("wire_dtype", "float32"))
+        raw_params = dict(data["params"])
+        raw_ema = None if data.get("ema_params") is None else dict(data["ema_params"])
+        raw_opts = None if data.get("optimizers") is None else list(data["optimizers"])
+        raw_pr = data.get("prior_regularizer")
+        if wire_dtype_name in ("bfloat16", "float16"):
+            raw_params = _upcast_nested_from_wire(raw_params, wire_dtype_name)
+            if raw_ema is not None:
+                raw_ema = _upcast_nested_from_wire(raw_ema, wire_dtype_name)
+            if raw_opts is not None:
+                raw_opts = _upcast_nested_from_wire(raw_opts, wire_dtype_name)
+            if raw_pr is not None:
+                raw_pr = _upcast_nested_from_wire(raw_pr, wire_dtype_name)
         return cls(
-            params=dict(data["params"]),
+            params=raw_params,
             buffers=dict(data.get("buffers") or {}),
-            ema_params=None if data.get("ema_params") is None else dict(data["ema_params"]),
-            optimizers=None if data.get("optimizers") is None else list(data["optimizers"]),
-            prior_regularizer=data.get("prior_regularizer"),
+            ema_params=raw_ema,
+            optimizers=raw_opts,
+            prior_regularizer=raw_pr,
             prior_touched_rows=(
                 None if data.get("prior_touched_rows") is None else dict(data["prior_touched_rows"])
             ),
@@ -697,32 +810,67 @@ class TrainableDelta:
     stats: dict[str, Any] = field(default_factory=dict)
 
     def to_wire_dict(self) -> dict[str, Any]:
+        wire_dtype_name, target_dtype = _resolve_wire_dtype(self.wire_dtype)
+        if target_dtype == torch.float32:
+            ema_wire = self.ema_params
+            opts_wire = self.optimizers
+            pr_wire = self.prior_regularizer
+        else:
+            ema_wire = (
+                None
+                if self.ema_params is None
+                else {
+                    k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                    for k, v in self.ema_params.items()
+                }
+            )
+            opts_wire = (
+                None
+                if self.optimizers is None
+                else _cast_nested_moments_for_wire(self.optimizers, target_dtype)
+            )
+            pr_wire = (
+                None
+                if self.prior_regularizer is None
+                else _cast_nested_moments_for_wire(self.prior_regularizer, target_dtype)
+            )
         return {
             "kind": "trainable_delta",
             "delta_params": self.delta_params,
             "sparse_delta_params": {k: [idx, rows] for k, (idx, rows) in self.sparse_delta_params.items()},
             "buffers": self.buffers,
-            "ema_params": self.ema_params,
-            "optimizers": self.optimizers,
-            "prior_regularizer": self.prior_regularizer,
+            "ema_params": ema_wire,
+            "optimizers": opts_wire,
+            "prior_regularizer": pr_wire,
             "prior_touched_rows": self.prior_touched_rows,
-            "wire_dtype": self.wire_dtype,
+            "wire_dtype": wire_dtype_name,
             "stats": self.stats,
         }
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableDelta":
+        wire_dtype_name = str(data.get("wire_dtype", "float32"))
         raw_sparse = data.get("sparse_delta_params") or {}
         sparse = {k: (pair[0], pair[1]) for k, pair in raw_sparse.items()}
+        raw_ema = None if data.get("ema_params") is None else dict(data["ema_params"])
+        raw_opts = None if data.get("optimizers") is None else list(data["optimizers"])
+        raw_pr = data.get("prior_regularizer")
+        if wire_dtype_name in ("bfloat16", "float16"):
+            if raw_ema is not None:
+                raw_ema = _upcast_nested_from_wire(raw_ema, wire_dtype_name)
+            if raw_opts is not None:
+                raw_opts = _upcast_nested_from_wire(raw_opts, wire_dtype_name)
+            if raw_pr is not None:
+                raw_pr = _upcast_nested_from_wire(raw_pr, wire_dtype_name)
         return cls(
             delta_params=dict(data.get("delta_params") or {}),
             sparse_delta_params=sparse,
             buffers=dict(data.get("buffers") or {}),
-            ema_params=None if data.get("ema_params") is None else dict(data["ema_params"]),
-            optimizers=None if data.get("optimizers") is None else list(data["optimizers"]),
-            prior_regularizer=data.get("prior_regularizer"),
+            ema_params=raw_ema,
+            optimizers=raw_opts,
+            prior_regularizer=raw_pr,
             prior_touched_rows=dict(data.get("prior_touched_rows") or {}),
-            wire_dtype=str(data.get("wire_dtype", "float32")),
+            wire_dtype=wire_dtype_name,
             stats=dict(data.get("stats") or {}),
         )
 
@@ -936,12 +1084,36 @@ def compute_delta(
 
     ema_out: dict[str, torch.Tensor] | None = None
     if current.ema_params is not None:
-        ema_out = {
-            k: v.detach().to(device="cpu").contiguous().clone()
-            for k, v in current.ema_params.items()
-        }
+        if target_dtype == torch.float32:
+            ema_out = {
+                k: v.detach().to(device="cpu").contiguous().clone()
+                for k, v in current.ema_params.items()
+            }
+        else:
+            ema_out = {
+                k: _cast_tensor_for_wire(v, target_dtype).clone()
+                for k, v in current.ema_params.items()
+            }
         for t in ema_out.values():
             wire_bytes += _tensor_nbytes(t)
+
+    opts_out: list[dict[str, Any]] | None = None
+    if current.optimizers is not None:
+        opts_cloned = _to_cpu_clone(current.optimizers)
+        opts_out = (
+            _cast_nested_moments_for_wire(opts_cloned, target_dtype)
+            if target_dtype != torch.float32
+            else opts_cloned
+        )
+
+    pr_out: dict[str, Any] | None = None
+    if current.prior_regularizer is not None:
+        pr_cloned = _to_cpu_clone(current.prior_regularizer)
+        pr_out = (
+            _cast_nested_moments_for_wire(pr_cloned, target_dtype)
+            if target_dtype != torch.float32
+            else pr_cloned
+        )
 
     stats = {
         "trainable_param_count": int(current.stats.get("trainable_param_count", 0)),
@@ -957,8 +1129,8 @@ def compute_delta(
         sparse_delta_params=sparse_delta_params,
         buffers=changed_buffers,
         ema_params=ema_out,
-        optimizers=None if current.optimizers is None else _to_cpu_clone(current.optimizers),
-        prior_regularizer=None if current.prior_regularizer is None else _to_cpu_clone(current.prior_regularizer),
+        optimizers=opts_out,
+        prior_regularizer=pr_out,
         prior_touched_rows=prior_touched_rows,
         wire_dtype=wire_dtype_name,
         stats=stats,
@@ -1009,9 +1181,9 @@ def _blend_tensor(
 ) -> torch.Tensor:
     m_cpu = master_t.detach().to(device="cpu").contiguous()
     w_cpu = worker_t.detach().to(device="cpu").contiguous()
-    if m_cpu.shape != w_cpu.shape or m_cpu.dtype != w_cpu.dtype:
+    if m_cpu.shape != w_cpu.shape:
         return m_cpu.clone()
-    if not m_cpu.is_floating_point() or key == "step":
+    if not m_cpu.is_floating_point() or not w_cpu.is_floating_point() or key == "step":
         return m_cpu.clone()
 
     is_particle_tensor = (
@@ -1058,6 +1230,8 @@ def _adopt_worker_leaf(
     """Adopt an entry that exists in worker state but was not yet initialized on master."""
     if isinstance(worker_val, torch.Tensor):
         w_cpu = worker_val.detach().to(device="cpu").contiguous()
+        if w_cpu.dtype in (torch.bfloat16, torch.float16):
+            w_cpu = w_cpu.to(dtype=torch.float32)
         if (
             allow_row_mask
             and prior_num_particles is not None
@@ -1189,7 +1363,10 @@ def _merge_coherent_group(
         isinstance(m_anchor, torch.Tensor)
         and isinstance(w_anchor, torch.Tensor)
         and m_anchor.shape == w_anchor.shape
-        and m_anchor.dtype == w_anchor.dtype
+        and (
+            m_anchor.dtype == w_anchor.dtype
+            or (m_anchor.is_floating_point() and w_anchor.is_floating_point())
+        )
     )
     out[flag_key] = True
     if not shapes_ok:
@@ -1336,7 +1513,7 @@ def merge_nested_state(
                     isinstance(mc, torch.Tensor)
                     and isinstance(wc, torch.Tensor)
                     and mc.shape == wc.shape
-                    and mc.dtype == wc.dtype
+                    and (mc.dtype == wc.dtype or (mc.is_floating_point() and wc.is_floating_point()))
                 ):
                     return _to_cpu_clone(m_val)
 

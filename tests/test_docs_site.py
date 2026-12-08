@@ -144,10 +144,10 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_19_sections_and_166_fields(self):
+    def test_schema_introspects_19_sections_and_167_fields(self):
         schema = self.data["schema"]
         self.assertEqual(schema["total_sections"], 19)
-        self.assertEqual(schema["total_fields"], 166)
+        self.assertEqual(schema["total_fields"], 167)
         self.assertEqual(len(schema["top_level"]), 5)
         self.assertEqual(len(schema["sections"]), 14)
 
@@ -156,7 +156,7 @@ class IntrospectTests(unittest.TestCase):
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
         self.assertEqual(len(sec_map["losses"]["fields"]), 13)
-        self.assertEqual(len(sec_map["federated"]["fields"]), 53)
+        self.assertEqual(len(sec_map["federated"]["fields"]), 54)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")
         self.assertEqual(sec_map["federated"]["toml_header"], "[federated]")

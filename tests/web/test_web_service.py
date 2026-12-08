@@ -410,7 +410,12 @@ def test_future_evaluation_stream_registration(tmp_path):
                 'stream_id': source['stream_id'], 'stream_generation': evaluation_id,
                 'path': f'metrics/evaluations/{evaluation_id}/events.jsonl', 'role': 'measurement'})
             await service.discover()
-            assert (await subscriber.get()).startswith(b'event: stream_added')
+            while True:
+                event = await asyncio.wait_for(subscriber.get(), 3)
+                if event.startswith(b'event: heartbeat'):
+                    continue
+                assert event.startswith(b'event: stream_added'), event
+                break
             while True:
                 event = await asyncio.wait_for(subscriber.get(), 3)
                 if event.startswith(b'event: frame'):

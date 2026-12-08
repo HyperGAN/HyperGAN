@@ -2546,4 +2546,343 @@ def test_disconnect_drop_and_quarantine_events_include_gpu_metadata() -> None:
         assert len(quar_ev) == 1 and quar_ev[0]["gpu_name"] == "RTX 3090" and quar_ev[0]["gpu_count"] == 1
 
 
+# ==============================================================================
+# 12. Non-Terminal Phase "restarting" & Per-Version Pre-Packed Snapshot Cache
+# ==============================================================================
+
+
+def test_set_phase_restarting_wakes_waiters_and_stop_preserves_restarting() -> None:
+    server = FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="warmup",
+        poll_timeout=10.0,
+        sync_timeout=10.0,
+    ).start()
+    try:
+        uri = server.uri
+        client = FederatedClient(uri, sync_timeout=10.0)
+        r_poll = client.register("cfg", "frz")
+        r_drained = client.register("cfg", "frz")
+        r_queued = client.register("cfg", "frz")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fut_poll = pool.submit(
+                FederatedClient(uri, sync_timeout=10.0).wait_for_active,
+                r_poll.worker_id,
+                poll_interval=10.0,
+                session_id=r_poll.session_id,
+                coordinator_epoch=r_poll.coordinator_epoch,
+            )
+            fut_drained = pool.submit(
+                FederatedClient(uri, sync_timeout=10.0).sync,
+                r_drained.worker_id,
+                base_version=0,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"t": torch.tensor([1.0])},
+                sync_id="restart-drained-1",
+                session_id=r_drained.session_id,
+                coordinator_epoch=r_drained.coordinator_epoch,
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            drained = server.drain_pending()
+            assert len(drained) == 1
+
+            fut_queued = pool.submit(
+                FederatedClient(uri, sync_timeout=10.0).sync,
+                r_queued.worker_id,
+                base_version=0,
+                local_steps=5,
+                payload_kind="delta",
+                payload={"t": torch.tensor([2.0])},
+                sync_id="restart-queued-1",
+                session_id=r_queued.session_id,
+                coordinator_epoch=r_queued.coordinator_epoch,
+            )
+            deadline = time.monotonic() + 2.0
+            while server.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+
+            server.set_phase("restarting")
+
+            poll_resp = fut_poll.result(timeout=2.0)
+            drained_resp = fut_drained.result(timeout=2.0)
+            queued_resp = fut_queued.result(timeout=2.0)
+
+        assert poll_resp.phase == "restarting"
+        assert poll_resp.state_payload is None
+        assert drained_resp.phase == "restarting"
+        assert drained_resp.merge_status == "restarting"
+        assert drained_resp.state_payload is None
+        assert queued_resp.phase == "restarting"
+        assert queued_resp.merge_status == "restarting"
+        assert queued_resp.state_payload is None
+
+        # HEARTBEAT, REGISTER, and late SYNC during "restarting" all observe phase="restarting"
+        # and do not increment total_syncs or record applied sync_ids.
+        hb = client.heartbeat(
+            r_poll.worker_id,
+            session_id=r_poll.session_id,
+            coordinator_epoch=r_poll.coordinator_epoch,
+        )
+        assert hb["phase"] == "restarting"
+        late_reg = client.register("cfg", "frz")
+        assert late_reg.phase == "restarting"
+        assert late_reg.state_payload is None
+        late_sync = client.sync(
+            r_queued.worker_id,
+            base_version=0,
+            local_steps=5,
+            payload_kind="delta",
+            payload={"t": torch.tensor([3.0])},
+            sync_id="restart-late-1",
+            session_id=r_queued.session_id,
+            coordinator_epoch=r_queued.coordinator_epoch,
+        )
+        assert late_sync.phase == "restarting"
+        assert late_sync.merge_status == "restarting"
+        assert server.status_snapshot()["total_syncs"] == 0
+        assert "restart-drained-1" not in server._applied_syncs
+        assert "restart-queued-1" not in server._applied_syncs
+
+        # stop() without explicit phase MUST preserve phase="restarting" instead of clobbering to "stopped".
+        server.stop()
+        assert server.phase == "restarting"
+    finally:
+        if not server._stopped:
+            server.stop()
+
+    # Also verify server.stop(phase="restarting") wakes inflight workers directly with phase="restarting".
+    server2 = FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="active",
+        sync_timeout=10.0,
+    ).start()
+    try:
+        c2 = FederatedClient(server2.uri, sync_timeout=10.0)
+        w = c2.register("cfg", "frz")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                FederatedClient(server2.uri, sync_timeout=10.0).sync,
+                w.worker_id,
+                base_version=0,
+                local_steps=3,
+                payload_kind="delta",
+                payload={"t": torch.tensor([4.0])},
+                session_id=w.session_id,
+                coordinator_epoch=w.coordinator_epoch,
+            )
+            deadline = time.monotonic() + 2.0
+            while server2.queue_depth < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            server2.stop(phase="restarting")
+            resp = fut.result(timeout=2.0)
+        assert resp.phase == "restarting"
+        assert resp.merge_status == "restarting"
+        assert server2.phase == "restarting"
+    finally:
+        if not server2._stopped:
+            server2.stop()
+
+
+def test_coordinator_per_version_snapshot_cache_packs_once_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hypergan.federated.transport as transport_mod
+
+    pack_lock = threading.Lock()
+    pack_calls = 0
+    orig_pack_payload = transport_mod.pack_payload
+
+    def _counting_pack_payload(obj):
+        nonlocal pack_calls
+        # Only count snapshot-shaped dicts (ignore client-side SYNC delta uploads).
+        if isinstance(obj, dict) and obj.get("kind") == "trainable_state":
+            with pack_lock:
+                pack_calls += 1
+        return orig_pack_payload(obj)
+
+    monkeypatch.setattr(transport_mod, "pack_payload", _counting_pack_payload)
+
+    snap_v1 = {
+        "kind": "trainable_state",
+        "wire_dtype": "float32",
+        "params": {"graph.w": torch.arange(64, dtype=torch.float32).reshape(8, 8)},
+        "buffers": {},
+        "ema_params": None,
+        "optimizers": [{"state": {0: {"exp_avg": torch.ones(8, 8)}}}],
+        "prior_regularizer": {"row_n": torch.tensor([1.0, 2.0])},
+        "prior_touched_rows": None,
+        "stats": {"ver": 1},
+    }
+    snap_v2 = {
+        "kind": "trainable_state",
+        "wire_dtype": "float32",
+        "params": {"graph.w": torch.full((8, 8), 42.0, dtype=torch.float32)},
+        "buffers": {},
+        "ema_params": None,
+        "optimizers": [{"state": {0: {"exp_avg": torch.full((8, 8), 2.0)}}}],
+        "prior_regularizer": {"row_n": torch.tensor([3.0, 4.0])},
+        "prior_touched_rows": None,
+        "stats": {"ver": 2},
+    }
+
+    with FederatedCoordinatorServer(
+        "127.0.0.1",
+        0,
+        config_sha256="cfg",
+        frozen_sha256="frz",
+        initial_phase="warmup",
+        sync_timeout=10.0,
+    ) as server:
+        # 1. Lazy publish does zero packing on Master's thread.
+        server.publish_active(1, 10, 10, snap_v1, lazy=True)
+        assert pack_calls == 0
+        assert server.snapshot_pack_count == 0
+
+        # 2. 4 concurrent REGISTERs at master_version=1 pack ONCE and reuse read-only bytes.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reg_futs = [
+                pool.submit(FederatedClient(server.uri, sync_timeout=10.0).register, "cfg", "frz")
+                for _ in range(4)
+            ]
+            regs = [f.result(timeout=5.0) for f in reg_futs]
+
+        assert pack_calls == 1
+        assert server.snapshot_pack_count == 1
+        assert server.snapshot_cache_hits >= 3
+        cached_full = server._packed_snapshot_cache[(1, False)]
+        assert cached_full.blob.readonly is True
+        for r in regs:
+            assert r.master_version == 1
+            _assert_tensors_equal(r.state_payload["params"]["graph.w"], snap_v1["params"]["graph.w"])
+            _assert_tensors_equal(
+                r.state_payload["optimizers"][0]["state"][0]["exp_avg"],
+                snap_v1["optimizers"][0]["state"][0]["exp_avg"],
+            )
+
+        # 3. 3 concurrent SYNC replies at master_version=1 (strip_reply_optimizers=False) -> 0 extra packs!
+        def _run_sync(reg_resp: RegisterResponse, sid: str) -> SyncResponse:
+            return FederatedClient(server.uri, sync_timeout=10.0).sync(
+                reg_resp.worker_id,
+                base_version=1,
+                local_steps=4,
+                payload_kind="delta",
+                payload={"delta_params": {"graph.w": torch.zeros(8, 8)}},
+                sync_id=sid,
+                session_id=reg_resp.session_id,
+                coordinator_epoch=reg_resp.coordinator_epoch,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sync_futs = [pool.submit(_run_sync, regs[i], f"cache-full-{i}") for i in range(3)]
+            deadline = time.monotonic() + 3.0
+            while server.queue_depth < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            batch = server.drain_pending()
+            assert len(batch) == 3
+            for p in batch:
+                server.complete_sync(
+                    p,
+                    merge_status="merged",
+                    master_version=1,
+                    master_step=10,
+                    effective_steps=10,
+                    reply_state_payload=snap_v1,
+                    strip_reply_optimizers=False,
+                )
+            full_resps = [f.result(timeout=5.0) for f in sync_futs]
+
+        assert pack_calls == 1
+        assert server.snapshot_pack_count == 1
+        for resp in full_resps:
+            _assert_tensors_equal(resp.state_payload["params"]["graph.w"], snap_v1["params"]["graph.w"])
+            assert resp.state_payload["optimizers"] is not None
+
+        # 4. 3 concurrent SYNC replies at master_version=1 with strip_reply_optimizers=True -> packs ONCE for (1, True)!
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sync_futs = [pool.submit(_run_sync, regs[i], f"cache-strip-{i}") for i in range(3)]
+            deadline = time.monotonic() + 3.0
+            while server.queue_depth < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            batch = server.drain_pending()
+            assert len(batch) == 3
+            for p in batch:
+                server.complete_sync(
+                    p,
+                    merge_status="merged",
+                    master_version=1,
+                    master_step=10,
+                    effective_steps=10,
+                    reply_state_payload=snap_v1,
+                    strip_reply_optimizers=True,
+                )
+            strip_resps = [f.result(timeout=5.0) for f in sync_futs]
+
+        assert pack_calls == 2
+        assert server.snapshot_pack_count == 2
+        assert (1, True) in server._packed_snapshot_cache
+        assert server._packed_snapshot_cache[(1, True)].blob.readonly is True
+        for resp in strip_resps:
+            _assert_tensors_equal(resp.state_payload["params"]["graph.w"], snap_v1["params"]["graph.w"])
+            assert resp.state_payload["optimizers"] is None
+            assert resp.state_payload["prior_regularizer"] is None
+
+        # 5. Advancing master_version invalidates previous cache cleanly and packs v2 once!
+        server.update_snapshot(2, 20, 20, snap_v2, lazy=True)
+        assert len(server._packed_snapshot_cache) == 0
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            reg_v2_futs = [
+                pool.submit(FederatedClient(server.uri, sync_timeout=10.0).register, "cfg", "frz")
+                for _ in range(3)
+            ]
+            regs_v2 = [f.result(timeout=5.0) for f in reg_v2_futs]
+
+        assert pack_calls == 3
+        assert server.snapshot_pack_count == 3
+        assert (1, False) not in server._packed_snapshot_cache
+        assert (2, False) in server._packed_snapshot_cache
+        for r in regs_v2:
+            assert r.master_version == 2
+            _assert_tensors_equal(r.state_payload["params"]["graph.w"], snap_v2["params"]["graph.w"])
+
+    # 6. Verify bit-for-bit HGFD v1 wire compatibility between _PrepackedReplyHeader and plain send_frame!
+    snap_obj = transport_mod._pack_snapshot(snap_v1)
+    envelope = {"status": "ok", "phase": "active", "master_version": 1, "has_state": True}
+    plain_header = {
+        **envelope,
+        "payload": snap_obj.packed_meta["payload"],
+        "tensors": snap_obj.packed_meta["tensors"],
+    }
+    prepacked_header = transport_mod._build_prepacked_reply_header(envelope, snap_obj)
+
+    def _capture_wire(hdr, blob) -> bytes:
+        s1, s2 = socket.socketpair()
+        try:
+            send_frame(s1, hdr, blob)
+            s1.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                data = s2.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+        finally:
+            s1.close()
+            s2.close()
+
+    assert _capture_wire(prepacked_header, snap_obj.blob) == _capture_wire(plain_header, snap_obj.blob)
+
+
 

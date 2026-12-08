@@ -81,7 +81,7 @@ __all__ = [
 MAGIC: bytes = b"HGFD"
 PROTOCOL_VERSION: int = 1
 DEFAULT_MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
-VALID_PHASES: tuple[str, ...] = ("warmup", "active", "cooldown", "stopped")
+VALID_PHASES: tuple[str, ...] = ("warmup", "active", "cooldown", "restarting", "stopped")
 
 _PREFIX_STRUCT = struct.Struct(">4sHI")  # magic (4B), proto_ver (2B), header_len (4B)
 _BLOB_LEN_STRUCT = struct.Struct(">Q")  # blob_len (8B)
@@ -741,6 +741,68 @@ def unpack_payload(
     return _decode(header_payload)
 
 
+@dataclass(frozen=True)
+class _PackedSnapshot:
+    """Immutable pre-packed tensor payload and wire JSON fragment cached per snapshot version."""
+
+    packed_meta: dict[str, Any]
+    blob: memoryview
+    payload_tensors_json_suffix: bytes
+
+
+class _PrepackedReplyHeader(dict):
+    """Internal reply header carrying pre-encoded JSON suffix for 'payload' and 'tensors'."""
+
+    __slots__ = ("_prepacked_suffix",)
+
+    def __init__(self, envelope: dict[str, Any], prepacked_suffix: bytes) -> None:
+        super().__init__(envelope)
+        self._prepacked_suffix = prepacked_suffix
+
+
+def _strip_optimizers_payload(payload: Any) -> Any:
+    if isinstance(payload, dict):
+        stripped = dict(payload)
+        stripped["optimizers"] = None
+        stripped["prior_regularizer"] = None
+        return stripped
+    return payload
+
+
+def _pack_snapshot(obj: Any) -> _PackedSnapshot:
+    packed_meta, blob_view = pack_payload(obj)
+    ro_blob = blob_view.toreadonly()
+    try:
+        payload_json = json.dumps(
+            packed_meta["payload"],
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        tensors_json = json.dumps(
+            packed_meta["tensors"],
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise TransportError(f"Failed to serialize packed snapshot metadata to JSON: {exc}") from exc
+    suffix = b',"payload":' + payload_json + b',"tensors":' + tensors_json + b"}"
+    return _PackedSnapshot(
+        packed_meta=packed_meta,
+        blob=ro_blob,
+        payload_tensors_json_suffix=suffix,
+    )
+
+
+def _build_prepacked_reply_header(
+    reply: dict[str, Any],
+    snap: _PackedSnapshot,
+) -> _PrepackedReplyHeader:
+    envelope = {k: v for k, v in reply.items() if k not in ("payload", "tensors")}
+    return _PrepackedReplyHeader(envelope, snap.payload_tensors_json_suffix)
+
+
 # ==============================================================================
 # Binary Frame I/O
 # ==============================================================================
@@ -811,12 +873,24 @@ def send_frame(
         raise ValueError("max_payload_bytes must be positive")
 
     try:
-        header_bytes = json.dumps(
-            header,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+        if isinstance(header, _PrepackedReplyHeader) and header._prepacked_suffix:
+            envelope_bytes = json.dumps(
+                dict(header),
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            if envelope_bytes == b"{}":
+                header_bytes = b"{" + header._prepacked_suffix[1:]
+            else:
+                header_bytes = envelope_bytes[:-1] + header._prepacked_suffix
+        else:
+            header_bytes = json.dumps(
+                header,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise TransportError(f"Failed to serialize frame header to JSON: {exc}") from exc
 
@@ -1002,6 +1076,9 @@ class PendingSync:
     reply_header: dict[str, Any] | None = None
     reply_payload: Any = None
     _reply_packed: tuple[dict[str, Any], memoryview] | None = field(default=None, repr=False)
+    _reply_snapshot: _PackedSnapshot | None = field(default=None, repr=False)
+    _reply_snapshot_ref: tuple[int, int, bool] | None = field(default=None, repr=False)
+    _reply_strip_opt: bool = field(default=False, repr=False)
     session_id: str | None = None
     sync_id: str | None = None
     base_master_step: int = 0
@@ -1381,6 +1458,12 @@ class FederatedCoordinatorServer:
 
         self._latest_state_payload: Any = None
         self._latest_state_packed: tuple[dict[str, Any], memoryview] | None = None
+        self._snapshot_seq: int = 0
+        self._latest_state_version: int = 0
+        self._snapshot_pack_lock = threading.Lock()
+        self._packed_snapshot_cache: dict[tuple[int, bool], _PackedSnapshot] = {}
+        self._snapshot_pack_count: int = 0
+        self._snapshot_cache_hits: int = 0
 
         self._workers: dict[int, WorkerRecord] = {}
         self._next_worker_id: int = int(next_worker_id)
@@ -1501,10 +1584,15 @@ class FederatedCoordinatorServer:
             sweeper.start()
         return self
 
-    def stop(self, *, drain_timeout: float = 1.0) -> None:
-        """Transition to ``stopped``, wake all blocked workers cleanly, and shut down TCP/TLS."""
+    def stop(self, *, drain_timeout: float = 1.0, phase: str | None = None) -> None:
+        """Transition to ``stopped`` (or ``restarting``), wake blocked workers cleanly, and shut down TCP/TLS."""
         self._stop_event.set()
-        self.set_phase("stopped")
+        if phase is None:
+            with self._cond:
+                stop_phase = "restarting" if self._phase == "restarting" else "stopped"
+        else:
+            stop_phase = str(phase)
+        self.set_phase(stop_phase)
 
         # Give woken RPC handlers a brief bounded window to finish sending phase_ended frames.
         if drain_timeout > 0:
@@ -1658,6 +1746,16 @@ class FederatedCoordinatorServer:
         with self._cond:
             return self._active_transfers
 
+    @property
+    def snapshot_pack_count(self) -> int:
+        with self._cond:
+            return self._snapshot_pack_count
+
+    @property
+    def snapshot_cache_hits(self) -> int:
+        with self._cond:
+            return self._snapshot_cache_hits
+
     def status_snapshot(self) -> dict[str, Any]:
         """Return a lightweight JSON-serializable summary of coordinator telemetry."""
         with self._cond:
@@ -1687,6 +1785,8 @@ class FederatedCoordinatorServer:
                 "active_transfers": self._active_transfers,
                 "max_concurrent_transfers": self._max_concurrent_transfers,
                 "rejected_connections": self._rejected_connections,
+                "snapshot_pack_count": self._snapshot_pack_count,
+                "snapshot_cache_hits": self._snapshot_cache_hits,
                 "tls_enabled": self._ssl_context is not None,
             }
 
@@ -1757,15 +1857,88 @@ class FederatedCoordinatorServer:
             self._snapshot_refresh_requested = False
             return requested
 
+    def _capture_latest_snapshot_locked(
+        self,
+        *,
+        strip_opt: bool = False,
+    ) -> tuple[_PackedSnapshot | None, tuple[int, int, bool, Any] | None]:
+        """Capture cached snapshot entry or lazy-pack ref while holding ``self._cond``."""
+        if self._latest_state_payload is None:
+            return None, None
+        key = (self._latest_state_version, bool(strip_opt))
+        cached = self._packed_snapshot_cache.get(key)
+        if cached is not None:
+            return cached, None
+        return None, (
+            self._snapshot_seq,
+            self._latest_state_version,
+            bool(strip_opt),
+            self._latest_state_payload,
+        )
+
+    def _get_or_pack_snapshot(
+        self,
+        *,
+        seq: int,
+        version: int,
+        strip_opt: bool,
+        fallback_payload: Any,
+    ) -> _PackedSnapshot:
+        """Lazily pack and cache immutable snapshot bytes once per ``(version, strip_opt)``."""
+        cache_key = (int(version), bool(strip_opt))
+        with self._cond:
+            if self._snapshot_seq == seq:
+                cached = self._packed_snapshot_cache.get(cache_key)
+                if cached is not None:
+                    self._snapshot_cache_hits += 1
+                    return cached
+        with self._snapshot_pack_lock:
+            with self._cond:
+                if self._snapshot_seq == seq:
+                    cached = self._packed_snapshot_cache.get(cache_key)
+                    if cached is not None:
+                        self._snapshot_cache_hits += 1
+                        return cached
+            source = _strip_optimizers_payload(fallback_payload) if strip_opt else fallback_payload
+            packed = _pack_snapshot(source)
+            with self._cond:
+                self._snapshot_pack_count += 1
+                if self._snapshot_seq == seq:
+                    self._packed_snapshot_cache[cache_key] = packed
+                    if not strip_opt:
+                        self._latest_state_packed = (packed.packed_meta, packed.blob)
+            return packed
+
+    def _resolve_snapshot(
+        self,
+        cached: _PackedSnapshot | None,
+        ref: tuple[int, int, bool, Any] | None,
+    ) -> _PackedSnapshot | None:
+        if cached is not None:
+            with self._cond:
+                self._snapshot_cache_hits += 1
+            return cached
+        if ref is None:
+            return None
+        seq, version, strip_opt, payload = ref
+        return self._get_or_pack_snapshot(
+            seq=seq,
+            version=version,
+            strip_opt=strip_opt,
+            fallback_payload=payload,
+        )
+
     def publish_active(
         self,
         master_version: int,
         master_step: int,
         effective_steps: int,
         state_payload: Any,
+        *,
+        lazy: bool = False,
     ) -> None:
         """Flip phase to ``active``, cache snapshot, and immediately wake warmup waiters."""
-        packed = pack_payload(state_payload) if state_payload is not None else None
+        packed = _pack_snapshot(state_payload) if (state_payload is not None and not lazy) else None
         with self._cond:
             now = time.time()
             self._phase = "active"
@@ -1774,8 +1947,16 @@ class FederatedCoordinatorServer:
             self._effective_steps = int(effective_steps)
             self._snapshot_step = int(master_step)
             self._snapshot_refresh_requested = False
+            self._snapshot_seq += 1
+            self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
-            self._latest_state_packed = packed
+            self._packed_snapshot_cache.clear()
+            if packed is not None:
+                self._packed_snapshot_cache[(int(master_version), False)] = packed
+                self._latest_state_packed = (packed.packed_meta, packed.blob)
+                self._snapshot_pack_count += 1
+            else:
+                self._latest_state_packed = None
             for rec in self._workers.values():
                 if rec.active and rec.state == "warmup":
                     rec.state = "training"
@@ -1789,17 +1970,27 @@ class FederatedCoordinatorServer:
         master_step: int,
         effective_steps: int,
         state_payload: Any,
+        *,
+        lazy: bool = False,
     ) -> None:
         """Update cached trainable state snapshot for late-joining workers and wake waiters."""
-        packed = pack_payload(state_payload) if state_payload is not None else None
+        packed = _pack_snapshot(state_payload) if (state_payload is not None and not lazy) else None
         with self._cond:
             self._master_version = int(master_version)
             self._master_step = int(master_step)
             self._effective_steps = int(effective_steps)
             self._snapshot_step = int(master_step)
             self._snapshot_refresh_requested = False
+            self._snapshot_seq += 1
+            self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
-            self._latest_state_packed = packed
+            self._packed_snapshot_cache.clear()
+            if packed is not None:
+                self._packed_snapshot_cache[(int(master_version), False)] = packed
+                self._latest_state_packed = (packed.packed_meta, packed.blob)
+                self._snapshot_pack_count += 1
+            else:
+                self._latest_state_packed = None
             self._cond.notify_all()
 
     def sweep_expired_workers(self, now: float | None = None) -> list[int]:
@@ -1904,6 +2095,8 @@ class FederatedCoordinatorServer:
                         self._inflight_sync_ids.pop(pending.sync_id, None)
                     if not pending.reply_event.is_set():
                         pending._reply_packed = None
+                        pending._reply_snapshot = None
+                        pending._reply_snapshot_ref = None
                         pending.reply_payload = None
                         pending.reply_header = dict(quarantined_header)
                         pending.reply_event.set()
@@ -1999,9 +2192,11 @@ class FederatedCoordinatorServer:
         effective_steps: int,
         phase: str | None = None,
         reply_state_payload: Any = None,
+        strip_reply_optimizers: bool = False,
     ) -> None:
         """Populate ``pending``'s reply slot and wake its waiting worker handler thread."""
         deregister_event: dict[str, Any] | None = None
+        is_unmerged = str(merge_status) in ("phase_ended", "restarting")
         with self._cond:
             self._inflight_syncs.pop(id(pending), None)
             if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
@@ -2015,7 +2210,7 @@ class FederatedCoordinatorServer:
             now = time.time()
             rec = self._workers.get(pending.worker_id)
 
-            if pending.sync_id is not None and merge_status != "phase_ended":
+            if pending.sync_id is not None and not is_unmerged:
                 self._applied_syncs[pending.sync_id] = {
                     "worker_id": pending.worker_id,
                     "session_id": pending.session_id,
@@ -2029,7 +2224,7 @@ class FederatedCoordinatorServer:
                 while len(self._applied_syncs) > self._max_applied_syncs:
                     self._applied_syncs.popitem(last=False)
 
-            if merge_status != "phase_ended":
+            if not is_unmerged:
                 self._total_syncs += 1
                 if rec is not None:
                     rec.sync_count += 1
@@ -2067,15 +2262,24 @@ class FederatedCoordinatorServer:
                 }
 
             effective_reply_payload = reply_state_payload if pending.want_state else None
-            reused_packed: tuple[dict[str, Any], memoryview] | None = None
+            strip_flag = bool(strip_reply_optimizers)
+            reply_snap: _PackedSnapshot | None = None
+            reply_snap_ref: tuple[int, int, bool] | None = None
             if (
                 effective_reply_payload is not None
                 and effective_reply_payload is self._latest_state_payload
-                and self._latest_state_packed is not None
+                and int(master_version) == self._latest_state_version
             ):
-                reused_packed = self._latest_state_packed
+                cached_snap = self._packed_snapshot_cache.get((self._latest_state_version, strip_flag))
+                if cached_snap is not None:
+                    reply_snap = cached_snap
+                else:
+                    reply_snap_ref = (self._snapshot_seq, self._latest_state_version, strip_flag)
 
-            pending._reply_packed = reused_packed
+            pending._reply_packed = (reply_snap.packed_meta, reply_snap.blob) if reply_snap is not None else None
+            pending._reply_snapshot = reply_snap
+            pending._reply_snapshot_ref = reply_snap_ref
+            pending._reply_strip_opt = strip_flag
             pending.reply_payload = effective_reply_payload
             pending.reply_header = {
                 "status": "ok",
@@ -2098,11 +2302,12 @@ class FederatedCoordinatorServer:
             raise ValueError(f"Invalid phase {phase!r}; expected one of {VALID_PHASES}")
         with self._cond:
             self._phase = phase
-            if phase in ("cooldown", "stopped"):
+            if phase in ("cooldown", "restarting", "stopped"):
+                ended_merge_status = "restarting" if phase == "restarting" else "phase_ended"
                 ended_header = {
                     "status": "ok",
                     "phase": phase,
-                    "merge_status": "phase_ended",
+                    "merge_status": ended_merge_status,
                     "master_version": self._master_version,
                     "master_step": self._master_step,
                     "effective_steps": self._effective_steps,
@@ -2116,16 +2321,20 @@ class FederatedCoordinatorServer:
                         self._inflight_sync_ids.pop(pending.sync_id, None)
                     if not pending.reply_event.is_set():
                         pending._reply_packed = None
+                        pending._reply_snapshot = None
+                        pending._reply_snapshot_ref = None
                         pending.reply_payload = None
                         pending.reply_header = dict(ended_header)
                         pending.reply_event.set()
-                if phase == "stopped":
+                if phase in ("restarting", "stopped"):
                     # Wake any syncs already popped by drain_pending that were not completed.
                     for pending in list(self._inflight_syncs.values()):
                         if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
                             self._inflight_sync_ids.pop(pending.sync_id, None)
                         if not pending.reply_event.is_set():
                             pending._reply_packed = None
+                            pending._reply_snapshot = None
+                            pending._reply_snapshot_ref = None
                             pending.reply_payload = None
                             pending.reply_header = dict(ended_header)
                             pending.reply_event.set()
@@ -2320,7 +2529,8 @@ class FederatedCoordinatorServer:
 
         reg_event: dict[str, Any] | None = None
         assigned_wid: int | None = None
-        should_send_state: tuple[dict[str, Any], memoryview] | None = None
+        state_snap_cached: _PackedSnapshot | None = None
+        state_snap_ref: tuple[int, int, bool, Any] | None = None
         early_reply: dict[str, Any] | None = None
         reply: dict[str, Any] = {}
 
@@ -2541,9 +2751,9 @@ class FederatedCoordinatorServer:
                 stagger_slot = (worker_id - 1) if requested_id is not None else active_before
                 initial_stagger_steps = stagger_slot * stagger
 
-                should_send_state = (
-                    self._latest_state_packed if self._phase == "active" else None
-                )
+                if self._phase == "active":
+                    state_snap_cached, state_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                has_state = (state_snap_cached is not None) or (state_snap_ref is not None)
                 reply = {
                     "status": "ok",
                     "worker_id": worker_id,
@@ -2558,7 +2768,7 @@ class FederatedCoordinatorServer:
                     "worker_lease_seconds": self._worker_lease_seconds,
                     "swarm_policy": dict(self._swarm_policy) if self._swarm_policy is not None else None,
                     "initial_stagger_steps": initial_stagger_steps,
-                    "has_state": should_send_state is not None,
+                    "has_state": has_state,
                 }
                 reg_event = {
                     "event": "worker_registered",
@@ -2581,14 +2791,20 @@ class FederatedCoordinatorServer:
             if reg_event is not None:
                 self._emit_swarm_event(reg_event)
 
-            if should_send_state is not None:
-                packed_meta, blob_view = should_send_state
-                reply["payload"] = packed_meta["payload"]
-                reply["tensors"] = packed_meta["tensors"]
+            if state_snap_cached is not None or state_snap_ref is not None:
+                try:
+                    resolved_snap = self._resolve_snapshot(state_snap_cached, state_snap_ref)
+                except (TypeError, TransportError) as exc:
+                    return self._send_reply(
+                        sock,
+                        {"status": "error", "error": f"Failed to pack register snapshot: {exc}"},
+                        worker_id=assigned_wid,
+                    )
+                assert resolved_snap is not None
                 return self._send_heavy_reply(
                     sock,
-                    reply,
-                    blob_view,
+                    _build_prepacked_reply_header(reply, resolved_snap),
+                    resolved_snap.blob,
                     worker_id=assigned_wid,
                 )
             return self._send_reply(sock, reply, worker_id=assigned_wid)
@@ -2725,7 +2941,8 @@ class FederatedCoordinatorServer:
         wid_int = worker_id if type(worker_id) is int else None
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
-        should_send_state: tuple[dict[str, Any], memoryview] | None = None
+        poll_snap_cached: _PackedSnapshot | None = None
+        poll_snap_ref: tuple[int, int, bool, Any] | None = None
         reply: dict[str, Any] = {}
         tracked_wid: int | None = None
 
@@ -2791,9 +3008,9 @@ class FederatedCoordinatorServer:
                             rec.last_seen = now
                             rec.lease_deadline = now + self._worker_lease_seconds
 
-                    should_send_state = (
-                        self._latest_state_packed if self._phase == "active" else None
-                    )
+                    if self._phase == "active":
+                        poll_snap_cached, poll_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                    has_state = (poll_snap_cached is not None) or (poll_snap_ref is not None)
                     reply = {
                         "status": "ok",
                         "phase": self._phase,
@@ -2801,20 +3018,26 @@ class FederatedCoordinatorServer:
                         "master_step": self._master_step,
                         "effective_steps": self._effective_steps,
                         "coordinator_epoch": self._coordinator_epoch,
-                        "has_state": should_send_state is not None,
+                        "has_state": has_state,
                     }
 
             if early_reply is not None:
                 return self._send_reply(sock, early_reply, worker_id=early_wid)
 
-            if should_send_state is not None:
-                packed_meta, blob_view = should_send_state
-                reply["payload"] = packed_meta["payload"]
-                reply["tensors"] = packed_meta["tensors"]
+            if poll_snap_cached is not None or poll_snap_ref is not None:
+                try:
+                    resolved_snap = self._resolve_snapshot(poll_snap_cached, poll_snap_ref)
+                except (TypeError, TransportError) as exc:
+                    return self._send_reply(
+                        sock,
+                        {"status": "error", "error": f"Failed to pack warmup snapshot: {exc}"},
+                        worker_id=wid_int,
+                    )
+                assert resolved_snap is not None
                 return self._send_heavy_reply(
                     sock,
-                    reply,
-                    blob_view,
+                    _build_prepacked_reply_header(reply, resolved_snap),
+                    resolved_snap.blob,
                     worker_id=wid_int,
                 )
             return self._send_reply(sock, reply, worker_id=wid_int)
@@ -2839,35 +3062,89 @@ class FederatedCoordinatorServer:
             return self._send_reply(sock, reply_header, worker_id=worker_id)
 
         if reply_header.get("has_state"):
-            if pending._reply_packed is not None:
-                packed_meta, reply_blob = pending._reply_packed
-            else:
+            if pending._reply_snapshot is not None:
+                with self._cond:
+                    self._snapshot_cache_hits += 1
+                snap = pending._reply_snapshot
+                return self._send_heavy_reply(
+                    sock,
+                    _build_prepacked_reply_header(reply_header, snap),
+                    snap.blob,
+                    worker_id=worker_id,
+                )
+            if pending._reply_snapshot_ref is not None:
+                ref_seq, ref_ver, ref_strip = pending._reply_snapshot_ref
                 try:
-                    packed_meta, reply_blob = pack_payload(pending.reply_payload)
+                    snap = self._get_or_pack_snapshot(
+                        seq=ref_seq,
+                        version=ref_ver,
+                        strip_opt=ref_strip,
+                        fallback_payload=pending.reply_payload,
+                    )
                 except (TypeError, TransportError) as exc:
                     return self._send_reply(
                         sock,
                         {"status": "error", "error": f"Failed to pack sync reply payload: {exc}"},
                         worker_id=worker_id,
                     )
-            reply_header["payload"] = packed_meta["payload"]
-            reply_header["tensors"] = packed_meta["tensors"]
+                return self._send_heavy_reply(
+                    sock,
+                    _build_prepacked_reply_header(reply_header, snap),
+                    snap.blob,
+                    worker_id=worker_id,
+                )
+            if pending._reply_packed is not None:
+                packed_meta, reply_blob = pending._reply_packed
+                reply_header["payload"] = packed_meta["payload"]
+                reply_header["tensors"] = packed_meta["tensors"]
+            else:
+                source_payload = (
+                    _strip_optimizers_payload(pending.reply_payload)
+                    if pending._reply_strip_opt
+                    else pending.reply_payload
+                )
+                try:
+                    snap = _pack_snapshot(source_payload)
+                except (TypeError, TransportError) as exc:
+                    return self._send_reply(
+                        sock,
+                        {"status": "error", "error": f"Failed to pack sync reply payload: {exc}"},
+                        worker_id=worker_id,
+                    )
+                return self._send_heavy_reply(
+                    sock,
+                    _build_prepacked_reply_header(reply_header, snap),
+                    snap.blob,
+                    worker_id=worker_id,
+                )
         elif (
             not pending.want_state
             and reply_header.get("status") == "ok"
-            and reply_header.get("merge_status") != "phase_ended"
+            and reply_header.get("merge_status") not in ("phase_ended", "restarting")
         ):
             with self._cond:
-                latest_packed = self._latest_state_packed
-                if latest_packed is not None:
+                latest_cached, latest_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                if latest_cached is not None or latest_ref is not None:
                     reply_header["master_version"] = self._master_version
                     reply_header["master_step"] = self._master_step
                     reply_header["effective_steps"] = self._effective_steps
-            if latest_packed is not None:
-                packed_meta, reply_blob = latest_packed
+            if latest_cached is not None or latest_ref is not None:
+                try:
+                    snap = self._resolve_snapshot(latest_cached, latest_ref)
+                except (TypeError, TransportError) as exc:
+                    return self._send_reply(
+                        sock,
+                        {"status": "error", "error": f"Failed to pack sync reply snapshot: {exc}"},
+                        worker_id=worker_id,
+                    )
+                assert snap is not None
                 reply_header["has_state"] = True
-                reply_header["payload"] = packed_meta["payload"]
-                reply_header["tensors"] = packed_meta["tensors"]
+                return self._send_heavy_reply(
+                    sock,
+                    _build_prepacked_reply_header(reply_header, snap),
+                    snap.blob,
+                    worker_id=worker_id,
+                )
 
         if reply_header.get("has_state"):
             return self._send_heavy_reply(
@@ -2926,7 +3203,8 @@ class FederatedCoordinatorServer:
 
         existing_inflight: PendingSync | None = None
         dup_reply: dict[str, Any] | None = None
-        dup_state_packed: tuple[dict[str, Any], memoryview] | None = None
+        dup_snap_cached: _PackedSnapshot | None = None
+        dup_snap_ref: tuple[int, int, bool, Any] | None = None
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
         tracked_wid: int | None = None
@@ -2976,7 +3254,9 @@ class FederatedCoordinatorServer:
                                 rec.last_seen = now
                                 rec.lease_deadline = now + self._worker_lease_seconds
                                 rec.bytes_in += bytes_in
-                            dup_state_packed = self._latest_state_packed if want_state else None
+                            if want_state:
+                                dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                            dup_has_state = (dup_snap_cached is not None) or (dup_snap_ref is not None)
                             dup_reply = {
                                 "status": "ok",
                                 "phase": self._phase,
@@ -2985,7 +3265,7 @@ class FederatedCoordinatorServer:
                                 "master_step": self._master_step,
                                 "effective_steps": self._effective_steps,
                                 "coordinator_epoch": self._coordinator_epoch,
-                                "has_state": dup_state_packed is not None,
+                                "has_state": dup_has_state,
                             }
 
                     if early_reply is None and dup_reply is None:
@@ -3020,11 +3300,11 @@ class FederatedCoordinatorServer:
                                 if candidate.worker_id == worker_id and not candidate.abandoned:
                                     existing_inflight = candidate
 
-                            if existing_inflight is None and self._phase in ("cooldown", "stopped"):
+                            if existing_inflight is None and self._phase in ("cooldown", "restarting", "stopped"):
                                 early_reply = {
                                     "status": "ok",
                                     "phase": self._phase,
-                                    "merge_status": "phase_ended",
+                                    "merge_status": "restarting" if self._phase == "restarting" else "phase_ended",
                                     "master_version": self._master_version,
                                     "master_step": self._master_step,
                                     "effective_steps": self._effective_steps,
@@ -3041,14 +3321,20 @@ class FederatedCoordinatorServer:
                 return self._send_reply(sock, early_reply, worker_id=early_wid)
 
             if dup_reply is not None:
-                if dup_state_packed is not None:
-                    packed_meta, blob_view = dup_state_packed
-                    dup_reply["payload"] = packed_meta["payload"]
-                    dup_reply["tensors"] = packed_meta["tensors"]
+                if dup_snap_cached is not None or dup_snap_ref is not None:
+                    try:
+                        resolved_dup = self._resolve_snapshot(dup_snap_cached, dup_snap_ref)
+                    except (TypeError, TransportError) as exc:
+                        return self._send_reply(
+                            sock,
+                            {"status": "error", "error": f"Failed to pack duplicate sync snapshot: {exc}"},
+                            worker_id=worker_id,
+                        )
+                    assert resolved_dup is not None
                     return self._send_heavy_reply(
                         sock,
-                        dup_reply,
-                        blob_view,
+                        _build_prepacked_reply_header(dup_reply, resolved_dup),
+                        resolved_dup.blob,
                         worker_id=worker_id,
                     )
                 return self._send_reply(sock, dup_reply, worker_id=worker_id)
@@ -3093,7 +3379,9 @@ class FederatedCoordinatorServer:
                     }
                 elif sync_id is not None and sync_id in self._applied_syncs:
                     self._applied_syncs.move_to_end(sync_id)
-                    dup_state_packed = self._latest_state_packed if want_state else None
+                    if want_state:
+                        dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                    dup_has_state = (dup_snap_cached is not None) or (dup_snap_ref is not None)
                     dup_reply = {
                         "status": "ok",
                         "phase": self._phase,
@@ -3102,17 +3390,17 @@ class FederatedCoordinatorServer:
                         "master_step": self._master_step,
                         "effective_steps": self._effective_steps,
                         "coordinator_epoch": self._coordinator_epoch,
-                        "has_state": dup_state_packed is not None,
+                        "has_state": dup_has_state,
                     }
                 elif sync_id is not None and sync_id in self._inflight_sync_ids:
                     candidate = self._inflight_sync_ids[sync_id]
                     if candidate.worker_id == worker_id and not candidate.abandoned:
                         existing_inflight = candidate
-                elif self._phase in ("cooldown", "stopped"):
+                elif self._phase in ("cooldown", "restarting", "stopped"):
                     early_reply = {
                         "status": "ok",
                         "phase": self._phase,
-                        "merge_status": "phase_ended",
+                        "merge_status": "restarting" if self._phase == "restarting" else "phase_ended",
                         "master_version": self._master_version,
                         "master_step": self._master_step,
                         "effective_steps": self._effective_steps,
@@ -3150,14 +3438,20 @@ class FederatedCoordinatorServer:
                 return self._send_reply(sock, early_reply, worker_id=worker_id)
 
             if dup_reply is not None:
-                if dup_state_packed is not None:
-                    packed_meta, blob_view = dup_state_packed
-                    dup_reply["payload"] = packed_meta["payload"]
-                    dup_reply["tensors"] = packed_meta["tensors"]
+                if dup_snap_cached is not None or dup_snap_ref is not None:
+                    try:
+                        resolved_dup = self._resolve_snapshot(dup_snap_cached, dup_snap_ref)
+                    except (TypeError, TransportError) as exc:
+                        return self._send_reply(
+                            sock,
+                            {"status": "error", "error": f"Failed to pack duplicate sync snapshot: {exc}"},
+                            worker_id=worker_id,
+                        )
+                    assert resolved_dup is not None
                     return self._send_heavy_reply(
                         sock,
-                        dup_reply,
-                        blob_view,
+                        _build_prepacked_reply_header(dup_reply, resolved_dup),
+                        resolved_dup.blob,
                         worker_id=worker_id,
                     )
                 return self._send_reply(sock, dup_reply, worker_id=worker_id)

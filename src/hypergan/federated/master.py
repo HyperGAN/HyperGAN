@@ -613,11 +613,13 @@ class FederatedMasterExecution:
 
         if master_wire is None:
             master_wire = master_state.to_wire_dict(wire_dtype=self._federated_config.wire_dtype)
-        reply_wire = (
-            self._strip_optimizers_wire(master_wire)
-            if self._federated_config.sync_optimizer_state == "local"
-            else master_wire
-        )
+            self._coordinator.update_snapshot(
+                self._master_version,
+                master_step,
+                eff_steps,
+                master_wire,
+                lazy=True,
+            )
         status_reason = reason if reason.startswith("rejected") else f"rejected:{reason}"
         self._coordinator.complete_sync(
             pending,
@@ -625,7 +627,8 @@ class FederatedMasterExecution:
             master_version=self._master_version,
             master_step=master_step,
             effective_steps=eff_steps,
-            reply_state_payload=reply_wire,
+            reply_state_payload=master_wire,
+            strip_reply_optimizers=(self._federated_config.sync_optimizer_state == "local"),
         )
         self._write_federated_json(force=True)
         return master_wire
@@ -655,11 +658,12 @@ class FederatedMasterExecution:
             self._merge_rule._pending.clear()
         if self._coordinator is not None:
             eff_steps = master_step + self._federated_merged_steps
+            cancel_status = "restarting" if self._phase == "restarting" else "phase_ended"
             for pending in buffered:
                 if not pending.reply_event.is_set():
                     self._coordinator.complete_sync(
                         pending,
-                        merge_status="phase_ended",
+                        merge_status=cancel_status,
                         master_version=self._master_version,
                         master_step=master_step,
                         effective_steps=eff_steps,
@@ -705,12 +709,14 @@ class FederatedMasterExecution:
 
         eff_steps = master_step + self._federated_merged_steps
         snapshot_wire = outcome.new_state.to_wire_dict(wire_dtype=cfg.wire_dtype)
-        self._coordinator.update_snapshot(self._master_version, master_step, eff_steps, snapshot_wire)
-        reply_wire = (
-            self._strip_optimizers_wire(snapshot_wire)
-            if cfg.sync_optimizer_state == "local"
-            else snapshot_wire
+        self._coordinator.update_snapshot(
+            self._master_version,
+            master_step,
+            eff_steps,
+            snapshot_wire,
+            lazy=True,
         )
+        strip_reply_opt = cfg.sync_optimizer_state == "local"
 
         workers_map = self._coordinator.workers
         merged_pos = 0
@@ -753,7 +759,8 @@ class FederatedMasterExecution:
                     master_version=self._master_version,
                     master_step=master_step,
                     effective_steps=eff_steps,
-                    reply_state_payload=reply_wire,
+                    reply_state_payload=snapshot_wire,
+                    strip_reply_optimizers=strip_reply_opt,
                 )
                 continue
 
@@ -790,7 +797,8 @@ class FederatedMasterExecution:
                 master_version=self._master_version,
                 master_step=master_step,
                 effective_steps=eff_steps,
-                reply_state_payload=reply_wire,
+                reply_state_payload=snapshot_wire,
+                strip_reply_optimizers=strip_reply_opt,
             )
         return outcome.new_state, snapshot_wire
 
@@ -1046,6 +1054,7 @@ class FederatedMasterExecution:
                 master_step,
                 effective_steps,
                 v0.to_wire_dict(wire_dtype=cfg.wire_dtype),
+                lazy=True,
             )
         elif self._phase in ("cooldown", "stopped"):
             self._coordinator.set_phase(self._phase)
@@ -1146,6 +1155,7 @@ class FederatedMasterExecution:
                             master_step,
                             effective_steps,
                             v0.to_wire_dict(wire_dtype=cfg.wire_dtype),
+                            lazy=True,
                         )
         elif self._phase == "active":
             self._drain_and_merge(master_step)
@@ -1159,6 +1169,7 @@ class FederatedMasterExecution:
                         master_step,
                         effective_steps,
                         fresh_snap.to_wire_dict(wire_dtype=cfg.wire_dtype),
+                        lazy=True,
                     )
             progress = effective_steps if cfg.stop_on == "effective_steps" else master_step
             if progress >= self._target_steps - cfg.cooldown_steps:
@@ -1396,29 +1407,35 @@ class FederatedMasterExecution:
         self._closed = True
         coord_err: BaseException | None = None
         try:
-            self._phase = "stopped"
+            is_terminal = bool(self.training_complete or self._phase == "stopped")
+            shutdown_phase = "stopped" if is_terminal else "restarting"
+            self._phase = shutdown_phase
             self._flush_or_cancel_quorum_buffer(self._current_step(), flush_valid=False)
             if self._coordinator is not None:
                 try:
-                    self._coordinator.set_phase("stopped")
+                    self._coordinator.set_phase(shutdown_phase)
                     try:
                         self._write_federated_json(force=True)
                     except Exception:
                         pass
-                    # Brief bounded grace window so live workers finishing their final local steps
-                    # receive phase="stopped" cleanly instead of hitting connection refused.
-                    grace = min(1.5, float(self._federated_config.sync_timeout))
-                    grace_deadline = time.monotonic() + grace
-                    while time.monotonic() < grace_deadline:
-                        if self._coordinator.status_snapshot().get("active_workers", 0) <= 0:
-                            break
-                        time.sleep(0.02)
+                    # Brief bounded grace window on real training completion so live workers
+                    # finishing their final local steps receive phase="stopped" cleanly instead
+                    # of hitting connection refused. On non-terminal restart (SIGTERM/SIGINT),
+                    # in-flight RPCs receive phase="restarting" via set_phase + stop(drain_timeout)
+                    # and workers stay alive to reconnect after Master resumes.
+                    if is_terminal:
+                        grace = min(1.5, float(self._federated_config.sync_timeout))
+                        grace_deadline = time.monotonic() + grace
+                        while time.monotonic() < grace_deadline:
+                            if self._coordinator.status_snapshot().get("active_workers", 0) <= 0:
+                                break
+                            time.sleep(0.02)
                 finally:
                     try:
                         self._write_federated_json(force=True)
                     except Exception:
                         pass
-                    self._coordinator.stop()
+                    self._coordinator.stop(phase=shutdown_phase)
         except BaseException as exc:
             coord_err = exc
         finally:

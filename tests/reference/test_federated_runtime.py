@@ -1065,6 +1065,7 @@ def test_master_checkpoint_and_resume_continuity(tmp_path: Path) -> None:
                     "node_id": 1,
                     "sync_every_steps": 2,
                     "merge_rule": "delayed_nesterov",
+                    "reconnect_max_seconds": 0.0,
                 },
             },
             tmp_path,

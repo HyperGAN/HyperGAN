@@ -428,6 +428,59 @@ def _sleep_interruptible(seconds: float, stop_check: Any) -> bool:
         time.sleep(min(remaining, 0.05))
 
 
+def _van_der_corput_base2(n: int) -> float:
+    frac = 0.0
+    denom = 1.0
+    val = int(n)
+    while val > 0:
+        denom *= 2.0
+        if val & 1:
+            frac += 1.0 / denom
+        val >>= 1
+    return frac
+
+
+def _compute_round_max_seconds(
+    eff_max_round_s: float,
+    *,
+    round_idx: int,
+    initial_stagger: int,
+    eff_sync_every: int,
+    raw_stagger_steps: int = 0,
+    stagger_offset: int = 0,
+) -> float:
+    """Return the wall-clock duration cap for a worker round, desynchronizing round 0.
+
+    When ``eff_max_round_s > 0`` and ``eff_sync_every > 1``, round 0 shortens
+    its wall-clock budget by a deterministic worker-dependent phase shift
+    derived from ``initial_stagger / eff_sync_every`` (with low-discrepancy
+    subdivision when worker slots wrap past ``lcm(stagger_offset, eff_sync_every)``)
+    so co-launched time-capped workers permanently desynchronize their sync
+    phases from round 0 onward. Rounds ``round_idx > 0`` run the full
+    ``eff_max_round_s``.
+    """
+    max_s = float(eff_max_round_s)
+    if max_s <= 0.0:
+        return 0.0
+    if round_idx != 0 or eff_sync_every <= 1:
+        return max_s
+    eff_raw = int(raw_stagger_steps) if int(raw_stagger_steps) > 0 else int(initial_stagger)
+    base_mod = int(initial_stagger) % int(eff_sync_every)
+    stagger_frac = float(base_mod) / float(eff_sync_every)
+    if eff_raw > 0 and int(stagger_offset) > 0:
+        period_steps = math.lcm(int(stagger_offset), int(eff_sync_every))
+        cycle = eff_raw // period_steps
+        if cycle > 0:
+            slot_step = math.gcd(int(stagger_offset), int(eff_sync_every))
+            stagger_frac = (
+                float(base_mod) + _van_der_corput_base2(cycle) * float(slot_step)
+            ) / float(eff_sync_every)
+    if stagger_frac <= 0.0:
+        return max_s
+    min_floor = min(1.0, max_s * 0.1)
+    return max(min_floor, max_s * (1.0 - stagger_frac))
+
+
 class _WorkerHeartbeatThread:
     """Background daemon thread keeping the worker's coordinator lease alive."""
 
@@ -566,6 +619,8 @@ class _WorkerHeartbeatThread:
                     with self._lock:
                         if (self._session_id, self._coordinator_epoch) == (sid, epoch):
                             self._master_phase = phase
+                            if phase == "restarting":
+                                self.re_register_needed.set()
 
 
 class FederatedWorkerRunner:
@@ -847,11 +902,18 @@ class FederatedWorkerRunner:
                             exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
                             return None
 
+            def _reregister_budget() -> float:
+                return (
+                    float(cfg.reconnect_max_seconds)
+                    if cfg.reconnect_max_seconds > 0.0
+                    else float(cfg.connect_timeout)
+                )
+
             def _bootstrap_session(
                 *,
                 is_reregister: bool,
                 budget_seconds: float,
-            ) -> tuple[TrainableState, int, int, int, dict[str, Any]] | None:
+            ) -> tuple[TrainableState, int, int, int, int, dict[str, Any]] | None:
                 nonlocal worker_id, session_id, coordinator_epoch, bytes_sent, bytes_received
                 nonlocal exit_reason, eff_merge_rule, eff_payload_kind, hb_thread, stream_epoch
 
@@ -878,17 +940,46 @@ class FederatedWorkerRunner:
                                 return None
 
                 reg_deadline = time.monotonic() + max(0.05, float(budget_seconds))
+                saw_restarting = False
+                restart_attempt = 0
                 while True:
                     remaining_budget = max(0.05, reg_deadline - time.monotonic())
                     reg = _register_once(remaining_budget, raise_on_timeout=(not is_reregister))
                     if reg is None:
                         return None
 
+                    bytes_sent += int(reg.bytes_sent)
+                    bytes_received += int(reg.bytes_received)
+
+                    if reg.phase == "restarting":
+                        if cfg.reconnect_max_seconds <= 0.0:
+                            exit_reason = "master_restarting"
+                            return None
+                        if not saw_restarting:
+                            saw_restarting = True
+                            reg_deadline = max(
+                                reg_deadline,
+                                time.monotonic() + float(cfg.reconnect_max_seconds),
+                            )
+                        is_reregister = True
+                        rem_restart = reg_deadline - time.monotonic()
+                        if rem_restart <= 0.0:
+                            exit_reason = "master_restarting"
+                            return None
+                        cap = min(float(cfg.reconnect_max_backoff), 0.25 * (2 ** min(restart_attempt, 16)))
+                        restart_attempt += 1
+                        delay = min(rem_restart, max(min(0.05, cap), random.uniform(0.0, cap)))
+                        self._log(
+                            f"master restarting (register, attempt={restart_attempt}); retrying in {delay:.2f}s"
+                        )
+                        if _sleep_interruptible(delay, _should_stop):
+                            exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
+                            return None
+                        continue
+
                     worker_id = int(reg.worker_id)
                     session_id = str(reg.session_id)
                     coordinator_epoch = str(reg.coordinator_epoch)
-                    bytes_sent += int(reg.bytes_sent)
-                    bytes_received += int(reg.bytes_received)
                     adopted = self._adopt_swarm_policy(reg)
                     eff_merge_rule = adopted["merge_rule"]
                     eff_payload_kind = adopted["payload_kind"]
@@ -960,6 +1051,12 @@ class FederatedWorkerRunner:
                                 if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
                                     exit_reason = f"master_{hb_thread.master_phase}"
                                     return None
+                                if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                                    if hb_thread.master_phase == "restarting" and cfg.reconnect_max_seconds <= 0.0:
+                                        exit_reason = "master_restarting"
+                                        return None
+                                    need_rereg = True
+                                    break
                                 if cfg.reconnect_max_seconds <= 0.0 or time.monotonic() >= poll_reconnect_deadline:
                                     exit_reason = "master_disconnected"
                                     return None
@@ -979,6 +1076,17 @@ class FederatedWorkerRunner:
 
                             bytes_sent += int(active.bytes_sent)
                             bytes_received += int(active.bytes_received)
+                            if active.phase == "restarting":
+                                if cfg.reconnect_max_seconds <= 0.0:
+                                    exit_reason = "master_restarting"
+                                    return None
+                                self._log(
+                                    f"master restarting (poll_warmup); re-registering worker_id={worker_id} uri={cfg.master}"
+                                )
+                                if hb_thread is not None:
+                                    hb_thread.re_register_needed.set()
+                                need_rereg = True
+                                break
                             if active.phase != "active":
                                 if stop.reason:
                                     exit_reason = f"signal:{stop.reason}"
@@ -999,6 +1107,15 @@ class FederatedWorkerRunner:
                             break
 
                         if need_rereg:
+                            if (
+                                cfg.reconnect_max_seconds <= 0.0
+                                and hb_thread is not None
+                                and hb_thread.master_phase == "restarting"
+                            ):
+                                exit_reason = "master_restarting"
+                                return None
+                            is_reregister = True
+                            reg_deadline = time.monotonic() + _reregister_budget()
                             stream_epoch += 1
                             self._log(
                                 f"re-registering worker_id={worker_id} stream_epoch={stream_epoch} uri={cfg.master}"
@@ -1009,10 +1126,11 @@ class FederatedWorkerRunner:
                                     if hb_thread is not None
                                     else float(cfg.heartbeat_interval)
                                 )
+                                rem_budget = max(0.05, reg_deadline - time.monotonic())
                                 jitter_cap = min(
                                     2.0,
                                     0.25 * max(0.0, float(hb_ref)),
-                                    max(0.0, float(remaining_budget) * 0.25),
+                                    max(0.0, float(rem_budget) * 0.25),
                                 )
                                 if jitter_cap > 0.0:
                                     jitter_s = random.uniform(0.0, jitter_cap)
@@ -1036,10 +1154,9 @@ class FederatedWorkerRunner:
                     )
                     hb_thread.update_progress(state="training", local_step=total_local_steps)
                     eff_sync_every = adopted["sync_every_steps"]
-                    stagger_steps = (
-                        int(reg.initial_stagger_steps) % eff_sync_every if eff_sync_every > 1 else 0
-                    )
-                    return v0, base_ver, m_step, stagger_steps, adopted
+                    raw_stagger = max(0, int(reg.initial_stagger_steps))
+                    stagger_steps = raw_stagger % eff_sync_every if eff_sync_every > 1 else 0
+                    return v0, base_ver, m_step, stagger_steps, raw_stagger, adopted
 
             try:
                 island.start()
@@ -1051,7 +1168,7 @@ class FederatedWorkerRunner:
                     budget_seconds=float(cfg.connect_timeout),
                 )
                 if boot is not None:
-                    base_state, base_version, base_master_step, initial_stagger, adopted = boot
+                    base_state, base_version, base_master_step, initial_stagger, raw_initial_stagger, adopted = boot
                     round_idx = 0
                     round_seq = 0
 
@@ -1073,14 +1190,24 @@ class FederatedWorkerRunner:
                             break
 
                         if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                            if hb_thread.master_phase == "restarting" and cfg.reconnect_max_seconds <= 0.0:
+                                exit_reason = "master_restarting"
+                                break
                             re_register_count += 1
                             reboot = _bootstrap_session(
                                 is_reregister=True,
-                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
+                                budget_seconds=_reregister_budget(),
                             )
                             if reboot is None:
                                 break
-                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            (
+                                base_state,
+                                base_version,
+                                base_master_step,
+                                initial_stagger,
+                                raw_initial_stagger,
+                                adopted,
+                            ) = reboot
                             round_idx = 0
                             round_seq = 0
                             continue
@@ -1088,6 +1215,7 @@ class FederatedWorkerRunner:
                         eff_sync_every = int(adopted["sync_every_steps"])
                         eff_max_round_s = float(adopted["max_round_seconds"])
                         eff_min_round_steps = int(adopted["min_round_steps"])
+                        eff_stagger_offset = int(adopted["stagger_offset"])
                         eff_opt_sync = str(adopted["sync_optimizer_state"])
                         eff_ema_mode = str(adopted["ema_mode"])
                         eff_wire_dtype = str(adopted["wire_dtype"])
@@ -1098,6 +1226,14 @@ class FederatedWorkerRunner:
                             round_target = eff_sync_every + initial_stagger
                         else:
                             round_target = eff_sync_every
+                        round_max_seconds = _compute_round_max_seconds(
+                            eff_max_round_s,
+                            round_idx=round_idx,
+                            initial_stagger=initial_stagger,
+                            eff_sync_every=eff_sync_every,
+                            raw_stagger_steps=raw_initial_stagger,
+                            stagger_offset=eff_stagger_offset,
+                        )
                         if self.stop_after_steps is not None:
                             round_target = min(round_target, self.stop_after_steps - total_local_steps)
                         if round_target <= 0:
@@ -1181,8 +1317,8 @@ class FederatedWorkerRunner:
                                 )
 
                             if (
-                                eff_max_round_s > 0.0
-                                and elapsed_round >= eff_max_round_s
+                                round_max_seconds > 0.0
+                                and elapsed_round >= round_max_seconds
                                 and local_steps_done >= eff_min_round_steps
                             ):
                                 break
@@ -1194,15 +1330,26 @@ class FederatedWorkerRunner:
                             exit_reason = f"master_{hb_thread.master_phase}"
                             break
                         if hb_thread is not None and hb_thread.re_register_needed.is_set():
-                            # Session/epoch invalidated mid-round: discard obsolete local delta and re-register.
+                            if hb_thread.master_phase == "restarting" and cfg.reconnect_max_seconds <= 0.0:
+                                exit_reason = "master_restarting"
+                                break
+                            # Session/epoch invalidated or Master restarting mid-round:
+                            # discard obsolete local delta and re-register.
                             re_register_count += 1
                             reboot = _bootstrap_session(
                                 is_reregister=True,
-                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
+                                budget_seconds=_reregister_budget(),
                             )
                             if reboot is None:
                                 break
-                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            (
+                                base_state,
+                                base_version,
+                                base_master_step,
+                                initial_stagger,
+                                raw_initial_stagger,
+                                adopted,
+                            ) = reboot
                             round_idx = 0
                             round_seq = 0
                             continue
@@ -1296,7 +1443,10 @@ class FederatedWorkerRunner:
                                         f"ver={flush_reply.master_version} "
                                         f"mb_sent={flush_reply.bytes_sent / (1024.0 * 1024.0):.2f}"
                                     )
-                                    if flush_reply.merge_status != "phase_ended":
+                                    if (
+                                        flush_reply.merge_status not in ("phase_ended", "restarting")
+                                        and flush_reply.phase != "restarting"
+                                    ):
                                         sync_count += 1
                                         if str(flush_reply.merge_status).startswith("rejected"):
                                             rejected_count += 1
@@ -1361,6 +1511,12 @@ class FederatedWorkerRunner:
                                 if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
                                     exit_reason = f"master_{hb_thread.master_phase}"
                                     break
+                                if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                                    if hb_thread.master_phase == "restarting" and cfg.reconnect_max_seconds <= 0.0:
+                                        exit_reason = "master_restarting"
+                                        break
+                                    need_reregister = True
+                                    break
                                 if stop.reason:
                                     exit_reason = f"signal:{stop.reason}"
                                     break
@@ -1384,14 +1540,23 @@ class FederatedWorkerRunner:
                                     break
 
                         if need_reregister:
+                            if hb_thread is not None:
+                                hb_thread.re_register_needed.set()
                             re_register_count += 1
                             reboot = _bootstrap_session(
                                 is_reregister=True,
-                                budget_seconds=max(float(cfg.connect_timeout), float(cfg.reconnect_max_seconds)),
+                                budget_seconds=_reregister_budget(),
                             )
                             if reboot is None:
                                 break
-                            base_state, base_version, base_master_step, initial_stagger, adopted = reboot
+                            (
+                                base_state,
+                                base_version,
+                                base_master_step,
+                                initial_stagger,
+                                raw_initial_stagger,
+                                adopted,
+                            ) = reboot
                             round_idx = 0
                             round_seq = 0
                             continue
@@ -1405,6 +1570,33 @@ class FederatedWorkerRunner:
                         if reply.merge_status == "quarantined":
                             exit_reason = "quarantined"
                             break
+                        if reply.phase == "restarting" or reply.merge_status == "restarting":
+                            if cfg.reconnect_max_seconds <= 0.0:
+                                exit_reason = "master_restarting"
+                                break
+                            self._log(
+                                f"master restarting (sync); re-registering worker_id={worker_id} uri={cfg.master}"
+                            )
+                            if hb_thread is not None:
+                                hb_thread.re_register_needed.set()
+                            re_register_count += 1
+                            reboot = _bootstrap_session(
+                                is_reregister=True,
+                                budget_seconds=_reregister_budget(),
+                            )
+                            if reboot is None:
+                                break
+                            (
+                                base_state,
+                                base_version,
+                                base_master_step,
+                                initial_stagger,
+                                raw_initial_stagger,
+                                adopted,
+                            ) = reboot
+                            round_idx = 0
+                            round_seq = 0
+                            continue
                         if reply.phase in ("cooldown", "stopped") or reply.merge_status == "phase_ended":
                             exit_reason = f"master_{reply.phase}"
                             break

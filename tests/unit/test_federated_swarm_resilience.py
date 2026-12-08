@@ -1694,3 +1694,409 @@ def test_master_swarm_events_gpu_metadata_and_worker_lifecycle_logs(
     finally:
         master.shutdown()
 
+
+# ==============================================================================
+# 12. Graceful Non-Terminal Master Restart ("restarting") vs Terminal Completion
+# ==============================================================================
+
+
+def test_graceful_master_restart_preserves_workers_and_terminal_completion_exits(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=60, batch_size=8, seed=114)
+    master_dir = tmp_path / "master-graceful-restart"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        heartbeat_interval=0.05,
+        worker_lease_seconds=2.0,
+    )
+
+    # Part A: Non-terminal Master shutdown (training_complete=False, NO proxy pause!)
+    # broadcasts phase="restarting" so 100% of live workers stay alive and reconnect on Master #2!
+    m1 = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    m2: FederatedMasterExecution | None = None
+    try:
+        exec_info = m1.start()
+        assert m1.coordinator is not None
+        epoch1 = m1.coordinator.coordinator_epoch
+
+        with _FaultyTCPProxy(m1.coordinator.bound_address) as proxy:
+            w_done = [threading.Event(), threading.Event()]
+            receipts: list[dict[str, Any] | None] = [None, None]
+
+            def _run_worker(slot: int) -> None:
+                runner = FederatedWorkerRunner(
+                    cfg,
+                    tmp_path / f"worker-graceful-{slot}",
+                    federated_config={
+                        "role": "worker",
+                        "master": proxy.uri,
+                        "sync_every_steps": 2,
+                        "heartbeat_interval": 0.05,
+                        "worker_lease_seconds": 2.0,
+                        "reconnect_max_seconds": 15.0,
+                        "reconnect_max_backoff": 0.1,
+                        "label": f"graceful-w{slot}",
+                    },
+                    stop_after_steps=8,
+                    quiet=True,
+                )
+                receipts[slot] = runner.run()
+                w_done[slot].set()
+
+            threads = [threading.Thread(target=_run_worker, args=(i,), daemon=True) for i in range(2)]
+            for t in threads:
+                t.start()
+
+            # Wait until both workers have registered and at least 2 syncs merged on Master #1.
+            deadline = time.monotonic() + 12.0
+            while m1._syncs_applied < 2 and time.monotonic() < deadline:
+                m1.update()
+                time.sleep(0.02)
+            assert m1._syncs_applied >= 2
+            assert m1.training_complete is False
+
+            ckpt_meta = {
+                **exec_info.checkpoint_metadata,
+                "run_id": "graceful-restart-test",
+                "attempt_id": "a1",
+                "next_sample_sequence": 1,
+            }
+            ckpt_path = m1.checkpoint(master_dir, ckpt_meta)
+            ver_before = m1._master_version
+
+            # Hold coordinator in phase="restarting" briefly before shutdown so workers actively
+            # receive phase="restarting" on HEARTBEAT / SYNC (NOT just socket close!).
+            m1.coordinator.set_phase("restarting")
+            time.sleep(0.15)
+            # Graceful non-terminal shutdown (proxy stays OPEN — zero pause hack!).
+            m1.shutdown()
+            assert m1._phase == "restarting"
+            fed_doc_restarting = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+            assert fed_doc_restarting["phase"] == "restarting"
+
+            # Neither worker should have permanently exited during Master #1's restart window!
+            assert not w_done[0].is_set()
+            assert not w_done[1].is_set()
+
+            # Bring up Master #2 from checkpoint (brand new coordinator_epoch).
+            m2 = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+            m2.restore(
+                master_dir,
+                ckpt_path,
+                "graceful-restart-test",
+                exec_info.checkpoint_metadata["config_sha256"],
+            )
+            m2.start()
+            assert m2.coordinator is not None
+            epoch2 = m2.coordinator.coordinator_epoch
+            assert epoch2 != epoch1
+            proxy.set_target(m2.coordinator.bound_address)
+
+            deadline = time.monotonic() + 15.0
+            while not all(ev.is_set() for ev in w_done) and time.monotonic() < deadline:
+                m2.update()
+                time.sleep(0.02)
+            for t in threads:
+                t.join(timeout=5.0)
+
+            assert all(ev.is_set() for ev in w_done)
+            for slot in range(2):
+                r = receipts[slot]
+                assert r is not None
+                assert r["exit_reason"] == "stop_after_steps", f"worker {slot} exited early: {r}"
+                assert r["re_register_count"] >= 1
+                assert r["stream_epoch"] >= 1
+                assert r["coordinator_epoch"] == epoch2
+                assert r["sync_count"] >= 2
+            assert m2._master_version > ver_before
+    finally:
+        m1.shutdown()
+        if m2 is not None:
+            m2.shutdown()
+
+    # Part B: Worker with reconnect_max_seconds=0.0 exits cleanly with exit_reason="master_restarting"
+    # when observing phase="restarting" (via HEARTBEAT, SYNC, or REGISTER).
+    m_norecon_dir = tmp_path / "master-norecon"
+    m_norecon_dir.mkdir()
+    m_norecon = FederatedMasterExecution(
+        cfg,
+        federated_config=FederatedConfig(
+            role="master",
+            bind="127.0.0.1:0",
+            warmup_steps=0,
+            sync_every_steps=50,
+            heartbeat_interval=0.05,
+            worker_lease_seconds=2.0,
+        ),
+        run_dir=m_norecon_dir,
+    )
+    try:
+        m_norecon.start()
+        assert m_norecon.coordinator is not None
+        norecon_done = threading.Event()
+        norecon_receipts: list[dict[str, Any]] = []
+
+        def _run_norecon() -> None:
+            norecon_receipts.append(
+                FederatedWorkerRunner(
+                    cfg,
+                    tmp_path / "worker-norecon",
+                    federated_config={
+                        "role": "worker",
+                        "master": m_norecon.coordinator.uri,
+                        "sync_every_steps": 50,
+                        "heartbeat_interval": 0.05,
+                        "reconnect_max_seconds": 0.0,
+                    },
+                    quiet=True,
+                ).run()
+            )
+            norecon_done.set()
+
+        t_nr = threading.Thread(target=_run_norecon, daemon=True)
+        t_nr.start()
+        deadline = time.monotonic() + 8.0
+        while m_norecon.coordinator.status_snapshot()["active_workers"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        m_norecon.coordinator.set_phase("restarting")
+        assert norecon_done.wait(timeout=8.0)
+        t_nr.join(timeout=3.0)
+        assert norecon_receipts[0]["exit_reason"] == "master_restarting"
+    finally:
+        m_norecon.shutdown()
+
+    # Part C: Terminal Master completion (training_complete=True) STILL broadcasts phase="stopped"
+    # and exits live workers cleanly with exit_reason="master_stopped" even with reconnect_max_seconds=600!
+    term_cfg = _make_fast_mlp_config(steps=4, batch_size=8, seed=115)
+    term_dir = tmp_path / "master-terminal"
+    term_dir.mkdir()
+    m_term = FederatedMasterExecution(
+        term_cfg,
+        federated_config=FederatedConfig(
+            role="master",
+            bind="127.0.0.1:0",
+            warmup_steps=0,
+            sync_every_steps=100,
+            cooldown_steps=0,
+            heartbeat_interval=0.05,
+            worker_lease_seconds=2.0,
+        ),
+        run_dir=term_dir,
+    )
+    try:
+        m_term.start()
+        assert m_term.coordinator is not None
+        term_done = threading.Event()
+        term_receipts: list[dict[str, Any]] = []
+
+        def _run_term_worker() -> None:
+            term_receipts.append(
+                FederatedWorkerRunner(
+                    term_cfg,
+                    tmp_path / "worker-terminal",
+                    federated_config={
+                        "role": "worker",
+                        "master": m_term.coordinator.uri,
+                        "sync_every_steps": 100,
+                        "heartbeat_interval": 0.05,
+                        "reconnect_max_seconds": 600.0,
+                    },
+                    quiet=True,
+                ).run()
+            )
+            term_done.set()
+
+        t_term = threading.Thread(target=_run_term_worker, daemon=True)
+        t_term.start()
+        deadline = time.monotonic() + 8.0
+        while m_term.coordinator.status_snapshot()["active_workers"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        # Drive Master to true training completion (steps=4).
+        for _ in range(4):
+            m_term.update()
+        assert m_term.training_complete is True
+        assert m_term._phase == "stopped"
+        m_term.shutdown()
+        assert m_term._phase == "stopped"
+
+        assert term_done.wait(timeout=8.0)
+        t_term.join(timeout=3.0)
+        assert term_receipts[0]["exit_reason"] == "master_stopped"
+    finally:
+        m_term.shutdown()
+
+
+# ==============================================================================
+# 13. Round-0 Wall-Clock Stagger (max_round_seconds) Desynchronizes Convoys
+# ==============================================================================
+
+
+def test_round0_wall_clock_stagger_desynchronizes_time_capped_workers(tmp_path: Path) -> None:
+    from hypergan.federated.worker import _compute_round_max_seconds
+
+    # Part A: Deterministic round-0 wall-clock budgets for co-launched workers (1..8)
+    # strictly within (0, eff_max_round_s], followed by full eff_max_round_s on round 1+.
+    budgets_4 = [
+        _compute_round_max_seconds(
+            90.0,
+            round_idx=0,
+            initial_stagger=(wid - 1) * 25 % 100,
+            eff_sync_every=100,
+            raw_stagger_steps=(wid - 1) * 25,
+            stagger_offset=25,
+        )
+        for wid in (1, 2, 3, 4)
+    ]
+    assert budgets_4 == [90.0, 67.5, 45.0, 22.5]
+    assert all(0.0 < b <= 90.0 for b in budgets_4)
+    assert len(set(budgets_4)) == 4
+
+    # Workers 5..8 wrap past 100 and subdivide into midpoints so all 8 are strictly distinct!
+    budgets_8 = [
+        _compute_round_max_seconds(
+            90.0,
+            round_idx=0,
+            initial_stagger=(wid - 1) * 25 % 100,
+            eff_sync_every=100,
+            raw_stagger_steps=(wid - 1) * 25,
+            stagger_offset=25,
+        )
+        for wid in range(1, 9)
+    ]
+    assert all(0.0 < b <= 90.0 for b in budgets_8)
+    assert len(set(budgets_8)) == 8
+
+    # Round 1+ ALWAYS receives full eff_max_round_s.
+    for wid in range(1, 9):
+        assert (
+            _compute_round_max_seconds(
+                90.0,
+                round_idx=1,
+                initial_stagger=(wid - 1) * 25 % 100,
+                eff_sync_every=100,
+                raw_stagger_steps=(wid - 1) * 25,
+                stagger_offset=25,
+            )
+            == 90.0
+        )
+
+    # Small unit-test max_round_seconds stays strictly within (0, max_round_seconds] and distinct!
+    small_budgets = [
+        _compute_round_max_seconds(
+            0.4,
+            round_idx=0,
+            initial_stagger=(wid - 1) * 5 % 20,
+            eff_sync_every=20,
+            raw_stagger_steps=(wid - 1) * 5,
+            stagger_offset=5,
+        )
+        for wid in (1, 2, 3, 4)
+    ]
+    assert small_budgets == pytest.approx([0.4, 0.3, 0.2, 0.1])
+    assert all(0.0 < b <= 0.4 for b in small_budgets)
+    assert _compute_round_max_seconds(0.0, round_idx=0, initial_stagger=25, eff_sync_every=100) == 0.0
+
+    # Part B: End-to-end co-launched slow workers under max_round_seconds=0.60s desynchronize round 0!
+    from hypergan.run_controller import CompletedUpdate
+
+    cfg = _make_fast_mlp_config(steps=120, batch_size=8, seed=116)
+    master_dir = tmp_path / "master-time-stagger"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        warmup_steps=0,
+        sync_every_steps=40,
+        stagger_offset=10,
+        max_round_seconds=0.60,
+        min_round_steps=2,
+        heartbeat_interval=0.2,
+        worker_lease_seconds=10.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        round_metrics_by_wid: dict[int, list[dict[str, Any]]] = {1: [], 2: [], 3: [], 4: []}
+        orig_drain = master.coordinator.drain_pending
+
+        def _spy_drain(*args, **kwargs):
+            batch = orig_drain(*args, **kwargs)
+            for item in batch:
+                if item.worker_id in round_metrics_by_wid:
+                    round_metrics_by_wid[item.worker_id].append(
+                        {"local_steps": item.local_steps, **dict(item.round_metrics)}
+                    )
+            return batch
+
+        master.coordinator.drain_pending = _spy_drain  # type: ignore[method-assign]
+
+        class _TimeCappedSlowWorker(FederatedWorkerRunner):
+            def _build_island(self):
+                island = super()._build_island()
+                step_counter = [0]
+
+                def _fast_paced_update():
+                    time.sleep(0.025)
+                    step_counter[0] += 1
+                    return CompletedUpdate(
+                        step=step_counter[0],
+                        metrics={"d_loss": 0.5, "g_loss": 0.5},
+                        estimated_flops=None,
+                    )
+
+                island.update = _fast_paced_update  # type: ignore[method-assign]
+                return island
+
+        done_events = {wid: threading.Event() for wid in (1, 2, 3, 4)}
+        receipts: dict[int, dict[str, Any]] = {}
+
+        def _run_slow(wid: int) -> None:
+            # 32 steps guarantees 2 time-capped rounds on workers 2..4 (round-0 caps 0.45s/0.30s/0.15s)
+            # and full round-0 cap (0.60s) on worker 1.
+            receipts[wid] = _TimeCappedSlowWorker(
+                cfg,
+                tmp_path / f"stagger-w{wid}",
+                federated_config={
+                    "role": "worker",
+                    "master": master.coordinator.uri,
+                    "node_id": wid,
+                    "label": f"time-stagger-{wid}",
+                },
+                stop_after_steps=32,
+                quiet=True,
+            ).run()
+            done_events[wid].set()
+
+        threads = [threading.Thread(target=_run_slow, args=(wid,), daemon=True) for wid in (1, 2, 3, 4)]
+        for t in threads:
+            t.start()
+
+        deadline = time.monotonic() + 15.0
+        while not all(ev.is_set() for ev in done_events.values()) and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.01)
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert all(ev.is_set() for ev in done_events.values())
+        # Round-0 caps are 0.60s (w1) > 0.45s (w2) > 0.30s (w3) > 0.15s (w4):
+        # all 4 co-launched time-capped workers finish round 0 in strict staggered order!
+        r0_secs = [round_metrics_by_wid[wid][0]["round_seconds"] for wid in (1, 2, 3, 4)]
+        r0_steps = [round_metrics_by_wid[wid][0]["local_steps"] for wid in (1, 2, 3, 4)]
+        assert r0_secs[0] > r0_secs[1] > r0_secs[2] > r0_secs[3]
+        assert r0_steps[0] > r0_steps[1] > r0_steps[2] > r0_steps[3] >= 2
+        # Round 1 on worker 4 expands back to full max_round_seconds=0.60s!
+        assert len(round_metrics_by_wid[4]) >= 2
+        r1_w4 = round_metrics_by_wid[4][1]
+        assert r1_w4["round_seconds"] > r0_secs[3] + 0.30
+        assert r1_w4["local_steps"] > r0_steps[3]
+    finally:
+        master.shutdown()
+

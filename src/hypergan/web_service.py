@@ -528,7 +528,7 @@ def extract_fid_and_health(manifest: dict, summary: dict | None = None) -> dict:
     }
 
 
-_FEDERATED_PHASE_ORDER = {'warmup': 0, 'active': 1, 'cooldown': 2, 'stopped': 3}
+_FEDERATED_PHASE_ORDER = {'warmup': 0, 'active': 1, 'restarting': 1, 'cooldown': 2, 'stopped': 3}
 
 
 def _federated_progress_key(fed: dict) -> tuple[int, int, int, int, int]:

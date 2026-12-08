@@ -61,15 +61,22 @@ def test_round_metrics_gate_rejects_nan_steps_and_non_finite_scalars() -> None:
 def test_round_metrics_gate_gp_spike_ratio_and_floor() -> None:
     guard = SwarmSubmissionGuard(max_gp_spike_ratio=20.0)
 
-    # master_ema_gp = 0.5 => threshold = 20 * 0.5 = 10.0
-    assert guard.check_round_metrics(1, {"gp_max": 9.9}, master_ema_gp=0.5).action == "accept"
-    dec_spike = guard.check_round_metrics(1, {"gp_max": 10.1}, master_ema_gp=0.5)
+    # Above baseline floor: master_ema_gp = 2.0 => threshold = 20 * 2.0 = 40.0
+    assert guard.check_round_metrics(1, {"gp_max": 39.9}, master_ema_gp=2.0).action == "accept"
+    dec_spike = guard.check_round_metrics(1, {"gp_max": 40.1}, master_ema_gp=2.0)
     assert dec_spike.action == "reject"
     assert dec_spike.reason == "gp_spike"
+    assert dec_spike.details["threshold"] == pytest.approx(40.0)
 
-    # Floor max(master_ema_gp, 1e-3): when master_ema_gp = 1e-6, threshold = 20 * 1e-3 = 0.02
-    assert guard.check_round_metrics(1, {"gp_max": 0.015}, master_ema_gp=1e-6).action == "accept"
-    assert guard.check_round_metrics(1, {"gp_max": 0.025}, master_ema_gp=1e-6).action == "reject"
+    # Default baseline floor max(master_ema_gp, 1.0): when master_ema_gp <= 1.0, threshold = 20 * 1.0 = 20.0
+    assert guard.check_round_metrics(1, {"gp_max": 19.9}, master_ema_gp=0.5).action == "accept"
+    dec_floor_spike = guard.check_round_metrics(1, {"gp_max": 20.1}, master_ema_gp=0.5)
+    assert dec_floor_spike.action == "reject"
+    assert dec_floor_spike.reason == "gp_spike"
+    assert dec_floor_spike.details["threshold"] == pytest.approx(20.0)
+
+    assert guard.check_round_metrics(1, {"gp_max": 19.9}, master_ema_gp=1e-6).action == "accept"
+    assert guard.check_round_metrics(1, {"gp_max": 20.1}, master_ema_gp=1e-6).action == "reject"
 
     # Disabled when master_ema_gp is None / 0 or max_gp_spike_ratio == 0
     assert guard.check_round_metrics(1, {"gp_max": 1e6}, master_ema_gp=None).action == "accept"
@@ -79,8 +86,39 @@ def test_round_metrics_gate_gp_spike_ratio_and_floor() -> None:
 
     # Optional observe_master_gp internal EMA works when master_ema_gp kwarg omitted
     guard.observe_master_gp(0.25)
-    assert guard.check_round_metrics(1, {"gp_max": 6.0}).action == "reject"
-    assert guard.check_round_metrics(1, {"gp_max": 4.0}).action == "accept"
+    assert guard.check_round_metrics(1, {"gp_max": 19.0}).action == "accept"
+    assert guard.check_round_metrics(1, {"gp_max": 21.0}).action == "reject"
+
+    guard_hi = SwarmSubmissionGuard(max_gp_spike_ratio=20.0)
+    guard_hi.observe_master_gp(2.5)
+    assert guard_hi.check_round_metrics(1, {"gp_max": 49.0}).action == "accept"
+    assert guard_hi.check_round_metrics(1, {"gp_max": 51.0}).action == "reject"
+
+
+def test_round_metrics_gate_small_master_gp_no_false_positive() -> None:
+    """Regression: small master_ema_gp (e.g. 0.01 on pretrained ViTs) must not reject healthy GP batches."""
+    guard = SwarmSubmissionGuard(max_gp_spike_ratio=20.0)
+    assert guard.min_gp_baseline == pytest.approx(1.0)
+
+    # Healthy low-GP variance (gp_max=0.25 or even transient 10.8 with master_ema_gp=0.01) MUST accept.
+    assert guard.check_round_metrics(1, {"gp_max": 0.25}, master_ema_gp=0.01).action == "accept"
+    assert guard.check_round_metrics(1, {"gp_max": 10.8}, master_ema_gp=0.01).action == "accept"
+
+    # Genuine R1 blowup (gp_max=25.0 > 20.0 * 1.0) MUST still reject as gp_spike.
+    dec = guard.check_round_metrics(1, {"gp_max": 25.0}, master_ema_gp=0.01)
+    assert dec.action == "reject"
+    assert dec.reason == "gp_spike"
+    assert dec.details["threshold"] == pytest.approx(20.0)
+    assert dec.details["min_gp_baseline"] == pytest.approx(1.0)
+
+    # Custom min_gp_baseline is respected and survives state_dict round-trip.
+    custom = SwarmSubmissionGuard(max_gp_spike_ratio=10.0, min_gp_baseline=0.5)
+    assert custom.check_round_metrics(1, {"gp_max": 4.9}, master_ema_gp=0.01).action == "accept"
+    assert custom.check_round_metrics(1, {"gp_max": 5.1}, master_ema_gp=0.01).action == "reject"
+    restored = SwarmSubmissionGuard()
+    restored.load_state_dict(custom.state_dict())
+    assert restored.min_gp_baseline == pytest.approx(0.5)
+    assert restored.check_round_metrics(1, {"gp_max": 5.1}, master_ema_gp=0.01).action == "reject"
 
 
 # ==============================================================================

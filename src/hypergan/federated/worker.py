@@ -1043,6 +1043,7 @@ class FederatedWorkerRunner:
                         round_start = time.monotonic()
                         d_losses: list[float] = []
                         g_losses: list[float] = []
+                        gp_values: list[float] = []
                         gp_max = 0.0
                         has_gp = False
                         grad_norm_d_max = 0.0
@@ -1090,7 +1091,9 @@ class FederatedWorkerRunner:
                             gp_v = row.get("gradient_penalty")
                             if isinstance(gp_v, (int, float)) and not isinstance(gp_v, bool):
                                 if math.isfinite(float(gp_v)):
-                                    gp_max = max(gp_max, float(gp_v)) if has_gp else float(gp_v)
+                                    gp_f = float(gp_v)
+                                    gp_values.append(gp_f)
+                                    gp_max = max(gp_max, gp_f) if has_gp else gp_f
                                     has_gp = True
                                 else:
                                     step_nonfinite = True
@@ -1153,6 +1156,7 @@ class FederatedWorkerRunner:
                             "d_loss_mean": (sum(d_losses) / len(d_losses)) if d_losses else 0.0,
                             "g_loss_mean": (sum(g_losses) / len(g_losses)) if g_losses else 0.0,
                             "gp_max": gp_max if has_gp else 0.0,
+                            "gp_mean": (sum(gp_values) / len(gp_values)) if gp_values else 0.0,
                             "grad_norm_d_max": grad_norm_d_max,
                             "grad_norm_g_max": grad_norm_g_max,
                             "nan_steps": int(nan_steps),

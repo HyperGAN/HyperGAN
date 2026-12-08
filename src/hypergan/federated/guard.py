@@ -6,7 +6,10 @@ payloads:
 
 1. **Pre-unpack ``round_metrics`` gate** (``check_round_metrics``): rejects rounds
    reporting ``nan_steps > 0``, non-finite loss/GP scalars, or GP spikes exceeding
-   ``max_gp_spike_ratio * max(master_ema_gp, 1e-3)``.
+   ``max_gp_spike_ratio * max(master_ema_gp, min_gp_baseline)`` (default
+   ``min_gp_baseline = 1.0``, so default ``max_gp_spike_ratio = 20.0`` gives
+   ``threshold >= 20.0``, catching genuine R1 blowups without false-triggering
+   on healthy low-GP batch variance when ``master_ema_gp`` is small).
 2. **Per-component step-normalized rolling MAD outlier guard** (``check_delta_norms``):
    tracks rolling windows (``maxlen=32``) of ``log(r + 1e-12)`` for step-normalized
    norms ``r_c = ||Delta_c||_2 / sqrt(max(1, L))`` across ``generator``, ``critic``,
@@ -35,6 +38,7 @@ import threading
 from typing import Any
 
 COMPONENT_GROUPS: tuple[str, ...] = ("generator", "critic", "prior", "other")
+_GP_SPIKE_MIN_BASELINE: float = 1.0
 _GP_METRIC_KEYS: tuple[str, ...] = (
     "gp_max",
     "gradient_penalty_max",
@@ -181,6 +185,9 @@ class SwarmSubmissionGuard:
         self.outlier_mad_sigma: float = float(_extract_opt(config, kwargs, "outlier_mad_sigma", 5.0))
         self.outlier_soft_sigma: float = float(_extract_opt(config, kwargs, "outlier_soft_sigma", 3.5))
         self.max_gp_spike_ratio: float = float(_extract_opt(config, kwargs, "max_gp_spike_ratio", 20.0))
+        self.min_gp_baseline: float = float(
+            _extract_opt(config, kwargs, "min_gp_baseline", _GP_SPIKE_MIN_BASELINE)
+        )
         self.worker_strike_limit: int = int(_extract_opt(config, kwargs, "worker_strike_limit", 3))
         self.window_size: int = int(_extract_opt(config, kwargs, "window_size", 32))
         self.min_samples: int = int(_extract_opt(config, kwargs, "min_samples", 8))
@@ -195,6 +202,8 @@ class SwarmSubmissionGuard:
             raise ValueError("outlier_soft_sigma must be a finite float >= 0.0")
         if not math.isfinite(self.max_gp_spike_ratio) or self.max_gp_spike_ratio < 0.0:
             raise ValueError("max_gp_spike_ratio must be a finite float >= 0.0")
+        if not math.isfinite(self.min_gp_baseline) or self.min_gp_baseline <= 0.0:
+            raise ValueError("min_gp_baseline must be a finite float > 0.0")
         if self.worker_strike_limit < 0:
             raise ValueError("worker_strike_limit must be >= 0")
         if self.window_size < 1:
@@ -384,7 +393,7 @@ class SwarmSubmissionGuard:
                         gp_key_used = k
                         break
             if gp_val is not None:
-                threshold = self.max_gp_spike_ratio * max(float(eff_master_gp), 1e-3)
+                threshold = self.max_gp_spike_ratio * max(float(eff_master_gp), self.min_gp_baseline)
                 if gp_val > threshold:
                     return GuardDecision(
                         action="reject",
@@ -394,6 +403,7 @@ class SwarmSubmissionGuard:
                             "metric": gp_key_used,
                             "gp_max": gp_val,
                             "master_ema_gp": float(eff_master_gp),
+                            "min_gp_baseline": float(self.min_gp_baseline),
                             "threshold": threshold,
                         },
                     )
@@ -723,6 +733,7 @@ class SwarmSubmissionGuard:
             "outlier_mad_sigma": float(self.outlier_mad_sigma),
             "outlier_soft_sigma": float(self.outlier_soft_sigma),
             "max_gp_spike_ratio": float(self.max_gp_spike_ratio),
+            "min_gp_baseline": float(self.min_gp_baseline),
             "worker_strike_limit": int(self.worker_strike_limit),
             "window_size": int(self.window_size),
             "min_samples": int(self.min_samples),
@@ -746,6 +757,8 @@ class SwarmSubmissionGuard:
             self.outlier_soft_sigma = float(state["outlier_soft_sigma"])
         if "max_gp_spike_ratio" in state:
             self.max_gp_spike_ratio = float(state["max_gp_spike_ratio"])
+        if "min_gp_baseline" in state:
+            self.min_gp_baseline = float(state["min_gp_baseline"])
         if "worker_strike_limit" in state:
             self.worker_strike_limit = int(state["worker_strike_limit"])
         if "window_size" in state:

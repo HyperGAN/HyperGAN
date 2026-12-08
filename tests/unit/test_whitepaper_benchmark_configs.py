@@ -47,6 +47,9 @@ V18_FILES = [
     "cifar10-dcgan-nonorm-relu-v18.toml",
     "cifar10-pure-transformer-nonorm-v18.toml",
 ]
+V19_FILES = [
+    "cifar10-dcgan-bn-v19.toml",
+]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
     "lr",
@@ -88,7 +91,56 @@ def _load_prep_module():
 
 def test_expected_whitepaper_config_inventory():
     actual = sorted(p.name for p in BENCH_DIR.glob("*.toml"))
-    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES)
+    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES + V19_FILES)
+
+
+def test_v19_dcgan_bn_whitepaper_config_toml_parity():
+    """cifar10-dcgan-bn-v19.toml is byte-identical in architecture/protocol to v18 with zero overrides."""
+    raw_v18 = _load_raw("cifar10-dcgan-bn-v18.toml")
+    raw_v19 = _load_raw("cifar10-dcgan-bn-v19.toml")
+
+    assert raw_v19["format"] == "hypergan-model/1"
+    assert raw_v19["name"] == "whitepaper/cifar10-dcgan-bn-v19"
+    assert raw_v19["defaults"] == "particlegan:unified_v19"
+    assert "recipe" not in raw_v19
+    assert "penalty" not in raw_v19
+    leaked = set(raw_v19["train"]) & (FORBIDDEN_V12_TRAIN_OVERRIDES - {"ema"})
+    assert not leaked, f"cifar10-dcgan-bn-v19.toml must have zero optimizer/recipe overrides, found: {sorted(leaked)}"
+    assert raw_v19["train"]["ema"] == 0.995
+    assert raw_v19["networks"] == raw_v18["networks"]
+    assert raw_v19["data"] == raw_v18["data"]
+    assert raw_v19["prior"] == raw_v18["prior"]
+    assert raw_v19["losses"] == raw_v18["losses"]
+    assert raw_v19["train"] == raw_v18["train"]
+    assert raw_v19["evaluations"] == raw_v18["evaluations"]
+
+
+def test_v19_dcgan_bn_whitepaper_config_resolves_recipe():
+    """Validate and resolve cifar10-dcgan-bn-v19.toml when particlegan exposes unified_v19."""
+    from hypergan.particlegan_integration import particlegan_recipe_fields
+
+    try:
+        particlegan_recipe_fields("unified_v19")
+    except Exception:
+        pytest.skip("Installed particlegan does not expose unified_v19 preset")
+
+    resolved = load_config(BENCH_DIR / "cifar10-dcgan-bn-v19.toml")
+    assert set(resolved["components"].keys()) == {"generator", "discriminator"}
+    for role_name in ("generator", "discriminator"):
+        assert resolved["components"][role_name]["factory"] == "hndl"
+
+    from hypergan.hndl_networks import HNDLNetwork
+
+    for role_name in ("generator", "discriminator"):
+        net = HNDLNetwork(**resolved["components"][role_name]["args"])
+        assert sum(p.numel() for p in net.parameters()) > 100_000
+
+    recipe = particlegan_recipe(resolved)
+    assert recipe.name == "unified_v19"
+    assert recipe.optimizer_family == "unified_v19_equil"
+    assert recipe.effective_critic_formulation == "unified_v19"
+    assert recipe.prior_regularizer == "unified_v19"
+    assert recipe.constraint_geometry_mode == "direction_blend"
 
 
 @pytest.mark.parametrize("filename", PAIRED_FILES)

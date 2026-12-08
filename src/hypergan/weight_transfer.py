@@ -3,7 +3,7 @@
 Resolves prior runs, checkpoints, and exported EMA bundles; optionally re-resolves
 source HNDL plans torch-free for structural IR matching via
 ``hndl.torch.load_matched_state_dict``; syncs EMA graphs, priors, and optimizers
-(including sparse ``UnifiedV18``/``UnifiedV17`` critic remapping); and emits a
+(including sparse ``UnifiedV19``/``UnifiedV18``/``UnifiedV17`` critic remapping); and emits a
 JSON-serializable audit receipt.
 
 Keep top-level imports torch-free so CLI/API preparation, controller validation,
@@ -33,6 +33,7 @@ VALID_EMA_MODES = ("checkpoint", "live")
 DEFAULT_MIN_SIMILARITY = 0.45
 
 _UNIFIED_RECORD_PACKET_KEYS = (
+    "unified_v19",
     "unified_v18",
     "unified_v17",
     "unified_v16",
@@ -1586,7 +1587,7 @@ def _transfer_optimizers(
             }
             restored_flags[role_name] = False
 
-    # Keep shared UnifiedV18/UnifiedV17 record consistent when opt_g was restored
+    # Keep shared UnifiedV19/UnifiedV18/UnifiedV17 record consistent when opt_g was restored
     # but primary critic opt_d was reset (e.g. optimizer_mode='unchanged' or fallback).
     if restored_flags.get("generator") and not restored_flags.get("discriminator"):
         opt_d = live_critics.get("discriminator")
@@ -1597,7 +1598,11 @@ def _transfer_optimizers(
                 live_record = getattr(opt_d, "record", None)
                 opt_g = getattr(trainer, "opt_g", None)
                 if live_record is not None and opt_g is not None and hasattr(opt_g, "_g_peak_ref"):
-                    if hasattr(live_record, "_v18_g_peak_ref"):
+                    rec_mod = getattr(type(live_record), "__module__", "")
+                    if hasattr(live_record, "_v19_g_peak_ref") or rec_mod.startswith("particlegan._unified_v19"):
+                        live_record._v19_g_peak_ref = float(opt_g._g_peak_ref)
+                        live_record._v19_g_peak_ref_t = None
+                    elif hasattr(live_record, "_v18_g_peak_ref") or rec_mod.startswith("particlegan._unified_v18"):
                         live_record._v18_g_peak_ref = float(opt_g._g_peak_ref)
                         live_record._v18_g_peak_ref_t = None
                 if "discriminator" in details:

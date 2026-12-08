@@ -346,7 +346,13 @@ def handle_command(state, operation, payload):
         sync_step = payload.get('sync_step')
         sync_optimizer_mode = str(payload.get('sync_optimizer_mode', 'merge'))
         apply_ema = bool(payload.get('apply_ema', False))
-        trainer._agree('federated apply args', (sync_step, sync_optimizer_mode, apply_ema), force=True)
+        raw_ema_decay = payload.get('ema_update_decay')
+        ema_update_decay = None if raw_ema_decay is None else float(raw_ema_decay)
+        trainer._agree(
+            'federated apply args',
+            (sync_step, sync_optimizer_mode, apply_ema, ema_update_decay),
+            force=True,
+        )
 
         def load_rank0():
             spec = state.get('fed_spec')
@@ -374,6 +380,7 @@ def handle_command(state, operation, payload):
                 sync_step=sync_step,
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
+                ema_update_decay=ema_update_decay,
             )
             trainer.checkpoint_ready = True
             return _ready(state)
@@ -407,7 +414,9 @@ def handle_command(state, operation, payload):
             if not isinstance(bundle, dict) or 'master' not in bundle or 'snap_params' not in bundle:
                 raise ValueError('Invalid fed-reverse-apply payload structure')
             master_state = TrainableState.from_wire_dict(bundle['master'])
-            snap_state = TrainableState(params=dict(bundle['snap_params']), buffers={})
+            raw_snap_buffers = bundle.get('snap_buffers')
+            snap_buffers = dict(raw_snap_buffers) if isinstance(raw_snap_buffers, dict) else {}
+            snap_state = TrainableState(params=dict(bundle['snap_params']), buffers=snap_buffers)
             return master_state, snap_state
 
         # Synchronize intra-island replicas FIRST so local-SGD overlap work is

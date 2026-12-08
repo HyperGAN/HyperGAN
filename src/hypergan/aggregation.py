@@ -310,7 +310,7 @@ def _synchronize_optimizer_moments(
                     local_val = float(param_state[key]) if has_local else 0.0
                     buf = torch.tensor([local_val], dtype=torch.float64, device=comm_device)
                     synced_val = float(_allreduce_mean_bitwise(buf, denom).item())
-                    if key == "peak_rms_val":
+                    if key in ("peak_rms_val", "fast_rms_val"):
                         synced_val = max(0.0, synced_val)
                     param_state[key] = synced_val
                 elif kind == "bool":
@@ -527,6 +527,9 @@ def _synchronize_optimizer_regularizers(
         if hasattr(opt, "_ema_flip_cos"):
             fc = torch.tensor([float(opt._ema_flip_cos)], dtype=torch.float64, device=comm_device)
             opt._ema_flip_cos = max(-1.0, min(1.0, float(_allreduce_mean_bitwise(fc, world_size).item())))
+        if hasattr(opt, "_critic_flip_gain"):
+            cfg_t = torch.tensor([float(opt._critic_flip_gain)], dtype=torch.float64, device=comm_device)
+            opt._critic_flip_gain = max(1e-6, min(1.0, float(_allreduce_mean_bitwise(cfg_t, world_size).item())))
         if hasattr(opt, "_g_peak_ref") or getattr(opt, "_g_peak_ref_t", None) is not None:
             gpr_t = getattr(opt, "_g_peak_ref_t", None)
             gpr_val = float(gpr_t.item()) if isinstance(gpr_t, torch.Tensor) else float(getattr(opt, "_g_peak_ref", 0.0))
@@ -553,7 +556,7 @@ def _synchronize_optimizer_regularizers(
             opt._ema_ref_data_scale = max(0.0, float(v16_vals[0]))
             opt._prev_data_scale = max(0.0, float(v16_vals[1]))
             opt._peak_data_scale = max(0.0, float(v16_vals[2]))
-            opt._ds_drop = max(0.0, min(1.0, float(v16_vals[3])))
+            opt._ds_drop = max(1e-6, min(1.0, float(v16_vals[3])))
         if hasattr(opt, "ema_step_cos"):
             ax_sc = torch.tensor(
                 [
@@ -1038,6 +1041,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         ("_v16_g_peak_ref", "particlegan._unified_v16"),
         ("_v17_g_peak_ref", "particlegan._unified_v17"),
         ("_v18_g_peak_ref", "particlegan._unified_v18"),
+        ("_v19_g_peak_ref", "particlegan._unified_v19"),
     ):
         t_attr = f"{prefix}_t"
         if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):

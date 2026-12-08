@@ -537,7 +537,15 @@ class ReplicatedExecution:
             except BaseException as error:
                 self._fail(error)
 
-    def fed_apply(self, state_wire_dict, *, sync_step=None, sync_optimizer_mode='merge', apply_ema=False):
+    def fed_apply(
+        self,
+        state_wire_dict,
+        *,
+        sync_step=None,
+        sync_optimizer_mode='merge',
+        apply_ema=False,
+        ema_update_decay=None,
+    ):
         """Apply a TrainableState wire dict on rank 0 and broadcast bit-identically across island ranks."""
         from .federated.island import write_payload_file
         attempt_dir = self._fed_attempt_dir()
@@ -551,6 +559,7 @@ class ReplicatedExecution:
                     'sync_step': None if sync_step is None else int(sync_step),
                     'sync_optimizer_mode': str(sync_optimizer_mode),
                     'apply_ema': bool(apply_ema),
+                    'ema_update_decay': None if ema_update_decay is None else float(ema_update_decay),
                 }),
                 expected_step=expected_step,
             )
@@ -565,6 +574,7 @@ class ReplicatedExecution:
         master_wire_dict,
         snap_params,
         *,
+        snap_buffers=None,
         alpha=1.0,
         sync_step=None,
         sync_optimizer_mode='local',
@@ -581,6 +591,7 @@ class ReplicatedExecution:
                 {
                     'master': master_wire_dict,
                     'snap_params': dict(snap_params),
+                    'snap_buffers': {} if snap_buffers is None else dict(snap_buffers),
                     'alpha': float(alpha),
                     'sync_optimizer_mode': str(sync_optimizer_mode),
                     'apply_ema': bool(apply_ema),

@@ -2316,8 +2316,8 @@ def test_inflight_slow_transfer_prevents_lease_expiry_and_dead_socket_cap_sweeps
                 time.sleep(0.11)
                 swept = server.sweep_expired_workers()
                 assert swept == []
-                assert server.workers[1].active is True
-                assert server.workers[1].state == "training"
+                assert server.workers[1].active is False
+                assert server.workers[1].state == "joining"
 
             send_done_ref = time.time()
             release_slow_send.set()

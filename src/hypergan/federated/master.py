@@ -11,6 +11,7 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 import dataclasses
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -46,6 +47,8 @@ from .merge import (
 )
 from .state import FederatedStateSpec, TrainableDelta, TrainableState, compute_delta
 from .transport import FederatedCoordinatorServer, PendingSync
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_master_federated_config(federated_config: FederatedConfig | Mapping[str, Any]) -> FederatedConfig:
@@ -198,6 +201,7 @@ class FederatedMasterExecution:
         # Bounded weights-only Master state version ring (for Master->Worker delta replies)
         # and adaptive quorum grace inter-arrival tracking.
         self._version_ring: OrderedDict[int, TrainableState] = OrderedDict()
+        self._ambiguous_ring_versions: set[int] = set()
         self._accepted_inter_arrivals: deque[float] = deque(maxlen=16)
         self._last_accepted_sync_ts: float | None = None
 
@@ -252,11 +256,26 @@ class FederatedMasterExecution:
         stripped["prior_regularizer"] = None
         return stripped
 
-    def _record_version_ring(self, version: int, state: TrainableState) -> None:
+    def _record_version_ring(
+        self,
+        version: int,
+        state: TrainableState,
+        *,
+        is_refresh: bool = False,
+    ) -> None:
         """Retain a weights-only CPU snapshot in the bounded version ring for delta replies."""
         ring_size = int(self._federated_config.delta_reply_ring_size)
         if ring_size <= 0:
             return
+        ver = int(version)
+        if is_refresh and ver in self._version_ring:
+            # Same version number was refreshed mid-version (e.g. lag/join refresh after
+            # Master took local steps without incrementing master_version). Earlier workers
+            # and late-joining workers now hold different snapshots tagged with ``ver``, so
+            # mark ``ver`` ambiguous and fall back to full snapshots for deltas from ``ver``.
+            self._ambiguous_ring_versions.add(ver)
+        else:
+            self._ambiguous_ring_versions.discard(ver)
         weights_only = TrainableState(
             params={k: v.detach().to(device="cpu").contiguous().clone() for k, v in state.params.items()},
             buffers={k: v.detach().to(device="cpu").contiguous().clone() for k, v in state.buffers.items()},
@@ -270,11 +289,11 @@ class FederatedMasterExecution:
             prior_touched_rows=None,
             stats=dict(state.stats),
         )
-        ver = int(version)
         self._version_ring.pop(ver, None)
         self._version_ring[ver] = weights_only
         while len(self._version_ring) > ring_size:
-            self._version_ring.popitem(last=False)
+            evicted_ver, _ = self._version_ring.popitem(last=False)
+            self._ambiguous_ring_versions.discard(evicted_ver)
 
     def build_delta_reply(
         self,
@@ -289,7 +308,10 @@ class FederatedMasterExecution:
         """
         if int(self._federated_config.delta_reply_ring_size) <= 0:
             return None
-        base_state = self._version_ring.get(int(base_version))
+        ver = int(base_version)
+        if ver in self._ambiguous_ring_versions:
+            return None
+        base_state = self._version_ring.get(ver)
         if base_state is None:
             return None
         use_spec = self._island.state_spec if spec is None else spec
@@ -306,12 +328,29 @@ class FederatedMasterExecution:
                 prior_touched_rows=target_state.prior_touched_rows,
                 stats=target_state.stats,
             )
-        return compute_delta(
+        delta = compute_delta(
             effective_target,
             base_state,
             use_spec,
             wire_dtype=self._federated_config.wire_dtype,
         )
+        # Omit identically all-zero dense parameter deltas: apply_delta_to_state preserves
+        # base_t bit-for-bit for omitted keys, saving wire bytes on unchanged layers.
+        pruned_bytes = 0
+        for key in list(delta.delta_params.keys()):
+            tensor = delta.delta_params[key]
+            if isinstance(tensor, torch.Tensor):
+                is_all_zero = (
+                    bool(torch.isfinite(tensor).all() and (tensor == 0).all())
+                    if tensor.is_floating_point()
+                    else bool((tensor == 0).all())
+                )
+                if is_all_zero:
+                    pruned_bytes += int(tensor.numel()) * int(tensor.element_size())
+                    del delta.delta_params[key]
+        if pruned_bytes > 0 and isinstance(delta.stats, dict) and "trainable_bytes" in delta.stats:
+            delta.stats["trainable_bytes"] = max(0, int(delta.stats["trainable_bytes"]) - pruned_bytes)
+        return delta
 
     def _record_accepted_sync_arrival(self, now_mono: float | None = None) -> None:
         ts = time.monotonic() if now_mono is None else float(now_mono)
@@ -499,7 +538,7 @@ class FederatedMasterExecution:
         master_gpu_name = str(info.get("gpu_name") or "CPU")
         master_gpu_count = max(0, int(info.get("gpu_count", 0)))
 
-        active_roster = [w for w in roster if w.get("active")]
+        active_roster = [w for w in roster if w.get("active") and w.get("state") != "joining"]
         active_islands = 1 + len(active_roster)
         active_swarm_gpus = master_gpu_count
         gpu_inventory: dict[str, int] = {}
@@ -526,7 +565,7 @@ class FederatedMasterExecution:
     def _compute_worker_efficiency_stats(
         roster: list[dict[str, Any]],
     ) -> tuple[float | None, float | None]:
-        active_roster = [w for w in roster if w.get("active")]
+        active_roster = [w for w in roster if w.get("active") and w.get("state") != "joining"]
         gpu_utils: list[float] = []
         stalls: list[float] = []
         for w in active_roster:
@@ -557,6 +596,7 @@ class FederatedMasterExecution:
                     "gpu_count": int(rec.get("gpu_count") or 0),
                     "batch_size": rec.get("batch_size"),
                     "precision": rec.get("precision"),
+                    "transport_proto": str(rec.get("transport_proto") or "tcp"),
                     "state": str(rec.get("state") or "training"),
                     "local_steps_per_second": float(rec.get("local_steps_per_second") or 0.0),
                     "round_progress_steps": int(rec.get("round_progress_steps") or 0),
@@ -607,6 +647,9 @@ class FederatedMasterExecution:
                 "host": host,
                 "port": int(port),
                 "uri": self._coordinator.uri,
+                "quic_uri": self._coordinator.quic_uri,
+                "transport": str(self._federated_config.transport),
+                "wire_compression": str(self._federated_config.wire_compression),
                 "phase": self._phase,
                 "coordinator_epoch": self._coordinator.coordinator_epoch,
                 "config_sha256": self._info["config_sha256"],
@@ -762,7 +805,11 @@ class FederatedMasterExecution:
         if self._coordinator is None:
             return 0
         pending_wids = {p.worker_id for p in pending_list}
-        return sum(1 for wid, rec in self._coordinator.workers.items() if rec.active and wid not in pending_wids)
+        return sum(
+            1
+            for wid, rec in self._coordinator.workers.items()
+            if rec.active and rec.state != "joining" and wid not in pending_wids
+        )
 
     def _harden_under_trimmed_quorum_batch(
         self,
@@ -884,6 +931,21 @@ class FederatedMasterExecution:
         if math.isfinite(float(outcome.delta_norm)):
             self._last_delta_norm = float(outcome.delta_norm)
 
+        strip_reply_opt = cfg.sync_optimizer_state == "local"
+        delta_wire_by_base: dict[int, dict[str, Any] | None] = {}
+        if strip_reply_opt and int(cfg.delta_reply_ring_size) > 0:
+            # Compute Master->Worker deltas BEFORE inserting the new version into the
+            # bounded ring so a worker sitting on the oldest retained base_version is
+            # never evicted right before its delta is constructed.
+            for idx, pending in enumerate(batch):
+                if idx in cosine_rej_set or idx in trimmed_idx_set or not pending.want_state:
+                    continue
+                bv = int(pending.base_version)
+                if bv in delta_wire_by_base:
+                    continue
+                delta_obj = self.build_delta_reply(bv, outcome.new_state)
+                delta_wire_by_base[bv] = None if delta_obj is None else delta_obj.to_wire_dict()
+
         self._record_version_ring(self._master_version, outcome.new_state)
         eff_steps = master_step + self._federated_merged_steps
         snapshot_wire = outcome.new_state.to_wire_dict(wire_dtype=cfg.wire_dtype)
@@ -894,7 +956,6 @@ class FederatedMasterExecution:
             snapshot_wire,
             lazy=True,
         )
-        strip_reply_opt = cfg.sync_optimizer_state == "local"
 
         workers_map = self._coordinator.workers
         merged_pos = 0
@@ -1026,6 +1087,8 @@ class FederatedMasterExecution:
                 rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
                 reason="soft_clipped" if outcome.soft_clipped else None,
             )
+            bv = int(pending.base_version)
+            reply_delta_wire = delta_wire_by_base.get(bv) if (strip_reply_opt and pending.want_state) else None
             self._coordinator.complete_sync(
                 pending,
                 merge_status="merged",
@@ -1034,6 +1097,8 @@ class FederatedMasterExecution:
                 effective_steps=eff_steps,
                 reply_state_payload=snapshot_wire,
                 strip_reply_optimizers=strip_reply_opt,
+                reply_delta_payload=reply_delta_wire,
+                delta_base_version=(bv if reply_delta_wire is not None else None),
             )
         return outcome.new_state, snapshot_wire
 
@@ -1043,7 +1108,9 @@ class FederatedMasterExecution:
         cfg = self._federated_config
         self._coordinator.sweep_expired_workers()
 
-        live_active = sum(1 for r in self._coordinator.workers.values() if r.active)
+        live_active = sum(
+            1 for r in self._coordinator.workers.values() if r.active and r.state != "joining"
+        )
         is_quorum_rule = isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
         if is_quorum_rule:
             quorum_size = min(self._configured_quorum, max(1, live_active))
@@ -1346,6 +1413,9 @@ class FederatedMasterExecution:
             tls=cfg.tls,
             tls_cert=cfg.tls_cert,
             tls_key=cfg.tls_key,
+            transport=cfg.transport,
+            quic_streams=cfg.quic_streams,
+            wire_compression=cfg.wire_compression,
             max_connections=cfg.max_connections,
             max_concurrent_transfers=cfg.max_concurrent_transfers,
             next_worker_id=self._next_worker_id,
@@ -1365,6 +1435,21 @@ class FederatedMasterExecution:
             on_swarm_event=self._on_coordinator_swarm_event,
         )
         self._coordinator.start()
+        if self._coordinator.quic_uri and self._coordinator.quic_uri != self._coordinator.uri:
+            logger.info(
+                "Federated coordinator listening (transport=%s, wire_compression=%s): tcp=%s quic=%s",
+                cfg.transport,
+                cfg.wire_compression,
+                self._coordinator.pinned_uri,
+                self._coordinator.quic_uri,
+            )
+        else:
+            logger.info(
+                "Federated coordinator listening (transport=%s, wire_compression=%s): uri=%s",
+                cfg.transport,
+                cfg.wire_compression,
+                self._coordinator.pinned_uri,
+            )
         self._coordinator.set_step_progress(master_step, effective_steps)
 
         if self._phase == "active":
@@ -1488,7 +1573,7 @@ class FederatedMasterExecution:
                 need_join = self._coordinator.consume_join_snapshot_request()
                 if need_lag or need_join:
                     fresh_snap = self._extract_master_snapshot(for_join=True)
-                    self._record_version_ring(self._master_version, fresh_snap)
+                    self._record_version_ring(self._master_version, fresh_snap, is_refresh=True)
                     self._coordinator.update_snapshot(
                         self._master_version,
                         master_step,
@@ -1626,11 +1711,13 @@ class FederatedMasterExecution:
         master_sps, effective_sps, speedup_ratio = self._compute_throughput()
         master_step = self._current_step()
         uri = None
+        quic_uri = None
         tls_pin = None
         coordinator_epoch = None
         if self._coordinator is not None:
             coordinator_epoch = self._coordinator.coordinator_epoch
             tls_pin = self._coordinator.tls_pin
+            quic_uri = self._coordinator.quic_uri
             if self._coordinator._bound_address is not None:
                 uri = self._coordinator.uri
         return {
@@ -1638,6 +1725,8 @@ class FederatedMasterExecution:
             "phase": self._phase,
             "merge_rule": self._federated_config.merge_rule,
             "stop_on": self._federated_config.stop_on,
+            "transport": str(self._federated_config.transport),
+            "wire_compression": str(self._federated_config.wire_compression),
             "warmup_steps": int(self._federated_config.warmup_steps),
             "sync_every_steps": int(self._federated_config.sync_every_steps),
             "stagger_offset": int(self._federated_config.stagger_offset),
@@ -1667,6 +1756,10 @@ class FederatedMasterExecution:
             "mean_sync_stall_ms": mean_sync_stall_ms,
             "bytes_in": int(coord_stats.get("bytes_in", 0)),
             "bytes_out": int(coord_stats.get("bytes_out", 0)),
+            "delta_replies_sent": int(coord_stats.get("delta_replies_sent", 0)),
+            "full_replies_sent": int(coord_stats.get("full_replies_sent", 0)),
+            "bytes_saved_delta": int(coord_stats.get("bytes_saved_delta", 0)),
+            "bytes_saved_compression": int(coord_stats.get("bytes_saved_compression", 0)),
             "trainable_bytes": int((self._info or {}).get("trainable_bytes", 0)),
             "excluded_frozen_bytes": int((self._info or {}).get("excluded_frozen_bytes", 0)),
             "config_sha256": (self._info or {}).get("config_sha256"),
@@ -1675,6 +1768,7 @@ class FederatedMasterExecution:
             "data_contract_sha256": (self._info or {}).get("data_contract_sha256"),
             "coordinator_epoch": coordinator_epoch,
             "uri": uri,
+            "quic_uri": quic_uri,
             "tls_pin": tls_pin,
             "config": self._federated_config.non_secret_dict(),
         }

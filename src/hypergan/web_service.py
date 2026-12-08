@@ -911,12 +911,17 @@ class ObservationService:
                 entry.setdefault('lease_remaining_s', None)
             entry.setdefault('gpu_util_pct', None)
             entry.setdefault('sync_stall_ms_ema', None)
+            entry.setdefault('transport_proto', 'tcp')
             entry['async_overlap_enabled'] = bool(entry.get('async_overlap_enabled', False))
             enriched_workers.append(entry)
         snap['workers'] = enriched_workers
         if isinstance(snap.get('summary'), dict):
             snap['summary'].setdefault('mean_worker_gpu_util_pct', None)
             snap['summary'].setdefault('mean_sync_stall_ms', None)
+            snap['summary'].setdefault('delta_replies_sent', 0)
+            snap['summary'].setdefault('full_replies_sent', 0)
+            snap['summary'].setdefault('bytes_saved_delta', 0)
+            snap['summary'].setdefault('bytes_saved_compression', 0)
         return snap
 
     def _read_active_eval_entry(self, path, prev_entry=None, *, run_active=True):

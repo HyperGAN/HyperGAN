@@ -146,8 +146,9 @@ def _reap_process(proc: subprocess.Popen[Any], *, terminate_timeout: float = 5.0
 
 
 def _loopback_uri(doc: Mapping[str, Any]) -> str:
+    quic_uri = str(doc.get("quic_uri") or "")
     raw_uri = str(doc.get("uri") or "")
-    if raw_uri.startswith("quic://"):
+    if quic_uri.startswith("quic://") or raw_uri.startswith("quic://"):
         scheme = "quic"
     elif raw_uri.startswith("tls://"):
         scheme = "tls"

@@ -40,6 +40,7 @@ _RUNTIME_SUBMODULES: tuple[str, ...] = (
     "state",
     "merge",
     "transport",
+    "quic_transport",
     "island",
     "master",
     "worker",

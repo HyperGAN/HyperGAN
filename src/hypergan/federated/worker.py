@@ -489,14 +489,31 @@ def _decode_reply_state(
     state_payload: Any,
     base_state: TrainableState,
     spec: FederatedStateSpec,
+    *,
+    expected_base_version: int | None = None,
+    reply_state_kind: str | None = None,
+    reply_delta_base_version: int | None = None,
 ) -> TrainableState | None:
     """Decode Master reply payload, supporting both full states and compact delta replies."""
     if state_payload is None:
         return None
-    if isinstance(state_payload, Mapping) and (
-        state_payload.get("kind") == "trainable_delta"
-        or state_payload.get("state_kind") == "delta"
-    ):
+    is_delta = reply_state_kind == "delta" or (
+        isinstance(state_payload, Mapping)
+        and (
+            state_payload.get("kind") == "trainable_delta"
+            or state_payload.get("state_kind") == "delta"
+        )
+    )
+    if is_delta:
+        if expected_base_version is not None:
+            if (
+                reply_delta_base_version is None
+                or int(reply_delta_base_version) != int(expected_base_version)
+            ):
+                raise TransportError(
+                    f"Delta reply base version mismatch: expected {expected_base_version}, "
+                    f"got {reply_delta_base_version!r}"
+                )
         delta = TrainableDelta.from_wire_dict(state_payload)
         return apply_delta_to_state(base_state, delta, spec)
     return TrainableState.from_wire_dict(state_payload)
@@ -854,7 +871,14 @@ class _AsyncSyncWorker:
 
             if reply is not None and reply.state_payload is not None:
                 t_dec0 = time.monotonic()
-                res.master_state = _decode_reply_state(reply.state_payload, base_state, self._spec)
+                res.master_state = _decode_reply_state(
+                    reply.state_payload,
+                    base_state,
+                    self._spec,
+                    expected_base_version=base_version,
+                    reply_state_kind=reply.state_kind,
+                    reply_delta_base_version=reply.delta_base_version,
+                )
                 res.decode_seconds = max(0.0, time.monotonic() - t_dec0)
         except BaseException as exc:
             res.fatal_error = exc
@@ -1205,6 +1229,9 @@ class FederatedWorkerRunner:
             sync_timeout=cfg.sync_timeout,
             max_payload_bytes=cfg.max_payload_bytes,
             reconnect_max_backoff=cfg.reconnect_max_backoff,
+            quic_streams=cfg.quic_streams,
+            quic_fallback=cfg.quic_fallback,
+            wire_compression=cfg.wire_compression,
         )
 
         worker_id: int | None = None
@@ -1297,9 +1324,12 @@ class FederatedWorkerRunner:
                         sync_timeout=cfg.sync_timeout,
                         max_payload_bytes=cfg.max_payload_bytes,
                         reconnect_max_backoff=cfg.reconnect_max_backoff,
+                        quic_streams=cfg.quic_streams,
+                        quic_fallback=cfg.quic_fallback,
+                        wire_compression=cfg.wire_compression,
                     )
                     try:
-                        return probe_client.register(
+                        reg_resp = probe_client.register(
                             info["config_sha256"],
                             info["frozen_sha256"],
                             requested_worker_id=cfg.node_id,
@@ -1311,6 +1341,13 @@ class FederatedWorkerRunner:
                             hostname=self._hostname,
                             stop_check=_should_stop,
                         )
+                        if (
+                            probe_client.active_transport_proto == "tls"
+                            and client.scheme == "quic"
+                            and client.active_transport_proto == "quic"
+                        ):
+                            client._switch_to_tls_fallback("inherited fallback from register")
+                        return reg_resp
                     except (AuthenticationError, HandshakeMismatchError):
                         raise
                     except WorkerQuarantinedError:
@@ -1333,6 +1370,8 @@ class FederatedWorkerRunner:
                         if _sleep_interruptible(delay, _should_stop):
                             exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
                             return None
+                    finally:
+                        probe_client.close()
 
             def _reregister_budget() -> float:
                 return (
@@ -1413,6 +1452,7 @@ class FederatedWorkerRunner:
                     session_id = str(reg.session_id)
                     coordinator_epoch = str(reg.coordinator_epoch)
                     adopted = self._adopt_swarm_policy(reg)
+                    client.set_wire_compression(adopted["wire_compression"])
                     eff_merge_rule = adopted["merge_rule"]
                     eff_payload_kind = adopted["payload_kind"]
                     self._log(
@@ -2203,7 +2243,14 @@ class FederatedWorkerRunner:
 
                             new_state = async_res.master_state
                             if new_state is None and reply.state_payload is not None:
-                                new_state = _decode_reply_state(reply.state_payload, base_state, spec)
+                                new_state = _decode_reply_state(
+                                    reply.state_payload,
+                                    base_state,
+                                    spec,
+                                    expected_base_version=base_version,
+                                    reply_state_kind=reply.state_kind,
+                                    reply_delta_base_version=reply.delta_base_version,
+                                )
 
                             dt_apply = 0.0
                             if new_state is not None:
@@ -2449,7 +2496,14 @@ class FederatedWorkerRunner:
                         dt_apply = 0.0
                         if reply.state_payload is not None:
                             t_dec_ap0 = time.monotonic()
-                            new_state = _decode_reply_state(reply.state_payload, base_state, spec)
+                            new_state = _decode_reply_state(
+                                reply.state_payload,
+                                base_state,
+                                spec,
+                                expected_base_version=base_version,
+                                reply_state_kind=reply.state_kind,
+                                reply_delta_base_version=reply.delta_base_version,
+                            )
                             assert new_state is not None
                             island.apply_trainable_state(
                                 new_state,
@@ -2485,6 +2539,7 @@ class FederatedWorkerRunner:
                         coordinator_epoch=coordinator_epoch or None,
                         reason=exit_reason,
                     )
+                client.close()
                 island.shutdown()
 
         denom_util = train_seconds + snapshot_seconds + sync_stall_seconds + apply_seconds
@@ -2502,6 +2557,7 @@ class FederatedWorkerRunner:
             "label": cfg.label,
             "pid": os.getpid(),
             "master": cfg.master,
+            "transport_proto": client.active_transport_proto,
             "merge_rule": eff_merge_rule,
             "payload_kind": eff_payload_kind,
             "async_sync_enabled": bool(eff_async_sync_used),
@@ -2682,14 +2738,21 @@ def join_federated_swarm(
         if env_tok and env_tok.strip():
             eff_token = env_tok
 
+    ov_map = federated_overrides if isinstance(federated_overrides, Mapping) else {}
     client = FederatedClient(
         master_uri,
         token=eff_token,
         tls_pin=tls_pin,
         connect_timeout=connect_timeout,
         sync_timeout=sync_timeout,
+        quic_streams=int(ov_map.get("quic_streams", _DEFAULT_FEDERATED_CONFIG.quic_streams)),
+        quic_fallback=bool(ov_map.get("quic_fallback", _DEFAULT_FEDERATED_CONFIG.quic_fallback)),
+        wire_compression=str(ov_map.get("wire_compression", _DEFAULT_FEDERATED_CONFIG.wire_compression)),
     )
-    fetched = client.fetch_contract(retry_connect=True)
+    try:
+        fetched = client.fetch_contract(retry_connect=True)
+    finally:
+        client.close()
     raw_contract = fetched.get("contract")
     if not isinstance(raw_contract, Mapping):
         raise TransportError(

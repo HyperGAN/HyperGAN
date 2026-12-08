@@ -25,10 +25,12 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import random
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -40,22 +42,26 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
 
 if TYPE_CHECKING:
     import torch
 
 _T = TypeVar("_T")
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAGIC",
     "PROTOCOL_VERSION",
     "DEFAULT_MAX_PAYLOAD_BYTES",
     "VALID_PHASES",
+    "VALID_TRANSPORTS",
+    "VALID_WIRE_COMPRESSIONS",
     "TransportError",
     "ConnectionClosedError",
     "PayloadTooLargeError",
@@ -63,11 +69,16 @@ __all__ = [
     "HandshakeMismatchError",
     "ReRegisterRequiredError",
     "WorkerQuarantinedError",
+    "RpcResponder",
     "WorkerRecord",
     "PendingSync",
     "RegisterResponse",
     "ActiveResponse",
     "SyncResponse",
+    "is_zstd_available",
+    "resolve_compression_codec",
+    "compress_blob",
+    "decompress_blob",
     "parse_bind_address",
     "parse_master_uri",
     "parse_master_uri_full",
@@ -83,6 +94,20 @@ MAGIC: bytes = b"HGFD"
 PROTOCOL_VERSION: int = 1
 DEFAULT_MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
 VALID_PHASES: tuple[str, ...] = ("warmup", "active", "cooldown", "restarting", "stopped")
+VALID_TRANSPORTS: tuple[str, ...] = ("tcp", "quic", "dual")
+VALID_WIRE_COMPRESSIONS: tuple[str, ...] = ("none", "auto", "zstd", "zlib")
+_COMPRESS_MIN_BYTES: int = 4096
+_COMPRESS_MAX_RATIO: float = 0.98
+
+try:
+    from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+except ImportError:
+    _stdlib_zstd = None
+
+try:
+    import zstandard as _zstandard_pkg  # type: ignore[import-not-found]
+except ImportError:
+    _zstandard_pkg = None
 
 _PREFIX_STRUCT = struct.Struct(">4sHI")  # magic (4B), proto_ver (2B), header_len (4B)
 _BLOB_LEN_STRUCT = struct.Struct(">Q")  # blob_len (8B)
@@ -745,6 +770,196 @@ def unpack_payload(
     return _decode(header_payload)
 
 
+# ==============================================================================
+# Wire Blob Compression Helpers (zstd / zlib with Zip-Bomb DoS Guards)
+# ==============================================================================
+
+
+def is_zstd_available() -> bool:
+    """Return True if Python 3.14+ stdlib ``compression.zstd`` or ``zstandard`` is available."""
+    return _stdlib_zstd is not None or _zstandard_pkg is not None
+
+
+def resolve_compression_codec(wire_compression: str, *, allow_zstd: bool = True) -> str:
+    """Resolve ``"none" | "auto" | "zstd" | "zlib"`` to a concrete codec name."""
+    if not isinstance(wire_compression, str) or wire_compression not in VALID_WIRE_COMPRESSIONS:
+        raise ValueError(
+            f"Invalid wire_compression {wire_compression!r}; expected one of {VALID_WIRE_COMPRESSIONS}"
+        )
+    if wire_compression == "none":
+        return "none"
+    if wire_compression == "zlib":
+        return "zlib"
+    if wire_compression in ("auto", "zstd"):
+        if allow_zstd and is_zstd_available():
+            return "zstd"
+        return "zlib"
+    return "none"
+
+
+def compress_blob(
+    blob: bytes | bytearray | memoryview,
+    codec: str,
+    *,
+    min_bytes: int = _COMPRESS_MIN_BYTES,
+    allow_zstd: bool = True,
+) -> tuple[bytes | memoryview, str, int]:
+    """Compress ``blob`` if ``len(blob) > min_bytes`` and compressed size < 98% of raw.
+
+    Returns ``(wire_blob, applied_codec, raw_len)``.
+    """
+    raw_view = memoryview(blob).cast("B") if len(blob) else memoryview(b"")
+    raw_len = len(raw_view)
+    effective = resolve_compression_codec(codec, allow_zstd=allow_zstd)
+    if effective == "none" or raw_len <= min_bytes:
+        return raw_view, "none", raw_len
+
+    if effective == "zstd":
+        if _stdlib_zstd is not None:
+            compressed = _stdlib_zstd.compress(raw_view, level=3)
+        elif _zstandard_pkg is not None:
+            compressed = _zstandard_pkg.ZstdCompressor(level=3).compress(raw_view)
+        else:
+            effective = "zlib"
+            compressed = zlib.compress(raw_view, level=1)
+    else:
+        compressed = zlib.compress(raw_view, level=1)
+
+    if len(compressed) < int(_COMPRESS_MAX_RATIO * raw_len):
+        return compressed, effective, raw_len
+    return raw_view, "none", raw_len
+
+
+def decompress_blob(
+    blob: bytes | bytearray | memoryview,
+    codec: str,
+    raw_blob_len: int,
+    *,
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+) -> bytearray:
+    """Decompress a frame blob with strict pre-allocation and streaming zip-bomb DoS guards."""
+    if type(raw_blob_len) is not int or raw_blob_len < 0:
+        raise TransportError(f"Invalid declared raw_blob_len: {raw_blob_len!r}")
+    if max_payload_bytes <= 0:
+        raise ValueError("max_payload_bytes must be positive")
+    if raw_blob_len > max_payload_bytes:
+        raise PayloadTooLargeError(
+            f"Declared raw_blob_len={raw_blob_len} exceeds max_payload_bytes={max_payload_bytes}"
+        )
+
+    limit = raw_blob_len + 1
+    wire_view = memoryview(blob).cast("B") if len(blob) else memoryview(b"")
+
+    if codec == "zstd":
+        if _stdlib_zstd is not None:
+            try:
+                decomp = _stdlib_zstd.ZstdDecompressor()
+                out = decomp.decompress(wire_view, max_length=limit)
+                if len(out) <= raw_blob_len and not decomp.eof:
+                    extra = decomp.decompress(b"", max_length=1)
+                    if extra:
+                        out = out + extra
+            except Exception as exc:
+                raise TransportError(f"Failed to decompress zstd frame blob: {exc}") from exc
+            if len(out) > raw_blob_len or not decomp.eof:
+                if len(out) > max_payload_bytes or not decomp.eof:
+                    raise PayloadTooLargeError(
+                        f"Decompressed zstd blob exceeds declared raw_blob_len={raw_blob_len} "
+                        f"(max_payload_bytes={max_payload_bytes})"
+                    )
+                raise TransportError(
+                    f"Decompressed zstd blob size mismatch: declared {raw_blob_len}, actual > {raw_blob_len}"
+                )
+        elif _zstandard_pkg is not None:
+            try:
+                dctx = _zstandard_pkg.ZstdDecompressor()
+                reader = dctx.stream_reader(bytes(wire_view), read_across_frames=False)
+                try:
+                    out = reader.read(limit)
+                finally:
+                    reader.close()
+            except Exception as exc:
+                raise TransportError(f"Failed to decompress zstd frame blob: {exc}") from exc
+            if len(out) > raw_blob_len:
+                if len(out) > max_payload_bytes:
+                    raise PayloadTooLargeError(
+                        f"Decompressed zstd blob exceeds max_payload_bytes={max_payload_bytes}"
+                    )
+                raise TransportError(
+                    f"Decompressed zstd blob size mismatch: declared {raw_blob_len}, actual > {raw_blob_len}"
+                )
+        else:
+            raise TransportError("Received zstd-compressed frame but no zstd codec is available")
+    elif codec == "zlib":
+        try:
+            decomp_z = zlib.decompressobj()
+            out = decomp_z.decompress(wire_view, limit)
+            if len(out) <= raw_blob_len and not decomp_z.eof and decomp_z.unconsumed_tail:
+                out += decomp_z.decompress(decomp_z.unconsumed_tail, 1)
+            if len(out) <= raw_blob_len and not decomp_z.eof:
+                out += decomp_z.flush(1)
+        except zlib.error as exc:
+            raise TransportError(f"Failed to decompress zlib frame blob: {exc}") from exc
+        if len(out) > raw_blob_len or not decomp_z.eof or decomp_z.unconsumed_tail:
+            if len(out) > max_payload_bytes or not decomp_z.eof:
+                raise PayloadTooLargeError(
+                    f"Decompressed zlib blob exceeds declared raw_blob_len={raw_blob_len} "
+                    f"(max_payload_bytes={max_payload_bytes})"
+                )
+            raise TransportError(
+                f"Decompressed zlib blob size mismatch: declared {raw_blob_len}, actual > {raw_blob_len}"
+            )
+    else:
+        raise TransportError(f"Unsupported blob_compression codec: {codec!r}")
+
+    if len(out) > max_payload_bytes:
+        raise PayloadTooLargeError(
+            f"Decompressed blob length {len(out)} exceeds max_payload_bytes={max_payload_bytes}"
+        )
+    if len(out) != raw_blob_len:
+        raise TransportError(
+            f"Decompressed {codec} blob size mismatch: declared {raw_blob_len}, actual {len(out)}"
+        )
+    return bytearray(out)
+
+
+def _decompress_received_frame_blob(
+    header: dict[str, Any],
+    header_len: int,
+    blob_buf: bytearray,
+    *,
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+) -> tuple[bytearray, int]:
+    """Validate and decompress ``blob_buf`` according to ``header['blob_compression']``.
+
+    Enforces ``raw_blob_len <= max_payload_bytes`` and ``header_len + raw_blob_len <= max_payload_bytes``
+    BEFORE allocating or invoking any decompressor. Returns ``(decompressed_buf, bytes_saved)``.
+    """
+    codec = header.get("blob_compression")
+    if codec is None or codec == "none":
+        return blob_buf, 0
+    if not isinstance(codec, str) or codec not in ("zstd", "zlib"):
+        raise TransportError(f"Unsupported frame blob_compression codec: {codec!r}")
+    raw_blob_len = header.get("raw_blob_len")
+    if type(raw_blob_len) is not int or raw_blob_len < 0:
+        raise TransportError(
+            f"Compressed frame ({codec}) requires non-negative integer raw_blob_len, got {raw_blob_len!r}"
+        )
+    if raw_blob_len > max_payload_bytes or (header_len + raw_blob_len) > max_payload_bytes:
+        raise PayloadTooLargeError(
+            f"Compressed frame declared raw_blob_len={raw_blob_len} (+ {header_len}B header) "
+            f"exceeds max_payload_bytes={max_payload_bytes}"
+        )
+    wire_len = len(blob_buf)
+    decompressed = decompress_blob(
+        blob_buf,
+        codec,
+        raw_blob_len,
+        max_payload_bytes=max_payload_bytes,
+    )
+    return decompressed, max(0, len(decompressed) - wire_len)
+
+
 @dataclass(frozen=True)
 class _PackedSnapshot:
     """Immutable pre-packed tensor payload and wire JSON fragment cached per snapshot version."""
@@ -752,6 +967,9 @@ class _PackedSnapshot:
     packed_meta: dict[str, Any]
     blob: memoryview
     payload_tensors_json_suffix: bytes
+    blob_compression: str = "none"
+    raw_blob_len: int = 0
+    bytes_saved_compression: int = 0
 
 
 class _PrepackedReplyHeader(dict):
@@ -773,9 +991,26 @@ def _strip_optimizers_payload(payload: Any) -> Any:
     return payload
 
 
-def _pack_snapshot(obj: Any) -> _PackedSnapshot:
-    packed_meta, blob_view = pack_payload(obj)
-    ro_blob = blob_view.toreadonly()
+def _pack_snapshot(
+    obj: Any,
+    *,
+    wire_compression: str = "none",
+    allow_zstd: bool = True,
+) -> _PackedSnapshot:
+    packed_meta, raw_blob_view = pack_payload(obj)
+    raw_len = len(raw_blob_view)
+    if wire_compression != "none":
+        wire_blob, applied_codec, raw_len = compress_blob(
+            raw_blob_view,
+            wire_compression,
+            allow_zstd=allow_zstd,
+        )
+        ro_blob = memoryview(wire_blob).cast("B").toreadonly()
+        saved = max(0, raw_len - len(ro_blob)) if applied_codec != "none" else 0
+    else:
+        ro_blob = raw_blob_view.toreadonly()
+        applied_codec = "none"
+        saved = 0
     try:
         payload_json = json.dumps(
             packed_meta["payload"],
@@ -796,6 +1031,9 @@ def _pack_snapshot(obj: Any) -> _PackedSnapshot:
         packed_meta=packed_meta,
         blob=ro_blob,
         payload_tensors_json_suffix=suffix,
+        blob_compression=applied_codec,
+        raw_blob_len=raw_len,
+        bytes_saved_compression=saved,
     )
 
 
@@ -804,12 +1042,158 @@ def _build_prepacked_reply_header(
     snap: _PackedSnapshot,
 ) -> _PrepackedReplyHeader:
     envelope = {k: v for k, v in reply.items() if k not in ("payload", "tensors")}
+    if snap.blob_compression != "none":
+        envelope["blob_compression"] = snap.blob_compression
+        envelope["raw_blob_len"] = snap.raw_blob_len
+    else:
+        envelope.pop("blob_compression", None)
+        envelope.pop("raw_blob_len", None)
     return _PrepackedReplyHeader(envelope, snap.payload_tensors_json_suffix)
 
 
+def _serialize_header_bytes(header: dict[str, Any]) -> bytes:
+    """Serialize a plain dict or ``_PrepackedReplyHeader`` into compact UTF-8 JSON bytes."""
+    try:
+        if isinstance(header, _PrepackedReplyHeader) and header._prepacked_suffix:
+            envelope_bytes = json.dumps(
+                dict(header),
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            if envelope_bytes == b"{}":
+                return b"{" + header._prepacked_suffix[1:]
+            return envelope_bytes[:-1] + header._prepacked_suffix
+        return json.dumps(
+            header,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise TransportError(f"Failed to serialize frame header to JSON: {exc}") from exc
+
+
+def _prepare_outbound_frame(
+    header: dict[str, Any],
+    blob: bytes | bytearray | memoryview,
+    *,
+    max_payload_bytes: int,
+    wire_compression: str = "none",
+    allow_zstd: bool = True,
+) -> tuple[bytes, memoryview]:
+    """Optionally compress ``blob``, serialize ``header``, and enforce ``max_payload_bytes``."""
+    if not isinstance(header, dict):
+        raise TypeError("Frame header must be a dict")
+    if max_payload_bytes <= 0:
+        raise ValueError("max_payload_bytes must be positive")
+
+    raw_view = memoryview(blob).cast("B") if len(blob) else memoryview(b"")
+    effective_header = header
+    blob_view = raw_view
+    declared_raw_len: int | None = None
+
+    existing_codec = header.get("blob_compression")
+    if existing_codec not in (None, "none"):
+        raw_len_hdr = header.get("raw_blob_len")
+        if type(raw_len_hdr) is int:
+            declared_raw_len = raw_len_hdr
+    elif wire_compression != "none" and len(raw_view) > _COMPRESS_MIN_BYTES:
+        comp_blob, applied_codec, raw_len = compress_blob(
+            raw_view,
+            wire_compression,
+            allow_zstd=allow_zstd,
+        )
+        if applied_codec != "none":
+            blob_view = memoryview(comp_blob).cast("B")
+            declared_raw_len = raw_len
+            if isinstance(header, _PrepackedReplyHeader):
+                env = dict(header)
+                env["blob_compression"] = applied_codec
+                env["raw_blob_len"] = raw_len
+                effective_header = _PrepackedReplyHeader(env, header._prepacked_suffix)
+            else:
+                effective_header = dict(header)
+                effective_header["blob_compression"] = applied_codec
+                effective_header["raw_blob_len"] = raw_len
+
+    header_bytes = _serialize_header_bytes(effective_header)
+    header_len = len(header_bytes)
+    if header_len == 0 or header_len > 0xFFFFFFFF:
+        raise PayloadTooLargeError(f"Header length out of uint32 range: {header_len}")
+
+    blob_len = len(blob_view)
+    if header_len > max_payload_bytes or blob_len > max_payload_bytes or (header_len + blob_len) > max_payload_bytes:
+        raise PayloadTooLargeError(
+            f"Frame payload ({header_len}B header + {blob_len}B blob) exceeds max_payload_bytes={max_payload_bytes}"
+        )
+    if declared_raw_len is not None and (
+        declared_raw_len > max_payload_bytes or (header_len + declared_raw_len) > max_payload_bytes
+    ):
+        raise PayloadTooLargeError(
+            f"Compressed frame raw payload ({header_len}B header + {declared_raw_len}B raw blob) "
+            f"exceeds max_payload_bytes={max_payload_bytes}"
+        )
+    return header_bytes, blob_view
+
+
 # ==============================================================================
-# Binary Frame I/O
+# Binary Frame I/O & RpcResponder Protocol
 # ==============================================================================
+
+
+class RpcResponder(Protocol):
+    """Transport-agnostic reply sink shared by TCP/TLS and QUIC coordinator listeners."""
+
+    @property
+    def remote_addr(self) -> str: ...
+
+    @property
+    def transport_proto(self) -> str: ...
+
+    def send_frame(
+        self,
+        header: dict[str, Any],
+        blob: bytes | bytearray | memoryview = b"",
+        *,
+        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+        on_chunk_sent: Callable[[int], None] | None = None,
+    ) -> int: ...
+
+
+class _TcpRpcResponder:
+    """``RpcResponder`` implementation wrapping a TCP or TLS ``socket.socket``."""
+
+    __slots__ = ("_sock", "_remote_addr", "_transport_proto")
+
+    def __init__(self, sock: socket.socket, remote_addr: str, *, transport_proto: str = "tcp") -> None:
+        self._sock = sock
+        self._remote_addr = str(remote_addr)
+        self._transport_proto = str(transport_proto)
+
+    @property
+    def remote_addr(self) -> str:
+        return self._remote_addr
+
+    @property
+    def transport_proto(self) -> str:
+        return self._transport_proto
+
+    def send_frame(
+        self,
+        header: dict[str, Any],
+        blob: bytes | bytearray | memoryview = b"",
+        *,
+        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+        on_chunk_sent: Callable[[int], None] | None = None,
+    ) -> int:
+        return send_frame(
+            self._sock,
+            header,
+            blob,
+            max_payload_bytes=max_payload_bytes,
+            on_chunk_sent=on_chunk_sent,
+        )
 
 
 def _sendall_chunked(
@@ -866,48 +1250,20 @@ def send_frame(
     *,
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
     on_chunk_sent: Callable[[int], None] | None = None,
+    wire_compression: str = "none",
 ) -> int:
     """Write a length-prefixed, SHA-256-authenticated binary frame to ``sock``.
 
     Returns the total number of wire bytes written.
     """
-    if not isinstance(header, dict):
-        raise TypeError("Frame header must be a dict")
-    if max_payload_bytes <= 0:
-        raise ValueError("max_payload_bytes must be positive")
-
-    try:
-        if isinstance(header, _PrepackedReplyHeader) and header._prepacked_suffix:
-            envelope_bytes = json.dumps(
-                dict(header),
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            ).encode("utf-8")
-            if envelope_bytes == b"{}":
-                header_bytes = b"{" + header._prepacked_suffix[1:]
-            else:
-                header_bytes = envelope_bytes[:-1] + header._prepacked_suffix
-        else:
-            header_bytes = json.dumps(
-                header,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise TransportError(f"Failed to serialize frame header to JSON: {exc}") from exc
-
+    header_bytes, blob_view = _prepare_outbound_frame(
+        header,
+        blob,
+        max_payload_bytes=max_payload_bytes,
+        wire_compression=wire_compression,
+    )
     header_len = len(header_bytes)
-    if header_len == 0 or header_len > 0xFFFFFFFF:
-        raise PayloadTooLargeError(f"Header length out of uint32 range: {header_len}")
-
-    blob_view = memoryview(blob).cast("B") if len(blob) else memoryview(b"")
     blob_len = len(blob_view)
-    if header_len > max_payload_bytes or blob_len > max_payload_bytes or (header_len + blob_len) > max_payload_bytes:
-        raise PayloadTooLargeError(
-            f"Frame payload ({header_len}B header + {blob_len}B blob) exceeds max_payload_bytes={max_payload_bytes}"
-        )
 
     prefix = _PREFIX_STRUCT.pack(MAGIC, PROTOCOL_VERSION, header_len)
     blob_len_bytes = _BLOB_LEN_STRUCT.pack(blob_len)
@@ -935,12 +1291,12 @@ def send_frame(
     return _PREFIX_STRUCT.size + header_len + _BLOB_LEN_STRUCT.size + blob_len + _DIGEST_SIZE
 
 
-def _recv_frame_with_size(
+def _recv_frame_full(
     sock: socket.socket,
     *,
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
     allow_clean_eof: bool = False,
-) -> tuple[dict[str, Any], bytearray, int]:
+) -> tuple[dict[str, Any], bytearray, int, int]:
     if max_payload_bytes <= 0:
         raise ValueError("max_payload_bytes must be positive")
 
@@ -999,8 +1355,29 @@ def _recv_frame_with_size(
     if not isinstance(header, dict):
         raise TransportError(f"Frame header JSON must decode to a dict, got {type(header).__name__}")
 
+    blob_buf, bytes_saved = _decompress_received_frame_blob(
+        header,
+        header_len,
+        blob_buf,
+        max_payload_bytes=max_payload_bytes,
+    )
+
     total_wire_bytes = (
         _PREFIX_STRUCT.size + header_len + _BLOB_LEN_STRUCT.size + blob_len + _DIGEST_SIZE
+    )
+    return header, blob_buf, total_wire_bytes, bytes_saved
+
+
+def _recv_frame_with_size(
+    sock: socket.socket,
+    *,
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+    allow_clean_eof: bool = False,
+) -> tuple[dict[str, Any], bytearray, int]:
+    header, blob_buf, total_wire_bytes, _ = _recv_frame_full(
+        sock,
+        max_payload_bytes=max_payload_bytes,
+        allow_clean_eof=allow_clean_eof,
     )
     return header, blob_buf, total_wire_bytes
 
@@ -1013,7 +1390,7 @@ def recv_frame(
     """Receive and verify a single binary frame from ``sock``.
 
     Enforces magic, protocol version, ``max_payload_bytes`` prior to allocation,
-    exact reads, and trailing SHA-256 verification.
+    exact reads, trailing SHA-256 verification, and bounded decompression.
     """
     header, blob_buf, _ = _recv_frame_with_size(
         sock,
@@ -1066,6 +1443,7 @@ class WorkerRecord:
     gpu_util_pct: float | None = None
     sync_stall_ms_ema: float | None = None
     async_overlap_enabled: bool = False
+    transport_proto: str = "tcp"
 
 
 @dataclass
@@ -1086,6 +1464,8 @@ class PendingSync:
     _reply_snapshot: _PackedSnapshot | None = field(default=None, repr=False)
     _reply_snapshot_ref: tuple[int, int, bool] | None = field(default=None, repr=False)
     _reply_strip_opt: bool = field(default=False, repr=False)
+    _reply_delta_payload: Any = field(default=None, repr=False)
+    _reply_delta_base_version: int | None = field(default=None, repr=False)
     session_id: str | None = None
     sync_id: str | None = None
     base_master_step: int = 0
@@ -1144,6 +1524,8 @@ class SyncResponse:
     bytes_sent: int = 0
     bytes_received: int = 0
     coordinator_epoch: str = ""
+    state_kind: str = "full"
+    delta_base_version: int | None = None
 
 
 # ==============================================================================
@@ -1278,11 +1660,16 @@ class _CoordinatorRequestHandler(socketserver.BaseRequestHandler):
             if isinstance(self.client_address, tuple) and len(self.client_address) >= 2
             else str(self.client_address)
         )
+        responder = _TcpRpcResponder(
+            sock,
+            remote_addr,
+            transport_proto="tls" if wrapped_tls else "tcp",
+        )
 
         try:
             while True:
                 try:
-                    header, blob_buf, bytes_in = _recv_frame_with_size(
+                    header, blob_buf, bytes_in, bytes_saved_in = _recv_frame_full(
                         sock,
                         max_payload_bytes=coord._max_payload_bytes,
                         allow_clean_eof=True,
@@ -1304,7 +1691,13 @@ class _CoordinatorRequestHandler(socketserver.BaseRequestHandler):
                 except OSError:
                     return
 
-                keep_open = coord._dispatch_rpc(sock, remote_addr, header, blob_buf, bytes_in)
+                keep_open = coord._dispatch_rpc(
+                    responder,
+                    header,
+                    blob_buf,
+                    bytes_in,
+                    bytes_saved_in=bytes_saved_in,
+                )
                 if not keep_open:
                     return
         finally:
@@ -1316,7 +1709,7 @@ class _CoordinatorRequestHandler(socketserver.BaseRequestHandler):
 
 
 class FederatedCoordinatorServer:
-    """Thread-safe binary TCP/TLS coordinator for hierarchical async federated training."""
+    """Thread-safe binary TCP/TLS and QUIC coordinator for hierarchical async federated training."""
 
     def __init__(
         self,
@@ -1332,9 +1725,12 @@ class FederatedCoordinatorServer:
         sync_timeout: float = 120.0,
         poll_timeout: float = 5.0,
         socket_timeout: float | None = None,
-        tls: str = "off",
+        tls: str | None = None,
         tls_cert: str | None = None,
         tls_key: str | None = None,
+        transport: str = "tcp",
+        quic_streams: int = 4,
+        wire_compression: str = "none",
         max_connections: int = 256,
         max_concurrent_transfers: int = 4,
         dead_socket_timeout: float | None = None,
@@ -1369,9 +1765,23 @@ class FederatedCoordinatorServer:
             raise ValueError("poll_timeout must be positive")
         if socket_timeout is not None and socket_timeout <= 0:
             raise ValueError("socket_timeout must be positive")
-        if tls not in _VALID_TLS_MODES:
-            raise ValueError(f"Invalid tls mode {tls!r}; expected one of {_VALID_TLS_MODES}")
-        if tls == "cert" and (not tls_cert or not tls_key):
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError(f"Invalid transport {transport!r}; expected one of {VALID_TRANSPORTS}")
+        if type(quic_streams) is not int or quic_streams < 1 or quic_streams > 16:
+            raise ValueError(f"quic_streams must be an int in 1..16, got {quic_streams!r}")
+        if wire_compression not in VALID_WIRE_COMPRESSIONS:
+            raise ValueError(
+                f"Invalid wire_compression {wire_compression!r}; expected one of {VALID_WIRE_COMPRESSIONS}"
+            )
+        if tls is None:
+            resolved_tls = "auto" if transport in ("quic", "dual") else "off"
+        else:
+            resolved_tls = str(tls)
+        if resolved_tls not in _VALID_TLS_MODES:
+            raise ValueError(f"Invalid tls mode {resolved_tls!r}; expected one of {_VALID_TLS_MODES}")
+        if transport in ("quic", "dual") and resolved_tls == "off":
+            raise ValueError(f"transport={transport!r} requires TLS (tls='auto' or tls='cert')")
+        if resolved_tls == "cert" and (not tls_cert or not tls_key):
             raise ValueError("tls_cert and tls_key are required when tls == 'cert'")
         if max_connections < 1:
             raise ValueError("max_connections must be >= 1")
@@ -1394,6 +1804,9 @@ class FederatedCoordinatorServer:
 
         self._host = str(host)
         self._port = int(port)
+        self._transport = str(transport)
+        self._quic_streams = int(quic_streams)
+        self._wire_compression = str(wire_compression)
         self._token_bytes: bytes | None = (
             token.encode("utf-8") if (token is not None and token != "") else None
         )
@@ -1413,9 +1826,11 @@ class FederatedCoordinatorServer:
             else max(300.0, float(sync_timeout), float(worker_lease_seconds) * 2.0)
         )
 
-        self._tls_mode = str(tls)
+        self._tls_mode = resolved_tls
         self._tls_cert_path: str | None = str(tls_cert) if tls_cert else None
         self._tls_key_path: str | None = str(tls_key) if tls_key else None
+        self._resolved_tls_cert_path: str | None = None
+        self._resolved_tls_key_path: str | None = None
         self._tls_tempdir: str | None = None
         self._ssl_context: ssl.SSLContext | None = None
         self._tls_pin: str | None = None
@@ -1471,6 +1886,8 @@ class FederatedCoordinatorServer:
         self._latest_state_version: int = 0
         self._snapshot_pack_lock = threading.Lock()
         self._packed_snapshot_cache: dict[tuple[int, bool], _PackedSnapshot] = {}
+        self._packed_snapshot_zlib_cache: dict[tuple[int, bool], _PackedSnapshot] = {}
+        self._packed_delta_cache: dict[tuple[int, int, bool], _PackedSnapshot] = {}
         self._snapshot_pack_count: int = 0
         self._snapshot_cache_hits: int = 0
 
@@ -1484,10 +1901,16 @@ class FederatedCoordinatorServer:
         self._total_syncs: int = 0
         self._bytes_in: int = 0
         self._bytes_out: int = 0
+        self._delta_replies_sent: int = 0
+        self._full_replies_sent: int = 0
+        self._bytes_saved_delta: int = 0
+        self._bytes_saved_compression: int = 0
         self._rejected_connections: int = 0
         self._active_rpc_handlers: int = 0
 
         self._tcp_server: _CoordinatorTCPServer | None = None
+        self._quic_server: Any = None
+        self._executor: ThreadPoolExecutor | None = None
         self._serve_thread: threading.Thread | None = None
         self._sweeper_thread: threading.Thread | None = None
         self._bound_address: tuple[str, int] | None = None
@@ -1501,6 +1924,8 @@ class FederatedCoordinatorServer:
         if self._tls_mode == "off":
             self._ssl_context = None
             self._tls_pin = None
+            self._resolved_tls_cert_path = None
+            self._resolved_tls_key_path = None
             return
         if self._tls_mode == "auto":
             tempdir = tempfile.mkdtemp(prefix="hypergan-fed-tls-")
@@ -1518,6 +1943,8 @@ class FederatedCoordinatorServer:
                 raise
             self._ssl_context = ctx
             self._tls_pin = pin
+            self._resolved_tls_cert_path = cert_path
+            self._resolved_tls_key_path = key_path
             return
         if self._tls_mode == "cert":
             assert self._tls_cert_path is not None and self._tls_key_path is not None
@@ -1525,6 +1952,8 @@ class FederatedCoordinatorServer:
                 pin = _cert_pem_to_pin(fh.read())
             self._ssl_context = _build_server_ssl_context(self._tls_cert_path, self._tls_key_path)
             self._tls_pin = pin
+            self._resolved_tls_cert_path = self._tls_cert_path
+            self._resolved_tls_key_path = self._tls_key_path
 
     def _cleanup_tls_tempdir(self) -> None:
         tempdir = self._tls_tempdir
@@ -1553,40 +1982,125 @@ class FederatedCoordinatorServer:
         with self._cond:
             self._rejected_connections += 1
 
+    def _start_quic_listener(self, host: str, port: int) -> Any:
+        from .quic_transport import QuicCoordinatorServer
+
+        assert self._resolved_tls_cert_path is not None and self._resolved_tls_key_path is not None
+        quic_srv = QuicCoordinatorServer(
+            host=host,
+            port=port,
+            coordinator=self,
+            cert_path=self._resolved_tls_cert_path,
+            key_path=self._resolved_tls_key_path,
+            quic_streams=self._quic_streams,
+            worker_lease_seconds=self._worker_lease_seconds,
+            max_payload_bytes=self._max_payload_bytes,
+            max_connections=self._max_connections,
+        )
+        quic_srv.start()
+        return quic_srv
+
     def start(self) -> FederatedCoordinatorServer:
-        """Bind the TCP/TLS socket synchronously and launch accept + lease-sweeper loops."""
+        """Bind TCP/TLS and/or QUIC sockets synchronously and launch accept + lease-sweeper loops."""
         with self._cond:
-            if self._tcp_server is not None:
+            if self._tcp_server is not None or self._quic_server is not None:
                 return self
             if self._stopped:
                 raise RuntimeError("FederatedCoordinatorServer cannot be restarted after stop()")
             self._setup_tls()
+            tcp_server: _CoordinatorTCPServer | None = None
+            quic_server: Any = None
+            executor: ThreadPoolExecutor | None = None
             try:
-                tcp_server = _CoordinatorTCPServer(
-                    (self._host, self._port),
-                    _CoordinatorRequestHandler,
-                    self,
-                    max_connections=self._max_connections,
-                )
+                if self._transport == "tcp":
+                    tcp_server = _CoordinatorTCPServer(
+                        (self._host, self._port),
+                        _CoordinatorRequestHandler,
+                        self,
+                        max_connections=self._max_connections,
+                    )
+                    addr = tcp_server.server_address
+                    bound_host, bound_port = str(addr[0]), int(addr[1])
+                elif self._transport == "quic":
+                    executor = ThreadPoolExecutor(
+                        max_workers=self._max_connections,
+                        thread_name_prefix=f"hypergan-fed-quic-{self._port}",
+                    )
+                    self._executor = executor
+                    quic_server = self._start_quic_listener(self._host, self._port)
+                    bound_host, bound_port = quic_server.bound_address
+                else:  # dual
+                    executor = ThreadPoolExecutor(
+                        max_workers=self._max_connections,
+                        thread_name_prefix=f"hypergan-fed-dual-{self._port}",
+                    )
+                    self._executor = executor
+                    max_attempts = 16 if self._port == 0 else 1
+                    last_os_err: OSError | None = None
+                    bound_host, bound_port = self._host, self._port
+                    for _attempt in range(max_attempts):
+                        cand_tcp = _CoordinatorTCPServer(
+                            (self._host, self._port),
+                            _CoordinatorRequestHandler,
+                            self,
+                            max_connections=self._max_connections,
+                        )
+                        addr = cand_tcp.server_address
+                        cand_host, cand_port = str(addr[0]), int(addr[1])
+                        try:
+                            cand_quic = self._start_quic_listener(cand_host, cand_port)
+                        except OSError as exc:
+                            last_os_err = exc
+                            try:
+                                cand_tcp.server_close()
+                            except Exception:
+                                pass
+                            if self._port != 0:
+                                raise
+                            continue
+                        tcp_server = cand_tcp
+                        quic_server = cand_quic
+                        bound_host, bound_port = cand_host, cand_port
+                        break
+                    if tcp_server is None or quic_server is None:
+                        raise OSError(
+                            f"Failed to co-bind dual TCP+QUIC listeners on {self._host}:{self._port}: {last_os_err}"
+                        )
             except Exception:
+                if quic_server is not None:
+                    try:
+                        quic_server.stop()
+                    except Exception:
+                        pass
+                if tcp_server is not None:
+                    try:
+                        tcp_server.server_close()
+                    except Exception:
+                        pass
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    self._executor = None
                 self._cleanup_tls_tempdir()
                 raise
-            addr = tcp_server.server_address
-            self._bound_address = (str(addr[0]), int(addr[1]))
+
+            self._bound_address = (bound_host, bound_port)
             self._tcp_server = tcp_server
+            self._quic_server = quic_server
             self._stop_event.clear()
-            thread = threading.Thread(
-                target=tcp_server.serve_forever,
-                kwargs={"poll_interval": 0.05},
-                name=f"hypergan-fed-coord-{self._bound_address[1]}",
-                daemon=True,
-            )
-            self._serve_thread = thread
-            thread.start()
+
+            if tcp_server is not None:
+                thread = threading.Thread(
+                    target=tcp_server.serve_forever,
+                    kwargs={"poll_interval": 0.05},
+                    name=f"hypergan-fed-coord-{bound_port}",
+                    daemon=True,
+                )
+                self._serve_thread = thread
+                thread.start()
 
             sweeper = threading.Thread(
                 target=self._lease_sweeper_loop,
-                name=f"hypergan-fed-sweep-{self._bound_address[1]}",
+                name=f"hypergan-fed-sweep-{bound_port}",
                 daemon=True,
             )
             self._sweeper_thread = sweeper
@@ -1594,7 +2108,7 @@ class FederatedCoordinatorServer:
         return self
 
     def stop(self, *, drain_timeout: float = 1.0, phase: str | None = None) -> None:
-        """Transition to ``stopped`` (or ``restarting``), wake blocked workers cleanly, and shut down TCP/TLS."""
+        """Transition to ``stopped`` (or ``restarting``), wake blocked workers cleanly, and shut down TCP/TLS + QUIC."""
         self._stop_event.set()
         if phase is None:
             with self._cond:
@@ -1615,9 +2129,13 @@ class FederatedCoordinatorServer:
 
         with self._cond:
             tcp_server = self._tcp_server
+            quic_server = self._quic_server
+            executor = self._executor
             serve_thread = self._serve_thread
             sweeper_thread = self._sweeper_thread
             self._tcp_server = None
+            self._quic_server = None
+            self._executor = None
             self._serve_thread = None
             self._sweeper_thread = None
             self._stopped = True
@@ -1628,6 +2146,13 @@ class FederatedCoordinatorServer:
                 tcp_server.shutdown()
             finally:
                 tcp_server.server_close()
+        if quic_server is not None:
+            try:
+                quic_server.stop()
+            except Exception:
+                pass
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
         if serve_thread is not None and serve_thread.is_alive():
             serve_thread.join(timeout=5.0)
         if sweeper_thread is not None and sweeper_thread.is_alive():
@@ -1647,6 +2172,14 @@ class FederatedCoordinatorServer:
         return self._bound_address
 
     @property
+    def transport(self) -> str:
+        return self._transport
+
+    @property
+    def wire_compression(self) -> str:
+        return self._wire_compression
+
+    @property
     def tls_enabled(self) -> bool:
         return self._ssl_context is not None
 
@@ -1655,7 +2188,21 @@ class FederatedCoordinatorServer:
         return self._tls_pin
 
     @property
+    def quic_uri(self) -> str | None:
+        if self._transport not in ("quic", "dual") or self._bound_address is None:
+            return None
+        host, port = self._bound_address
+        base = _format_master_uri("quic", host, port)
+        if self._tls_pin:
+            return f"{base}?pin={self._tls_pin}"
+        return base
+
+    @property
     def uri(self) -> str:
+        if self._transport == "quic":
+            q = self.quic_uri
+            assert q is not None
+            return q
         host, port = self.bound_address
         scheme = "tls" if self._ssl_context is not None else "tcp"
         return _format_master_uri(scheme, host, port)
@@ -1663,6 +2210,8 @@ class FederatedCoordinatorServer:
     @property
     def pinned_uri(self) -> str:
         base = self.uri
+        if "?pin=" in base:
+            return base
         if self._ssl_context is not None and self._tls_pin:
             return f"{base}?pin={self._tls_pin}"
         return base
@@ -1739,7 +2288,10 @@ class FederatedCoordinatorServer:
     @property
     def active_connections(self) -> int:
         tcp_server = self._tcp_server
-        return tcp_server.active_connections if tcp_server is not None else 0
+        quic_server = self._quic_server
+        tcp_cnt = tcp_server.active_connections if tcp_server is not None else 0
+        quic_cnt = quic_server.active_connections if quic_server is not None else 0
+        return tcp_cnt + quic_cnt
 
     @property
     def rejected_connections(self) -> int:
@@ -1765,10 +2317,32 @@ class FederatedCoordinatorServer:
         with self._cond:
             return self._snapshot_cache_hits
 
+    @property
+    def delta_replies_sent(self) -> int:
+        with self._cond:
+            return self._delta_replies_sent
+
+    @property
+    def full_replies_sent(self) -> int:
+        with self._cond:
+            return self._full_replies_sent
+
+    @property
+    def bytes_saved_delta(self) -> int:
+        with self._cond:
+            return self._bytes_saved_delta
+
+    @property
+    def bytes_saved_compression(self) -> int:
+        with self._cond:
+            return self._bytes_saved_compression
+
     def status_snapshot(self) -> dict[str, Any]:
         """Return a lightweight JSON-serializable summary of coordinator telemetry."""
         with self._cond:
-            active_workers = sum(1 for rec in self._workers.values() if rec.active)
+            active_workers = sum(
+                1 for rec in self._workers.values() if rec.active and rec.state != "joining"
+            )
             stale_workers = sum(1 for rec in self._workers.values() if rec.active and rec.state == "stale")
             quarantined_workers = sum(1 for rec in self._workers.values() if rec.state == "quarantined")
             dropped_workers = sum(1 for rec in self._workers.values() if rec.state == "dropped")
@@ -1797,6 +2371,13 @@ class FederatedCoordinatorServer:
                 "snapshot_pack_count": self._snapshot_pack_count,
                 "snapshot_cache_hits": self._snapshot_cache_hits,
                 "tls_enabled": self._ssl_context is not None,
+                "transport": self._transport,
+                "quic_uri": self.quic_uri,
+                "wire_compression": self._wire_compression,
+                "delta_replies_sent": self._delta_replies_sent,
+                "full_replies_sent": self._full_replies_sent,
+                "bytes_saved_delta": self._bytes_saved_delta,
+                "bytes_saved_compression": self._bytes_saved_compression,
             }
 
     def roster_snapshot(self) -> list[dict[str, Any]]:
@@ -1819,6 +2400,7 @@ class FederatedCoordinatorServer:
                         "label": rec.label,
                         "hostname": rec.hostname,
                         "remote_addr": rec.remote_addr,
+                        "transport_proto": rec.transport_proto,
                         "gpu_name": rec.gpu_name,
                         "gpu_count": rec.gpu_count,
                         "batch_size": rec.batch_size,
@@ -1885,12 +2467,19 @@ class FederatedCoordinatorServer:
         self,
         *,
         strip_opt: bool = False,
+        allow_zstd: bool = True,
     ) -> tuple[_PackedSnapshot | None, tuple[int, int, bool, Any] | None]:
         """Capture cached snapshot entry or lazy-pack ref while holding ``self._cond``."""
         if self._latest_state_payload is None:
             return None, None
         key = (self._latest_state_version, bool(strip_opt))
-        cached = self._packed_snapshot_cache.get(key)
+        use_zlib_fallback = (
+            not allow_zstd
+            and self._wire_compression in ("auto", "zstd")
+            and is_zstd_available()
+        )
+        cache = self._packed_snapshot_zlib_cache if use_zlib_fallback else self._packed_snapshot_cache
+        cached = cache.get(key)
         if cached is not None:
             return cached, None
         return None, (
@@ -1907,36 +2496,96 @@ class FederatedCoordinatorServer:
         version: int,
         strip_opt: bool,
         fallback_payload: Any,
+        allow_zstd: bool = True,
     ) -> _PackedSnapshot:
-        """Lazily pack and cache immutable snapshot bytes once per ``(version, strip_opt)``."""
+        """Lazily pack and compress immutable snapshot bytes once per ``(version, strip_opt)``."""
         cache_key = (int(version), bool(strip_opt))
+        use_zlib_fallback = (
+            not allow_zstd
+            and self._wire_compression in ("auto", "zstd")
+            and is_zstd_available()
+        )
         with self._cond:
             if self._snapshot_seq == seq:
-                cached = self._packed_snapshot_cache.get(cache_key)
+                cache = self._packed_snapshot_zlib_cache if use_zlib_fallback else self._packed_snapshot_cache
+                cached = cache.get(cache_key)
                 if cached is not None:
                     self._snapshot_cache_hits += 1
                     return cached
         with self._snapshot_pack_lock:
             with self._cond:
                 if self._snapshot_seq == seq:
-                    cached = self._packed_snapshot_cache.get(cache_key)
+                    cache = self._packed_snapshot_zlib_cache if use_zlib_fallback else self._packed_snapshot_cache
+                    cached = cache.get(cache_key)
                     if cached is not None:
                         self._snapshot_cache_hits += 1
                         return cached
             source = _strip_optimizers_payload(fallback_payload) if strip_opt else fallback_payload
-            packed = _pack_snapshot(source)
+            if self._wire_compression == "none":
+                packed = _pack_snapshot(source)
+            else:
+                packed = _pack_snapshot(
+                    source,
+                    wire_compression=self._wire_compression,
+                    allow_zstd=not use_zlib_fallback,
+                )
             with self._cond:
                 self._snapshot_pack_count += 1
                 if self._snapshot_seq == seq:
-                    self._packed_snapshot_cache[cache_key] = packed
-                    if not strip_opt:
-                        self._latest_state_packed = (packed.packed_meta, packed.blob)
+                    if use_zlib_fallback:
+                        self._packed_snapshot_zlib_cache[cache_key] = packed
+                    else:
+                        self._packed_snapshot_cache[cache_key] = packed
+                        if not strip_opt:
+                            self._latest_state_packed = (packed.packed_meta, packed.blob)
+            return packed
+
+    def _get_or_pack_delta_reply(
+        self,
+        *,
+        seq: int,
+        base_version: int,
+        target_version: int,
+        delta_payload: Any,
+        allow_zstd: bool = True,
+    ) -> _PackedSnapshot:
+        """Lazily pack and compress a Master->Worker delta once per ``(base_version, target_version)``."""
+        use_zstd = not (
+            not allow_zstd
+            and self._wire_compression in ("auto", "zstd")
+            and is_zstd_available()
+        )
+        cache_key = (int(base_version), int(target_version), bool(use_zstd))
+        with self._cond:
+            if self._snapshot_seq == seq:
+                cached = self._packed_delta_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+        with self._snapshot_pack_lock:
+            with self._cond:
+                if self._snapshot_seq == seq:
+                    cached = self._packed_delta_cache.get(cache_key)
+                    if cached is not None:
+                        return cached
+            if self._wire_compression == "none":
+                packed = _pack_snapshot(delta_payload)
+            else:
+                packed = _pack_snapshot(
+                    delta_payload,
+                    wire_compression=self._wire_compression,
+                    allow_zstd=use_zstd,
+                )
+            with self._cond:
+                if self._snapshot_seq == seq:
+                    self._packed_delta_cache[cache_key] = packed
             return packed
 
     def _resolve_snapshot(
         self,
         cached: _PackedSnapshot | None,
         ref: tuple[int, int, bool, Any] | None,
+        *,
+        allow_zstd: bool = True,
     ) -> _PackedSnapshot | None:
         if cached is not None:
             with self._cond:
@@ -1950,6 +2599,7 @@ class FederatedCoordinatorServer:
             version=version,
             strip_opt=strip_opt,
             fallback_payload=payload,
+            allow_zstd=allow_zstd,
         )
 
     def publish_active(
@@ -1962,7 +2612,14 @@ class FederatedCoordinatorServer:
         lazy: bool = False,
     ) -> None:
         """Flip phase to ``active``, cache snapshot, and immediately wake warmup waiters."""
-        packed = _pack_snapshot(state_payload) if (state_payload is not None and not lazy) else None
+        if state_payload is not None and not lazy:
+            packed = (
+                _pack_snapshot(state_payload)
+                if self._wire_compression == "none"
+                else _pack_snapshot(state_payload, wire_compression=self._wire_compression)
+            )
+        else:
+            packed = None
         with self._cond:
             now = time.time()
             self._phase = "active"
@@ -1978,6 +2635,8 @@ class FederatedCoordinatorServer:
             self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
             self._packed_snapshot_cache.clear()
+            self._packed_snapshot_zlib_cache.clear()
+            self._packed_delta_cache.clear()
             if packed is not None:
                 self._packed_snapshot_cache[(int(master_version), False)] = packed
                 self._latest_state_packed = (packed.packed_meta, packed.blob)
@@ -2001,7 +2660,14 @@ class FederatedCoordinatorServer:
         lazy: bool = False,
     ) -> None:
         """Update cached trainable state snapshot for late-joining workers and wake waiters."""
-        packed = _pack_snapshot(state_payload) if (state_payload is not None and not lazy) else None
+        if state_payload is not None and not lazy:
+            packed = (
+                _pack_snapshot(state_payload)
+                if self._wire_compression == "none"
+                else _pack_snapshot(state_payload, wire_compression=self._wire_compression)
+            )
+        else:
+            packed = None
         with self._cond:
             self._master_version = int(master_version)
             self._master_step = int(master_step)
@@ -2015,6 +2681,8 @@ class FederatedCoordinatorServer:
             self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
             self._packed_snapshot_cache.clear()
+            self._packed_snapshot_zlib_cache.clear()
+            self._packed_delta_cache.clear()
             if packed is not None:
                 self._packed_snapshot_cache[(int(master_version), False)] = packed
                 self._latest_state_packed = (packed.packed_meta, packed.blob)
@@ -2079,7 +2747,7 @@ class FederatedCoordinatorServer:
             inactive = [
                 (rec.disconnected_at if rec.disconnected_at is not None else rec.last_seen, wid)
                 for wid, rec in self._workers.items()
-                if not rec.active
+                if not rec.active and rec.state != "joining"
             ]
             if len(inactive) > _MAX_INACTIVE_WORKERS:
                 inactive.sort()
@@ -2127,6 +2795,8 @@ class FederatedCoordinatorServer:
                         pending._reply_packed = None
                         pending._reply_snapshot = None
                         pending._reply_snapshot_ref = None
+                        pending._reply_delta_payload = None
+                        pending._reply_delta_base_version = None
                         pending.reply_payload = None
                         pending.reply_header = dict(quarantined_header)
                         pending.reply_event.set()
@@ -2225,6 +2895,8 @@ class FederatedCoordinatorServer:
         phase: str | None = None,
         reply_state_payload: Any = None,
         strip_reply_optimizers: bool = False,
+        reply_delta_payload: Any = None,
+        delta_base_version: int | None = None,
     ) -> None:
         """Populate ``pending``'s reply slot and wake its waiting worker handler thread."""
         deregister_event: dict[str, Any] | None = None
@@ -2312,6 +2984,18 @@ class FederatedCoordinatorServer:
             pending._reply_snapshot = reply_snap
             pending._reply_snapshot_ref = reply_snap_ref
             pending._reply_strip_opt = strip_flag
+            if (
+                pending.want_state
+                and effective_reply_payload is not None
+                and reply_delta_payload is not None
+                and delta_base_version is not None
+                and str(merge_status) == "merged"
+            ):
+                pending._reply_delta_payload = reply_delta_payload
+                pending._reply_delta_base_version = int(delta_base_version)
+            else:
+                pending._reply_delta_payload = None
+                pending._reply_delta_base_version = None
             pending.reply_payload = effective_reply_payload
             pending.reply_header = {
                 "status": "ok",
@@ -2355,6 +3039,8 @@ class FederatedCoordinatorServer:
                         pending._reply_packed = None
                         pending._reply_snapshot = None
                         pending._reply_snapshot_ref = None
+                        pending._reply_delta_payload = None
+                        pending._reply_delta_base_version = None
                         pending.reply_payload = None
                         pending.reply_header = dict(ended_header)
                         pending.reply_event.set()
@@ -2367,6 +3053,8 @@ class FederatedCoordinatorServer:
                             pending._reply_packed = None
                             pending._reply_snapshot = None
                             pending._reply_snapshot_ref = None
+                            pending._reply_delta_payload = None
+                            pending._reply_delta_base_version = None
                             pending.reply_payload = None
                             pending.reply_header = dict(ended_header)
                             pending.reply_event.set()
@@ -2409,9 +3097,33 @@ class FederatedCoordinatorServer:
                 return True
         return False
 
+    def _promote_joining_worker_locked(self, rec: WorkerRecord) -> dict[str, Any] | None:
+        """Promote a ``state='joining'`` worker to active/ready once transfer succeeds (call under ``self._cond``)."""
+        if rec.state != "joining":
+            return None
+        now_done = time.time()
+        rec.active = True
+        rec.state = "warmup" if self._phase == "warmup" else "training"
+        rec.last_seen = now_done
+        rec.lease_deadline = now_done + self._worker_lease_seconds
+        return {
+            "event": "worker_registered",
+            "timestamp": now_done,
+            "worker_id": rec.worker_id,
+            "session_id": rec.session_id,
+            "label": rec.label,
+            "hostname": rec.hostname,
+            "gpu_name": rec.gpu_name,
+            "gpu_count": rec.gpu_count,
+            "batch_size": rec.batch_size,
+            "precision": rec.precision,
+            "remote_addr": rec.remote_addr,
+            "transport_proto": rec.transport_proto,
+        }
+
     def _send_heavy_reply(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         blob: bytes | bytearray | memoryview = b"",
         *,
@@ -2422,7 +3134,7 @@ class FederatedCoordinatorServer:
         with self._cond:
             self._active_transfers += 1
         try:
-            return self._send_reply(sock, header, blob, worker_id=worker_id)
+            return self._send_reply(responder, header, blob, worker_id=worker_id)
         finally:
             with self._cond:
                 self._active_transfers = max(0, self._active_transfers - 1)
@@ -2430,7 +3142,7 @@ class FederatedCoordinatorServer:
 
     def _send_reply(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         blob: bytes | bytearray | memoryview = b"",
         *,
@@ -2451,12 +3163,14 @@ class FederatedCoordinatorServer:
                 self._touch_worker_lease(worker_id)
 
         chunk_cb = _on_chunk if (worker_id is not None and len(blob) > 0) else None
+        eff_max_payload = (
+            self._max_payload_bytes if len(blob) > 0 else max(self._max_payload_bytes, 64 * 1024)
+        )
         try:
-            bytes_out = send_frame(
-                sock,
+            bytes_out = responder.send_frame(
                 header,
                 blob,
-                max_payload_bytes=self._max_payload_bytes,
+                max_payload_bytes=eff_max_payload,
                 on_chunk_sent=chunk_cb,
             )
         except (OSError, TransportError):
@@ -2478,20 +3192,23 @@ class FederatedCoordinatorServer:
 
     def _dispatch_rpc(
         self,
-        sock: socket.socket,
-        remote_addr: str,
+        responder: RpcResponder,
         header: dict[str, Any],
         blob_buf: bytearray,
         bytes_in: int,
+        *,
+        bytes_saved_in: int = 0,
     ) -> bool:
         with self._cond:
             self._bytes_in += bytes_in
+            if bytes_saved_in > 0:
+                self._bytes_saved_compression += int(bytes_saved_in)
             self._active_rpc_handlers += 1
 
         try:
             if not self._is_authorized(header):
                 self._send_reply(
-                    sock,
+                    responder,
                     {
                         "status": "unauthorized",
                         "error": "Invalid or missing federated bearer token",
@@ -2501,22 +3218,22 @@ class FederatedCoordinatorServer:
 
             op = header.get("op")
             if op == "REGISTER":
-                return self._handle_register(sock, remote_addr, header, bytes_in)
+                return self._handle_register(responder, header, bytes_in)
             if op == "FETCH_CONTRACT":
-                return self._handle_fetch_contract(sock)
+                return self._handle_fetch_contract(responder)
             if op == "HEARTBEAT":
-                return self._handle_heartbeat(sock, header, bytes_in)
+                return self._handle_heartbeat(responder, header, bytes_in)
             if op == "POLL_WARMUP":
-                return self._handle_poll_warmup(sock, header, bytes_in)
+                return self._handle_poll_warmup(responder, header, bytes_in)
             if op == "SYNC":
-                return self._handle_sync(sock, header, blob_buf, bytes_in)
+                return self._handle_sync(responder, header, blob_buf, bytes_in)
             if op == "DEREGISTER":
-                return self._handle_deregister(sock, header, bytes_in)
+                return self._handle_deregister(responder, header, bytes_in)
             if op == "STATUS":
-                return self._send_reply(sock, self.status_snapshot())
+                return self._send_reply(responder, self.status_snapshot())
 
             self._send_reply(
-                sock,
+                responder,
                 {"status": "error", "error": f"Unknown federated RPC op: {op!r}"},
             )
             return False
@@ -2526,7 +3243,7 @@ class FederatedCoordinatorServer:
                 if self._active_rpc_handlers == 0:
                     self._cond.notify_all()
 
-    def _handle_fetch_contract(self, sock: socket.socket) -> bool:
+    def _handle_fetch_contract(self, responder: RpcResponder) -> bool:
         with self._cond:
             reply = {
                 "status": "ok",
@@ -2539,16 +3256,21 @@ class FederatedCoordinatorServer:
                 "data_contract_sha256": self._data_contract_sha256,
                 "master_version": self._master_version,
                 "master_step": self._master_step,
+                "transport": self._transport,
+                "quic_uri": self.quic_uri,
+                "wire_compression": self._wire_compression,
             }
-        return self._send_reply(sock, reply)
+        return self._send_reply(responder, reply)
 
     def _handle_register(
         self,
-        sock: socket.socket,
-        remote_addr: str,
+        responder: RpcResponder,
         header: dict[str, Any],
         bytes_in: int = 0,
     ) -> bool:
+        remote_addr = responder.remote_addr
+        transport_proto = responder.transport_proto
+        allow_zstd = header.get("supports_zstd", True) is not False
         req_cfg = str(header.get("config_sha256", ""))
         req_frozen = str(header.get("frozen_sha256", ""))
         req_model_contract = str(header.get("model_contract_sha256", ""))
@@ -2559,11 +3281,12 @@ class FederatedCoordinatorServer:
         capabilities = header.get("capabilities")
         cap_dict = dict(capabilities) if isinstance(capabilities, dict) else {}
 
-        reg_event: dict[str, Any] | None = None
         assigned_wid: int | None = None
+        assigned_session: str = ""
         state_snap_cached: _PackedSnapshot | None = None
         state_snap_ref: tuple[int, int, bool, Any] | None = None
         early_reply: dict[str, Any] | None = None
+        immediate_reg_event: dict[str, Any] | None = None
         reply: dict[str, Any] = {}
 
         with self._cond:
@@ -2700,7 +3423,7 @@ class FederatedCoordinatorServer:
                             "error": existing.disconnect_reason
                             or f"requested_worker_id {requested_id} is quarantined",
                         }
-                    elif existing is not None and existing.active:
+                    elif existing is not None and (existing.active or existing.state == "joining"):
                         early_reply = {
                             "status": "error",
                             "error": f"requested_worker_id {requested_id} is already in use",
@@ -2753,7 +3476,9 @@ class FederatedCoordinatorServer:
 
                 now = time.time()
                 session_id = uuid.uuid4().hex
-                active_before = sum(1 for r in self._workers.values() if r.active)
+                stagger_peers_before = sum(
+                    1 for r in self._workers.values() if r.active or r.state == "joining"
+                )
 
                 label_val = header.get("label") or cap_dict.get("label") or meta_dict.get("label")
                 hostname_val = header.get("hostname") or cap_dict.get("hostname") or meta_dict.get("hostname")
@@ -2771,12 +3496,26 @@ class FederatedCoordinatorServer:
                 prec_raw = cap_dict.get("precision", meta_dict.get("precision"))
                 prec_val = str(prec_raw) if prec_raw is not None else None
 
+                if self._phase == "active":
+                    state_snap_cached, state_snap_ref = self._capture_latest_snapshot_locked(
+                        strip_opt=False,
+                        allow_zstd=allow_zstd,
+                    )
+                has_state = (state_snap_cached is not None) or (state_snap_ref is not None)
+
+                # When streaming an initial snapshot via _send_heavy_reply, insert in
+                # state="joining", active=False BEFORE transfer so mass joins never
+                # inflate active_workers / live_active / quorum_size mid-transfer.
+                # Only promote after _send_heavy_reply succeeds.
+                initial_state = (
+                    "joining" if has_state else ("warmup" if self._phase == "warmup" else "training")
+                )
                 rec = WorkerRecord(
                     worker_id=worker_id,
                     remote_addr=remote_addr,
                     registered_at=now,
                     last_seen=now,
-                    active=True,
+                    active=(not has_state),
                     disconnected_at=None,
                     metadata=meta_dict,
                     session_id=session_id,
@@ -2786,23 +3525,36 @@ class FederatedCoordinatorServer:
                     gpu_count=gpu_count_val,
                     batch_size=batch_val,
                     precision=prec_val,
-                    state="warmup" if self._phase == "warmup" else "training",
+                    state=initial_state,
                     lease_deadline=now + self._worker_lease_seconds,
                     bytes_in=bytes_in,
                     active_rpc_count=1,
+                    transport_proto=transport_proto,
                 )
                 self._workers[worker_id] = rec
                 assigned_wid = worker_id
+                assigned_session = session_id
+                if not has_state:
+                    immediate_reg_event = {
+                        "event": "worker_registered",
+                        "timestamp": now,
+                        "worker_id": worker_id,
+                        "session_id": session_id,
+                        "label": rec.label,
+                        "hostname": rec.hostname,
+                        "gpu_name": rec.gpu_name,
+                        "gpu_count": rec.gpu_count,
+                        "batch_size": rec.batch_size,
+                        "precision": rec.precision,
+                        "remote_addr": remote_addr,
+                        "transport_proto": transport_proto,
+                    }
 
                 stagger = self._stagger_offset
                 if stagger == 0 and self._swarm_policy and isinstance(self._swarm_policy.get("stagger_offset"), int):
                     stagger = max(0, int(self._swarm_policy["stagger_offset"]))
-                stagger_slot = (worker_id - 1) if requested_id is not None else active_before
+                stagger_slot = (worker_id - 1) if requested_id is not None else stagger_peers_before
                 initial_stagger_steps = stagger_slot * stagger
-
-                if self._phase == "active":
-                    state_snap_cached, state_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
-                has_state = (state_snap_cached is not None) or (state_snap_ref is not None)
                 reply = {
                     "status": "ok",
                     "worker_id": worker_id,
@@ -2819,58 +3571,72 @@ class FederatedCoordinatorServer:
                     "initial_stagger_steps": initial_stagger_steps,
                     "has_state": has_state,
                 }
-                reg_event = {
-                    "event": "worker_registered",
-                    "timestamp": now,
-                    "worker_id": worker_id,
-                    "session_id": session_id,
-                    "label": rec.label,
-                    "hostname": rec.hostname,
-                    "gpu_name": rec.gpu_name,
-                    "gpu_count": rec.gpu_count,
-                    "batch_size": rec.batch_size,
-                    "precision": rec.precision,
-                    "remote_addr": remote_addr,
-                }
 
         if early_reply is not None:
-            return self._send_reply(sock, early_reply)
+            return self._send_reply(responder, early_reply)
+        if immediate_reg_event is not None:
+            self._emit_swarm_event(immediate_reg_event)
 
+        sent_ok = False
+        sent_comp_saved = 0
         try:
-            if reg_event is not None:
-                self._emit_swarm_event(reg_event)
-
             if state_snap_cached is not None or state_snap_ref is not None:
                 try:
-                    resolved_snap = self._resolve_snapshot(state_snap_cached, state_snap_ref)
+                    resolved_snap = self._resolve_snapshot(
+                        state_snap_cached,
+                        state_snap_ref,
+                        allow_zstd=allow_zstd,
+                    )
                 except (TypeError, TransportError) as exc:
-                    return self._send_reply(
-                        sock,
+                    self._send_reply(
+                        responder,
                         {"status": "error", "error": f"Failed to pack register snapshot: {exc}"},
                         worker_id=assigned_wid,
                     )
+                    return False
                 assert resolved_snap is not None
-                return self._send_heavy_reply(
-                    sock,
+                sent_comp_saved = resolved_snap.bytes_saved_compression
+                sent_ok = self._send_heavy_reply(
+                    responder,
                     _build_prepacked_reply_header(reply, resolved_snap),
                     resolved_snap.blob,
                     worker_id=assigned_wid,
                 )
-            return self._send_reply(sock, reply, worker_id=assigned_wid)
+            else:
+                sent_ok = self._send_reply(responder, reply, worker_id=assigned_wid)
+            return sent_ok
         finally:
+            promoted_event: dict[str, Any] | None = None
             if assigned_wid is not None:
-                self._end_worker_rpc(assigned_wid)
+                with self._cond:
+                    rec_after = self._workers.get(assigned_wid)
+                    if rec_after is not None and rec_after.session_id == assigned_session:
+                        if sent_ok:
+                            if sent_comp_saved > 0:
+                                self._bytes_saved_compression += sent_comp_saved
+                            if rec_after.state == "joining":
+                                promoted_event = self._promote_joining_worker_locked(rec_after)
+                        else:
+                            if rec_after.state in ("joining", "warmup", "training"):
+                                rec_after.active = False
+                                rec_after.state = "disconnected"
+                                rec_after.disconnected_at = time.time()
+                                rec_after.disconnect_reason = "register_transfer_failed"
+                    if rec_after is not None:
+                        rec_after.active_rpc_count = max(0, rec_after.active_rpc_count - 1)
+            if promoted_event is not None:
+                self._emit_swarm_event(promoted_event)
 
     def _handle_heartbeat(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         bytes_in: int = 0,
     ) -> bool:
         worker_id = header.get("worker_id")
         if type(worker_id) is not int:
             return self._send_reply(
-                sock,
+                responder,
                 {"status": "error", "error": f"HEARTBEAT requires integer worker_id, got {worker_id!r}"},
             )
 
@@ -2879,6 +3645,7 @@ class FederatedCoordinatorServer:
         echo_ts = header.get("client_ts")
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
+        promoted_event: dict[str, Any] | None = None
         reply: dict[str, Any] = {}
 
         with self._cond:
@@ -2924,69 +3691,84 @@ class FederatedCoordinatorServer:
                         "coordinator_epoch": self._coordinator_epoch,
                         "error": f"Session mismatch for worker_id {worker_id}; worker must re-register",
                     }
-                elif not rec.active or rec.state in ("dropped", "deregistered"):
-                    early_reply = {
-                        "status": "re_register_required",
-                        "reason": rec.state,
-                        "coordinator_epoch": self._coordinator_epoch,
-                        "error": f"Worker {worker_id} is {rec.state}; worker must re-register",
-                    }
                 else:
-                    now = time.time()
-                    rec.last_seen = now
-                    rec.lease_deadline = now + self._worker_lease_seconds
-                    rec.bytes_in += bytes_in
+                    # If the worker already possesses the exact session_id returned in REGISTER
+                    # before the REGISTER handler finished promoting, promote immediately.
+                    if (
+                        rec.state == "joining"
+                        and req_session is not None
+                        and rec.session_id
+                        and hmac.compare_digest(str(req_session).encode("utf-8"), rec.session_id.encode("utf-8"))
+                    ):
+                        promoted_event = self._promote_joining_worker_locked(rec)
 
-                    if rec.state == "stale":
-                        rec.state = "warmup" if self._phase == "warmup" else "training"
-                    req_state = header.get("state")
-                    if isinstance(req_state, str) and req_state in ("warmup", "training", "syncing"):
-                        rec.state = req_state
+                    if not rec.active or rec.state in ("dropped", "deregistered", "disconnected"):
+                        early_reply = {
+                            "status": "re_register_required",
+                            "reason": rec.state,
+                            "coordinator_epoch": self._coordinator_epoch,
+                            "error": f"Worker {worker_id} is {rec.state}; worker must re-register",
+                        }
+                    else:
+                        now = time.time()
+                        rec.last_seen = now
+                        rec.lease_deadline = now + self._worker_lease_seconds
+                        rec.bytes_in += bytes_in
+                        rec.transport_proto = responder.transport_proto
 
-                    prog = header.get("round_progress_steps")
-                    if type(prog) is int and prog >= 0:
-                        rec.round_progress_steps = prog
-                    target = header.get("round_target_steps")
-                    if type(target) is int and target >= 0:
-                        rec.round_target_steps = target
-                    sps = header.get("local_steps_per_second")
-                    if isinstance(sps, (int, float)) and not isinstance(sps, bool) and math.isfinite(float(sps)) and float(sps) >= 0.0:
-                        rec.local_steps_per_second = float(sps)
-                    rtt_ms = header.get("rtt_ms")
-                    if isinstance(rtt_ms, (int, float)) and not isinstance(rtt_ms, bool) and math.isfinite(float(rtt_ms)) and float(rtt_ms) >= 0.0:
-                        rtt_val = float(rtt_ms)
-                        rec.rtt_ms_ema = rtt_val if rec.rtt_ms_ema is None else (0.75 * rec.rtt_ms_ema + 0.25 * rtt_val)
-                    gpu_util = header.get("gpu_util_pct")
-                    if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) and math.isfinite(float(gpu_util)):
-                        rec.gpu_util_pct = max(0.0, min(100.0, float(gpu_util)))
-                    stall_ms = header.get("sync_stall_ms_ema")
-                    if isinstance(stall_ms, (int, float)) and not isinstance(stall_ms, bool) and math.isfinite(float(stall_ms)) and float(stall_ms) >= 0.0:
-                        rec.sync_stall_ms_ema = float(stall_ms)
-                    async_ov = header.get("async_overlap_enabled")
-                    if type(async_ov) is bool:
-                        rec.async_overlap_enabled = async_ov
+                        if rec.state == "stale":
+                            rec.state = "warmup" if self._phase == "warmup" else "training"
+                        req_state = header.get("state")
+                        if isinstance(req_state, str) and req_state in ("warmup", "training", "syncing"):
+                            rec.state = req_state
 
-                    reply = {
-                        "status": "ok",
-                        "phase": self._phase,
-                        "master_version": self._master_version,
-                        "master_step": self._master_step,
-                        "effective_steps": self._effective_steps,
-                        "coordinator_epoch": self._coordinator_epoch,
-                        "lease_remaining_s": max(0.0, rec.lease_deadline - now),
-                        "echo_ts": echo_ts,
-                    }
+                        prog = header.get("round_progress_steps")
+                        if type(prog) is int and prog >= 0:
+                            rec.round_progress_steps = prog
+                        target = header.get("round_target_steps")
+                        if type(target) is int and target >= 0:
+                            rec.round_target_steps = target
+                        sps = header.get("local_steps_per_second")
+                        if isinstance(sps, (int, float)) and not isinstance(sps, bool) and math.isfinite(float(sps)) and float(sps) >= 0.0:
+                            rec.local_steps_per_second = float(sps)
+                        rtt_ms = header.get("rtt_ms")
+                        if isinstance(rtt_ms, (int, float)) and not isinstance(rtt_ms, bool) and math.isfinite(float(rtt_ms)) and float(rtt_ms) >= 0.0:
+                            rtt_val = float(rtt_ms)
+                            rec.rtt_ms_ema = rtt_val if rec.rtt_ms_ema is None else (0.75 * rec.rtt_ms_ema + 0.25 * rtt_val)
+                        gpu_util = header.get("gpu_util_pct")
+                        if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) and math.isfinite(float(gpu_util)):
+                            rec.gpu_util_pct = max(0.0, min(100.0, float(gpu_util)))
+                        stall_ms = header.get("sync_stall_ms_ema")
+                        if isinstance(stall_ms, (int, float)) and not isinstance(stall_ms, bool) and math.isfinite(float(stall_ms)) and float(stall_ms) >= 0.0:
+                            rec.sync_stall_ms_ema = float(stall_ms)
+                        async_ov = header.get("async_overlap_enabled")
+                        if type(async_ov) is bool:
+                            rec.async_overlap_enabled = async_ov
 
+                        reply = {
+                            "status": "ok",
+                            "phase": self._phase,
+                            "master_version": self._master_version,
+                            "master_step": self._master_step,
+                            "effective_steps": self._effective_steps,
+                            "coordinator_epoch": self._coordinator_epoch,
+                            "lease_remaining_s": max(0.0, rec.lease_deadline - now),
+                            "echo_ts": echo_ts,
+                        }
+
+        if promoted_event is not None:
+            self._emit_swarm_event(promoted_event)
         if early_reply is not None:
-            return self._send_reply(sock, early_reply, worker_id=early_wid)
-        return self._send_reply(sock, reply, worker_id=worker_id)
+            return self._send_reply(responder, early_reply, worker_id=early_wid)
+        return self._send_reply(responder, reply, worker_id=worker_id)
 
     def _handle_poll_warmup(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         bytes_in: int = 0,
     ) -> bool:
+        allow_zstd = header.get("supports_zstd", True) is not False
         worker_id = header.get("worker_id")
         req_epoch = header.get("coordinator_epoch")
         req_session = header.get("session_id")
@@ -2999,6 +3781,7 @@ class FederatedCoordinatorServer:
         wid_int = worker_id if type(worker_id) is int else None
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
+        promoted_event: dict[str, Any] | None = None
         poll_snap_cached: _PackedSnapshot | None = None
         poll_snap_ref: tuple[int, int, bool, Any] | None = None
         reply: dict[str, Any] = {}
@@ -3027,30 +3810,39 @@ class FederatedCoordinatorServer:
                             "error": rec.disconnect_reason or f"Worker {wid_int} is quarantined",
                         }
                         early_wid = wid_int
-                    elif req_session is not None and (
-                        rec is None
-                        or not rec.active
-                        or (
-                            rec.session_id
-                            and not hmac.compare_digest(
-                                str(req_session).encode("utf-8"),
-                                rec.session_id.encode("utf-8"),
+                    else:
+                        if (
+                            rec is not None
+                            and rec.state == "joining"
+                            and req_session is not None
+                            and rec.session_id
+                            and hmac.compare_digest(str(req_session).encode("utf-8"), rec.session_id.encode("utf-8"))
+                        ):
+                            promoted_event = self._promote_joining_worker_locked(rec)
+                        if req_session is not None and (
+                            rec is None
+                            or not rec.active
+                            or (
+                                rec.session_id
+                                and not hmac.compare_digest(
+                                    str(req_session).encode("utf-8"),
+                                    rec.session_id.encode("utf-8"),
+                                )
                             )
-                        )
-                    ):
-                        early_reply = {
-                            "status": "re_register_required",
-                            "reason": "invalid_session" if rec is None else rec.state,
-                            "coordinator_epoch": self._coordinator_epoch,
-                            "error": f"Worker {wid_int} session invalid; re-registration required",
-                        }
-                    elif rec is not None and rec.active:
-                        now = time.time()
-                        rec.last_seen = now
-                        rec.lease_deadline = now + self._worker_lease_seconds
-                        rec.bytes_in += bytes_in
-                        rec.active_rpc_count += 1
-                        tracked_wid = wid_int
+                        ):
+                            early_reply = {
+                                "status": "re_register_required",
+                                "reason": "invalid_session" if rec is None else rec.state,
+                                "coordinator_epoch": self._coordinator_epoch,
+                                "error": f"Worker {wid_int} session invalid; re-registration required",
+                            }
+                        elif rec is not None and rec.active:
+                            now = time.time()
+                            rec.last_seen = now
+                            rec.lease_deadline = now + self._worker_lease_seconds
+                            rec.bytes_in += bytes_in
+                            rec.active_rpc_count += 1
+                            tracked_wid = wid_int
 
                 if early_reply is None:
                     while self._phase == "warmup":
@@ -3067,7 +3859,10 @@ class FederatedCoordinatorServer:
                             rec.lease_deadline = now + self._worker_lease_seconds
 
                     if self._phase == "active":
-                        poll_snap_cached, poll_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                        poll_snap_cached, poll_snap_ref = self._capture_latest_snapshot_locked(
+                            strip_opt=False,
+                            allow_zstd=allow_zstd,
+                        )
                     has_state = (poll_snap_cached is not None) or (poll_snap_ref is not None)
                     reply = {
                         "status": "ok",
@@ -3079,37 +3874,48 @@ class FederatedCoordinatorServer:
                         "has_state": has_state,
                     }
 
+            if promoted_event is not None:
+                self._emit_swarm_event(promoted_event)
             if early_reply is not None:
-                return self._send_reply(sock, early_reply, worker_id=early_wid)
+                return self._send_reply(responder, early_reply, worker_id=early_wid)
 
             if poll_snap_cached is not None or poll_snap_ref is not None:
                 try:
-                    resolved_snap = self._resolve_snapshot(poll_snap_cached, poll_snap_ref)
+                    resolved_snap = self._resolve_snapshot(
+                        poll_snap_cached,
+                        poll_snap_ref,
+                        allow_zstd=allow_zstd,
+                    )
                 except (TypeError, TransportError) as exc:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {"status": "error", "error": f"Failed to pack warmup snapshot: {exc}"},
                         worker_id=wid_int,
                     )
                 assert resolved_snap is not None
-                return self._send_heavy_reply(
-                    sock,
+                sent_ok = self._send_heavy_reply(
+                    responder,
                     _build_prepacked_reply_header(reply, resolved_snap),
                     resolved_snap.blob,
                     worker_id=wid_int,
                 )
-            return self._send_reply(sock, reply, worker_id=wid_int)
+                if sent_ok and resolved_snap.bytes_saved_compression > 0:
+                    with self._cond:
+                        self._bytes_saved_compression += resolved_snap.bytes_saved_compression
+                return sent_ok
+            return self._send_reply(responder, reply, worker_id=wid_int)
         finally:
             if tracked_wid is not None:
                 self._end_worker_rpc(tracked_wid)
 
     def _send_pending_sync_reply(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         worker_id: int,
         pending: PendingSync,
         *,
         want_state: bool,
+        allow_zstd: bool = True,
     ) -> bool:
         reply_header = dict(pending.reply_header or {"status": "error", "error": "Missing reply header"})
         reply_blob: bytes | memoryview = b""
@@ -3117,41 +3923,43 @@ class FederatedCoordinatorServer:
             reply_header["has_state"] = False
             reply_header.pop("payload", None)
             reply_header.pop("tensors", None)
-            return self._send_reply(sock, reply_header, worker_id=worker_id)
+            return self._send_reply(responder, reply_header, worker_id=worker_id)
 
         if reply_header.get("has_state"):
-            if pending._reply_snapshot is not None:
+            full_snap: _PackedSnapshot | None = None
+            snap_seq = 0
+            target_version = int(reply_header.get("master_version", 0))
+            need_zlib_fallback = (
+                not allow_zstd
+                and self._wire_compression in ("auto", "zstd")
+                and is_zstd_available()
+            )
+            if pending._reply_snapshot is not None and not (
+                need_zlib_fallback and pending._reply_snapshot.blob_compression == "zstd"
+            ):
                 with self._cond:
                     self._snapshot_cache_hits += 1
-                snap = pending._reply_snapshot
-                return self._send_heavy_reply(
-                    sock,
-                    _build_prepacked_reply_header(reply_header, snap),
-                    snap.blob,
-                    worker_id=worker_id,
-                )
-            if pending._reply_snapshot_ref is not None:
+                    snap_seq = self._snapshot_seq
+                full_snap = pending._reply_snapshot
+            elif pending._reply_snapshot_ref is not None:
                 ref_seq, ref_ver, ref_strip = pending._reply_snapshot_ref
+                snap_seq = ref_seq
+                target_version = ref_ver
                 try:
-                    snap = self._get_or_pack_snapshot(
+                    full_snap = self._get_or_pack_snapshot(
                         seq=ref_seq,
                         version=ref_ver,
                         strip_opt=ref_strip,
                         fallback_payload=pending.reply_payload,
+                        allow_zstd=allow_zstd,
                     )
                 except (TypeError, TransportError) as exc:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {"status": "error", "error": f"Failed to pack sync reply payload: {exc}"},
                         worker_id=worker_id,
                     )
-                return self._send_heavy_reply(
-                    sock,
-                    _build_prepacked_reply_header(reply_header, snap),
-                    snap.blob,
-                    worker_id=worker_id,
-                )
-            if pending._reply_packed is not None:
+            elif pending._reply_packed is not None and not need_zlib_fallback and pending._reply_delta_payload is None:
                 packed_meta, reply_blob = pending._reply_packed
                 reply_header["payload"] = packed_meta["payload"]
                 reply_header["tensors"] = packed_meta["tensors"]
@@ -3162,57 +3970,122 @@ class FederatedCoordinatorServer:
                     else pending.reply_payload
                 )
                 try:
-                    snap = _pack_snapshot(source_payload)
+                    if self._wire_compression == "none":
+                        full_snap = _pack_snapshot(source_payload)
+                    else:
+                        full_snap = _pack_snapshot(
+                            source_payload,
+                            wire_compression=self._wire_compression,
+                            allow_zstd=allow_zstd,
+                        )
                 except (TypeError, TransportError) as exc:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {"status": "error", "error": f"Failed to pack sync reply payload: {exc}"},
                         worker_id=worker_id,
                     )
-                return self._send_heavy_reply(
-                    sock,
-                    _build_prepacked_reply_header(reply_header, snap),
-                    snap.blob,
+                with self._cond:
+                    snap_seq = self._snapshot_seq
+
+            if full_snap is not None:
+                chosen_snap = full_snap
+                used_delta = False
+                delta_saved = 0
+
+                if (
+                    pending._reply_delta_payload is not None
+                    and pending._reply_delta_base_version is not None
+                    and reply_header.get("merge_status") == "merged"
+                ):
+                    try:
+                        delta_snap = self._get_or_pack_delta_reply(
+                            seq=snap_seq,
+                            base_version=pending._reply_delta_base_version,
+                            target_version=target_version,
+                            delta_payload=pending._reply_delta_payload,
+                            allow_zstd=allow_zstd,
+                        )
+                    except (TypeError, TransportError):
+                        delta_snap = None
+                    if delta_snap is not None:
+                        full_wire_size = len(full_snap.payload_tensors_json_suffix) + len(full_snap.blob)
+                        delta_wire_size = len(delta_snap.payload_tensors_json_suffix) + len(delta_snap.blob)
+                        if delta_wire_size < full_wire_size:
+                            chosen_snap = delta_snap
+                            used_delta = True
+                            delta_saved = full_wire_size - delta_wire_size
+                            reply_header["state_kind"] = "delta"
+                            reply_header["delta_base_version"] = int(pending._reply_delta_base_version)
+                        else:
+                            reply_header["state_kind"] = "full"
+
+                sent_ok = self._send_heavy_reply(
+                    responder,
+                    _build_prepacked_reply_header(reply_header, chosen_snap),
+                    chosen_snap.blob,
                     worker_id=worker_id,
                 )
+                if sent_ok:
+                    with self._cond:
+                        if used_delta:
+                            self._delta_replies_sent += 1
+                            self._bytes_saved_delta += delta_saved
+                        else:
+                            self._full_replies_sent += 1
+                        if chosen_snap.bytes_saved_compression > 0:
+                            self._bytes_saved_compression += chosen_snap.bytes_saved_compression
+                return sent_ok
         elif (
             not pending.want_state
             and reply_header.get("status") == "ok"
             and reply_header.get("merge_status") not in ("phase_ended", "restarting")
         ):
             with self._cond:
-                latest_cached, latest_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                latest_cached, latest_ref = self._capture_latest_snapshot_locked(
+                    strip_opt=False,
+                    allow_zstd=allow_zstd,
+                )
                 if latest_cached is not None or latest_ref is not None:
                     reply_header["master_version"] = self._master_version
                     reply_header["master_step"] = self._master_step
                     reply_header["effective_steps"] = self._effective_steps
             if latest_cached is not None or latest_ref is not None:
                 try:
-                    snap = self._resolve_snapshot(latest_cached, latest_ref)
+                    snap = self._resolve_snapshot(latest_cached, latest_ref, allow_zstd=allow_zstd)
                 except (TypeError, TransportError) as exc:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {"status": "error", "error": f"Failed to pack sync reply snapshot: {exc}"},
                         worker_id=worker_id,
                     )
                 assert snap is not None
                 reply_header["has_state"] = True
-                return self._send_heavy_reply(
-                    sock,
+                sent_ok = self._send_heavy_reply(
+                    responder,
                     _build_prepacked_reply_header(reply_header, snap),
                     snap.blob,
                     worker_id=worker_id,
                 )
+                if sent_ok:
+                    with self._cond:
+                        self._full_replies_sent += 1
+                        if snap.bytes_saved_compression > 0:
+                            self._bytes_saved_compression += snap.bytes_saved_compression
+                return sent_ok
 
         if reply_header.get("has_state"):
-            return self._send_heavy_reply(
-                sock,
+            sent_ok = self._send_heavy_reply(
+                responder,
                 reply_header,
                 reply_blob,
                 worker_id=worker_id,
             )
+            if sent_ok:
+                with self._cond:
+                    self._full_replies_sent += 1
+            return sent_ok
         return self._send_reply(
-            sock,
+            responder,
             reply_header,
             reply_blob,
             worker_id=worker_id,
@@ -3220,11 +4093,12 @@ class FederatedCoordinatorServer:
 
     def _handle_sync(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         blob_buf: bytearray,
         bytes_in: int,
     ) -> bool:
+        allow_zstd = header.get("supports_zstd", True) is not False
         worker_id = header.get("worker_id")
         base_version = header.get("base_version", 0)
         local_steps = header.get("local_steps", 0)
@@ -3245,17 +4119,17 @@ class FederatedCoordinatorServer:
 
         if type(worker_id) is not int:
             return self._send_reply(
-                sock,
+                responder,
                 {"status": "error", "error": f"SYNC requires integer worker_id, got {worker_id!r}"},
             )
         if type(base_version) is not int or type(local_steps) is not int:
             return self._send_reply(
-                sock,
+                responder,
                 {"status": "error", "error": "SYNC requires integer base_version and local_steps"},
             )
         if type(base_master_step) is not int:
             return self._send_reply(
-                sock,
+                responder,
                 {"status": "error", "error": "SYNC requires integer base_master_step"},
             )
 
@@ -3265,6 +4139,7 @@ class FederatedCoordinatorServer:
         dup_snap_ref: tuple[int, int, bool, Any] | None = None
         early_reply: dict[str, Any] | None = None
         early_wid: int | None = None
+        promoted_event: dict[str, Any] | None = None
         tracked_wid: int | None = None
 
         try:
@@ -3295,6 +4170,16 @@ class FederatedCoordinatorServer:
                         }
                         early_wid = worker_id
 
+                    if (
+                        early_reply is None
+                        and rec is not None
+                        and rec.state == "joining"
+                        and req_session is not None
+                        and rec.session_id
+                        and hmac.compare_digest(str(req_session).encode("utf-8"), rec.session_id.encode("utf-8"))
+                    ):
+                        promoted_event = self._promote_joining_worker_locked(rec)
+
                     # Idempotent retry fast-path for already-applied sync_id (checked before active check
                     # so a retried final_flush whose first attempt succeeded still gets duplicate_applied).
                     if early_reply is None and sync_id is not None and sync_id in self._applied_syncs:
@@ -3313,7 +4198,10 @@ class FederatedCoordinatorServer:
                                 rec.lease_deadline = now + self._worker_lease_seconds
                                 rec.bytes_in += bytes_in
                             if want_state:
-                                dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                                dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(
+                                    strip_opt=False,
+                                    allow_zstd=allow_zstd,
+                                )
                             dup_has_state = (dup_snap_cached is not None) or (dup_snap_ref is not None)
                             dup_reply = {
                                 "status": "ok",
@@ -3330,7 +4218,7 @@ class FederatedCoordinatorServer:
                         if req_session is not None and (
                             rec is None
                             or not rec.active
-                            or rec.state in ("dropped", "deregistered")
+                            or rec.state in ("dropped", "deregistered", "disconnected")
                             or (
                                 rec.session_id
                                 and not hmac.compare_digest(
@@ -3352,6 +4240,7 @@ class FederatedCoordinatorServer:
                                 if rec.active:
                                     rec.lease_deadline = now + self._worker_lease_seconds
                                 rec.bytes_in += bytes_in
+                                rec.transport_proto = responder.transport_proto
 
                             if sync_id is not None and sync_id in self._inflight_sync_ids:
                                 candidate = self._inflight_sync_ids[sync_id]
@@ -3375,40 +4264,58 @@ class FederatedCoordinatorServer:
                         rec.active_rpc_count += 1
                         tracked_wid = worker_id
 
+            if promoted_event is not None:
+                self._emit_swarm_event(promoted_event)
             if early_reply is not None:
-                return self._send_reply(sock, early_reply, worker_id=early_wid)
+                return self._send_reply(responder, early_reply, worker_id=early_wid)
 
             if dup_reply is not None:
                 if dup_snap_cached is not None or dup_snap_ref is not None:
                     try:
-                        resolved_dup = self._resolve_snapshot(dup_snap_cached, dup_snap_ref)
+                        resolved_dup = self._resolve_snapshot(
+                            dup_snap_cached,
+                            dup_snap_ref,
+                            allow_zstd=allow_zstd,
+                        )
                     except (TypeError, TransportError) as exc:
                         return self._send_reply(
-                            sock,
+                            responder,
                             {"status": "error", "error": f"Failed to pack duplicate sync snapshot: {exc}"},
                             worker_id=worker_id,
                         )
                     assert resolved_dup is not None
-                    return self._send_heavy_reply(
-                        sock,
+                    sent_ok = self._send_heavy_reply(
+                        responder,
                         _build_prepacked_reply_header(dup_reply, resolved_dup),
                         resolved_dup.blob,
                         worker_id=worker_id,
                     )
-                return self._send_reply(sock, dup_reply, worker_id=worker_id)
+                    if sent_ok:
+                        with self._cond:
+                            self._full_replies_sent += 1
+                            if resolved_dup.bytes_saved_compression > 0:
+                                self._bytes_saved_compression += resolved_dup.bytes_saved_compression
+                    return sent_ok
+                return self._send_reply(responder, dup_reply, worker_id=worker_id)
 
             if existing_inflight is not None:
                 signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
                 if not signaled or existing_inflight.abandoned:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {
                             "status": "timeout",
                             "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
                         },
                         worker_id=worker_id,
                     )
-                return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
+                return self._send_pending_sync_reply(
+                    responder,
+                    worker_id,
+                    existing_inflight,
+                    want_state=want_state,
+                    allow_zstd=allow_zstd,
+                )
 
             # Unpack tensors outside the coordinator condition lock so master never stalls.
             try:
@@ -3417,7 +4324,7 @@ class FederatedCoordinatorServer:
                 else:
                     payload = None
             except TransportError as exc:
-                return self._send_reply(sock, {"status": "error", "error": str(exc)}, worker_id=worker_id)
+                return self._send_reply(responder, {"status": "error", "error": str(exc)}, worker_id=worker_id)
 
             pending: PendingSync | None = None
             early_reply = None
@@ -3438,7 +4345,10 @@ class FederatedCoordinatorServer:
                 elif sync_id is not None and sync_id in self._applied_syncs:
                     self._applied_syncs.move_to_end(sync_id)
                     if want_state:
-                        dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(strip_opt=False)
+                        dup_snap_cached, dup_snap_ref = self._capture_latest_snapshot_locked(
+                            strip_opt=False,
+                            allow_zstd=allow_zstd,
+                        )
                     dup_has_state = (dup_snap_cached is not None) or (dup_snap_ref is not None)
                     dup_reply = {
                         "status": "ok",
@@ -3493,39 +4403,55 @@ class FederatedCoordinatorServer:
                         self._inflight_sync_ids[sync_id] = pending
 
             if early_reply is not None:
-                return self._send_reply(sock, early_reply, worker_id=worker_id)
+                return self._send_reply(responder, early_reply, worker_id=worker_id)
 
             if dup_reply is not None:
                 if dup_snap_cached is not None or dup_snap_ref is not None:
                     try:
-                        resolved_dup = self._resolve_snapshot(dup_snap_cached, dup_snap_ref)
+                        resolved_dup = self._resolve_snapshot(
+                            dup_snap_cached,
+                            dup_snap_ref,
+                            allow_zstd=allow_zstd,
+                        )
                     except (TypeError, TransportError) as exc:
                         return self._send_reply(
-                            sock,
+                            responder,
                             {"status": "error", "error": f"Failed to pack duplicate sync snapshot: {exc}"},
                             worker_id=worker_id,
                         )
                     assert resolved_dup is not None
-                    return self._send_heavy_reply(
-                        sock,
+                    sent_ok = self._send_heavy_reply(
+                        responder,
                         _build_prepacked_reply_header(dup_reply, resolved_dup),
                         resolved_dup.blob,
                         worker_id=worker_id,
                     )
-                return self._send_reply(sock, dup_reply, worker_id=worker_id)
+                    if sent_ok:
+                        with self._cond:
+                            self._full_replies_sent += 1
+                            if resolved_dup.bytes_saved_compression > 0:
+                                self._bytes_saved_compression += resolved_dup.bytes_saved_compression
+                    return sent_ok
+                return self._send_reply(responder, dup_reply, worker_id=worker_id)
 
             if existing_inflight is not None:
                 signaled = existing_inflight.reply_event.wait(timeout=self._sync_timeout)
                 if not signaled or existing_inflight.abandoned:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {
                             "status": "timeout",
                             "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
                         },
                         worker_id=worker_id,
                     )
-                return self._send_pending_sync_reply(sock, worker_id, existing_inflight, want_state=want_state)
+                return self._send_pending_sync_reply(
+                    responder,
+                    worker_id,
+                    existing_inflight,
+                    want_state=want_state,
+                    allow_zstd=allow_zstd,
+                )
 
             assert pending is not None
             signaled = pending.reply_event.wait(timeout=self._sync_timeout)
@@ -3547,7 +4473,7 @@ class FederatedCoordinatorServer:
                         timed_out = True
                 if timed_out:
                     return self._send_reply(
-                        sock,
+                        responder,
                         {
                             "status": "timeout",
                             "error": f"SYNC timed out after {self._sync_timeout}s waiting for master",
@@ -3555,14 +4481,20 @@ class FederatedCoordinatorServer:
                         worker_id=worker_id,
                     )
 
-            return self._send_pending_sync_reply(sock, worker_id, pending, want_state=want_state)
+            return self._send_pending_sync_reply(
+                responder,
+                worker_id,
+                pending,
+                want_state=want_state,
+                allow_zstd=allow_zstd,
+            )
         finally:
             if tracked_wid is not None:
                 self._end_worker_rpc(tracked_wid)
 
     def _handle_deregister(
         self,
-        sock: socket.socket,
+        responder: RpcResponder,
         header: dict[str, Any],
         bytes_in: int = 0,
     ) -> bool:
@@ -3605,19 +4537,172 @@ class FederatedCoordinatorServer:
         if event is not None:
             self._emit_swarm_event(event)
         return self._send_reply(
-            sock,
+            responder,
             {"status": "ok", "worker_id": worker_id, "deregistered": found},
             worker_id=wid_int,
         )
 
 
 # ==============================================================================
-# Worker Client
+# Worker Client (Keep-Alive TCP/TLS Pool + QUIC Dispatch & Graceful Fallback)
 # ==============================================================================
+
+_CONTROL_RPC_OPS: frozenset[str] = frozenset({"HEARTBEAT", "STATUS", "FETCH_CONTRACT", "DEREGISTER"})
+
+
+def _close_socket_quietly(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _is_stale_pooled_socket_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionClosedError, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)):
+        return True
+    cause = exc.__cause__
+    if isinstance(cause, (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)):
+        return True
+    if isinstance(exc, TransportError):
+        msg = str(exc).lower()
+        if (
+            "peer closed" in msg
+            or "truncated" in msg
+            or "broken pipe" in msg
+            or "connection reset" in msg
+            or "socket error" in msg
+            or "bad file descriptor" in msg
+        ):
+            return True
+    return False
+
+
+class TcpClientTransport:
+    """Thread-safe keep-alive TCP/TLS socket pool with separate control and bulk slots."""
+
+    def __init__(self, *, max_idle_per_slot: int = 2) -> None:
+        self._max_idle_per_slot = max(1, int(max_idle_per_slot))
+        self._lock = threading.Lock()
+        self._pools: dict[str, list[socket.socket]] = {"control": [], "bulk": []}
+        self._closed: bool = False
+        self.reused_count: int = 0
+        self.fresh_count: int = 0
+        self.stale_retries: int = 0
+
+    @staticmethod
+    def _slot_for_op(op: Any) -> str:
+        return "control" if op in _CONTROL_RPC_OPS else "bulk"
+
+    @staticmethod
+    def _is_socket_reusable(sock: socket.socket) -> bool:
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return False
+            if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+                return False
+            readable, _, errored = select.select([sock], [], [sock], 0.0)
+            return not readable and not errored
+        except (OSError, ValueError):
+            return False
+
+    def _checkout(self, slot: str) -> socket.socket | None:
+        while True:
+            with self._lock:
+                if self._closed:
+                    return None
+                bucket = self._pools[slot]
+                if not bucket:
+                    return None
+                sock = bucket.pop()
+            if self._is_socket_reusable(sock):
+                return sock
+            _close_socket_quietly(sock)
+
+    def _checkin(self, slot: str, sock: socket.socket) -> None:
+        discard = False
+        with self._lock:
+            if self._closed or len(self._pools[slot]) >= self._max_idle_per_slot:
+                discard = True
+            else:
+                self._pools[slot].append(sock)
+        if discard:
+            _close_socket_quietly(sock)
+
+    def rpc(
+        self,
+        connect_fn: Callable[[], socket.socket],
+        req_header: dict[str, Any],
+        blob: bytes | bytearray | memoryview,
+        *,
+        io_timeout: float,
+        max_payload_bytes: int,
+        wire_compression: str = "none",
+    ) -> tuple[dict[str, Any], bytearray, int, int]:
+        op = req_header.get("op")
+        slot = self._slot_for_op(op)
+        keep_socket_after = op != "DEREGISTER"
+
+        sock = self._checkout(slot)
+        reused = sock is not None
+        if sock is None:
+            sock = connect_fn()
+            with self._lock:
+                self.fresh_count += 1
+        else:
+            with self._lock:
+                self.reused_count += 1
+
+        for attempt in range(2):
+            try:
+                sock.settimeout(io_timeout)
+                bytes_sent = send_frame(
+                    sock,
+                    req_header,
+                    blob,
+                    max_payload_bytes=max_payload_bytes,
+                    wire_compression=wire_compression,
+                )
+                resp_header, resp_blob, bytes_received = _recv_frame_with_size(
+                    sock,
+                    max_payload_bytes=max_payload_bytes,
+                    allow_clean_eof=reused,
+                )
+            except BaseException as exc:
+                _close_socket_quietly(sock)
+                if reused and attempt == 0 and _is_stale_pooled_socket_error(exc):
+                    with self._lock:
+                        self.stale_retries += 1
+                    sock = connect_fn()
+                    reused = False
+                    with self._lock:
+                        self.fresh_count += 1
+                    continue
+                raise
+
+            if keep_socket_after and resp_header.get("status") == "ok":
+                self._checkin(slot, sock)
+            else:
+                _close_socket_quietly(sock)
+            return resp_header, resp_blob, bytes_sent, bytes_received
+
+        raise TransportError("Unreachable TCP RPC retry state")
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            socks: list[socket.socket] = []
+            for bucket in self._pools.values():
+                socks.extend(bucket)
+                bucket.clear()
+        for sock in socks:
+            _close_socket_quietly(sock)
 
 
 class FederatedClient:
-    """Zero-pickle binary TCP/TLS client used by federated worker processes."""
+    """Zero-pickle binary TCP/TLS and QUIC client used by federated worker processes."""
 
     def __init__(
         self,
@@ -3629,6 +4714,9 @@ class FederatedClient:
         sync_timeout: float = 120.0,
         max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
         reconnect_max_backoff: float = 30.0,
+        quic_streams: int = 4,
+        quic_fallback: bool = True,
+        wire_compression: str = "none",
     ) -> None:
         scheme, host, port, uri_pin = parse_master_uri_full(master_uri)
         if connect_timeout <= 0:
@@ -3639,6 +4727,14 @@ class FederatedClient:
             raise ValueError("max_payload_bytes must be positive")
         if reconnect_max_backoff <= 0:
             raise ValueError("reconnect_max_backoff must be positive")
+        if type(quic_streams) is not int or quic_streams < 1 or quic_streams > 16:
+            raise ValueError(f"quic_streams must be an int in 1..16, got {quic_streams!r}")
+        if type(quic_fallback) is not bool:
+            raise ValueError("quic_fallback must be boolean")
+        if wire_compression not in VALID_WIRE_COMPRESSIONS:
+            raise ValueError(
+                f"Invalid wire_compression {wire_compression!r}; expected one of {VALID_WIRE_COMPRESSIONS}"
+            )
 
         norm_pin = _normalize_tls_pin(tls_pin) if tls_pin is not None else None
         if norm_pin is not None and scheme not in ("tls", "quic"):
@@ -3659,7 +4755,42 @@ class FederatedClient:
         self._sync_timeout = float(sync_timeout)
         self._max_payload_bytes = int(max_payload_bytes)
         self._reconnect_max_backoff = float(reconnect_max_backoff)
+        self._quic_streams = int(quic_streams)
+        self._quic_fallback = bool(quic_fallback)
+        self._wire_compression = resolve_compression_codec(wire_compression)
         self._last_rtt_ms: float | None = None
+
+        self._transport_lock = threading.Lock()
+        self._tcp_transport = TcpClientTransport()
+        self._quic_transport: Any = None
+        self._quic_fallen_back: bool = False
+        self._active_transport_proto: str = "quic" if scheme == "quic" else ("tls" if scheme == "tls" else "tcp")
+        self._closed: bool = False
+
+    def close(self) -> None:
+        """Close pooled TCP/TLS sockets and any persistent QUIC connection cleanly."""
+        with self._transport_lock:
+            self._closed = True
+            quic_tr = self._quic_transport
+            self._quic_transport = None
+        self._tcp_transport.close()
+        if quic_tr is not None:
+            try:
+                quic_tr.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> FederatedClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def master_uri(self) -> str:
@@ -3684,6 +4815,62 @@ class FederatedClient:
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def active_transport_proto(self) -> str:
+        return self._active_transport_proto
+
+    @property
+    def wire_compression(self) -> str:
+        return self._wire_compression
+
+    def set_wire_compression(self, mode: str) -> None:
+        """Update effective outbound wire compression (auto-downgrading zstd -> zlib if unavailable)."""
+        self._wire_compression = resolve_compression_codec(mode)
+
+    def _switch_to_tls_fallback(self, reason: str) -> None:
+        quic_tr: Any = None
+        with self._transport_lock:
+            if not self._quic_fallen_back:
+                self._quic_fallen_back = True
+                self._active_transport_proto = "tls"
+                self._use_tls = True
+                quic_tr = self._quic_transport
+                self._quic_transport = None
+                tls_target = _format_master_uri("tls", self._host, self._port)
+                logger.warning(
+                    "QUIC transport unavailable for %s (%s); falling back to %s",
+                    self._master_uri,
+                    reason,
+                    tls_target,
+                )
+        if quic_tr is not None:
+            try:
+                quic_tr.close()
+            except Exception:
+                pass
+
+    def _get_or_create_quic_transport(self) -> Any:
+        with self._transport_lock:
+            if self._quic_fallen_back:
+                return None
+            if self._quic_transport is not None:
+                return self._quic_transport
+            from . import quic_transport as _qt
+
+            if not _qt.is_quic_available():
+                raise ImportError("Optional dependency 'aioquic' is not installed")
+            tr = _qt.QuicClientTransport(
+                host=self._host,
+                port=self._port,
+                tls_pin=self._tls_pin,
+                quic_streams=self._quic_streams,
+                connect_timeout=min(5.0, self._connect_timeout),
+                idle_timeout=max(60.0, self._sync_timeout),
+            )
+            self._quic_transport = tr
+            self._active_transport_proto = "quic"
+            return tr
 
     def _wrap_tls_and_verify_pin(self, sock: socket.socket) -> socket.socket:
         if not self._use_tls:
@@ -3917,25 +5104,64 @@ class FederatedClient:
         req_header = dict(header)
         if self._token is not None:
             req_header["auth_token"] = self._token
+        if not is_zstd_available():
+            req_header["supports_zstd"] = False
 
-        sock = self._connect(
-            retry_transient=retry_connect,
-            base_backoff=base_backoff,
-            max_backoff=max_backoff,
-            stop_check=stop_check,
-        )
-        with sock:
-            sock.settimeout(io_timeout)
-            bytes_sent = send_frame(
-                sock,
+        resp_header: dict[str, Any] | None = None
+        resp_blob: bytearray = bytearray()
+        bytes_sent = 0
+        bytes_received = 0
+
+        use_quic = self._scheme == "quic" and not self._quic_fallen_back
+        if use_quic:
+            quic_tr: Any = None
+            try:
+                quic_tr = self._get_or_create_quic_transport()
+            except ImportError as exc:
+                if not self._quic_fallback:
+                    raise TransportError(
+                        f"QUIC transport requested for {self._master_uri} with quic_fallback=False, "
+                        f"but aioquic is unavailable: {exc}"
+                    ) from exc
+                self._switch_to_tls_fallback(str(exc))
+                quic_tr = None
+
+            if quic_tr is not None:
+                from .quic_transport import QuicConnectError
+
+                try:
+                    resp_header, resp_blob, bytes_sent, bytes_received = quic_tr.rpc(
+                        req_header,
+                        blob,
+                        timeout=io_timeout,
+                        max_payload_bytes=self._max_payload_bytes,
+                        wire_compression=self._wire_compression,
+                    )
+                except AuthenticationError:
+                    raise
+                except QuicConnectError as exc:
+                    if not self._quic_fallback:
+                        raise TransportError(
+                            f"QUIC connect to {self._master_uri} failed (quic_fallback=False): {exc}"
+                        ) from exc
+                    self._switch_to_tls_fallback(str(exc))
+
+        if resp_header is None:
+            def _dial() -> socket.socket:
+                return self._connect(
+                    retry_transient=retry_connect,
+                    base_backoff=base_backoff,
+                    max_backoff=max_backoff,
+                    stop_check=stop_check,
+                )
+
+            resp_header, resp_blob, bytes_sent, bytes_received = self._tcp_transport.rpc(
+                _dial,
                 req_header,
                 blob,
+                io_timeout=io_timeout,
                 max_payload_bytes=self._max_payload_bytes,
-            )
-            resp_header, resp_blob, bytes_received = _recv_frame_with_size(
-                sock,
-                max_payload_bytes=self._max_payload_bytes,
-                allow_clean_eof=False,
+                wire_compression=self._wire_compression,
             )
 
         status = resp_header.get("status")
@@ -4238,6 +5464,8 @@ class FederatedClient:
             retry_connect=False,
         )
         state_payload = self._unpack_response_state(resp_header, resp_blob)
+        raw_dbv = resp_header.get("delta_base_version")
+        delta_bv = int(raw_dbv) if type(raw_dbv) is int else None
         return SyncResponse(
             phase=str(resp_header["phase"]),
             merge_status=str(resp_header["merge_status"]),
@@ -4248,6 +5476,8 @@ class FederatedClient:
             bytes_sent=bytes_sent,
             bytes_received=bytes_received,
             coordinator_epoch=str(resp_header.get("coordinator_epoch", "")),
+            state_kind=str(resp_header.get("state_kind", "full")),
+            delta_base_version=delta_bv,
         )
 
     def deregister(

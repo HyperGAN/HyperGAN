@@ -36,7 +36,9 @@ reducers = ["foldlitedb[reducers]>=0.5.2,<0.6"]
 web = ["foldlitedb[reducers]>=0.5.2,<0.6", "starlette>=1.6,<2.0", "uvicorn>=0.53,<1.0"]
 safetensors = ["safetensors>=0.8,<1"]
 onnx = ["onnx>=1.16,<2.0"]
+quic = ["aioquic>=1.2,<2"]
 all = [
+    "aioquic>=1.2,<2",
     "foldlitedb[reducers]>=0.5.2,<0.6",
     "hndl>=0.15.0,<1",
     "numpy>=1.26,<3",

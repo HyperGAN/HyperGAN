@@ -253,6 +253,13 @@ Live onboarding across global Vast.ai hosts revealed geo-spoofed listings (hosts
 1. **Automated `ipinfo.io` Geo Verification:** Verify actual egress ASN & country code against the marketplace listing; reject mismatches and high-loss routes before installing packages or fetching datasets.
 2. **2 MB Bidirectional Throughput Probe:** Measure real TCP throughput to the regional relay (or Master) before joining; reject hosts below a minimum floor (e.g., `< 5 MB/s` or `RTT > 2,500 ms`) so slow sockets never tie up `max_concurrent_transfers` slots.
 
+### Lever 5: Zero-Stall Async Overlap, Reverse-Merge & QUIC Transport (Future Experiment)
+
+Today, workers pause local GPU steps while uploading deltas and downloading Master's reply (`5–15s` idle per round on healthy WAN, more on congested links). To keep GPUs pegged near **100% utilization**:
+
+1. **Background IO Overlap + Exact Reverse-Merge (Streaming DiLoCo style):** At round boundary $t$, copy a `~20 ms` GPU→CPU pinned-memory snapshot $\theta_{\text{snap}}$ and hand $\Delta = \theta_{\text{snap}} - \theta_{\text{base}}$ to a background IO thread while the GPU keeps training steps $t+1, \dots, t+k$ uninterrupted. When $\theta_{\text{master}}$ arrives at step $t+k$, reverse-merge local progress learned during transit rather than discarding it: $\theta \leftarrow \theta_{\text{master}} + (\theta_{\text{cur}} - \theta_{\text{snap}})$ (or soft-blend $(1 - \beta)\theta_{\text{cur}} + \beta\theta_{\text{master}}$) and advance $\theta_{\text{base}} \leftarrow \theta_{\text{master}}$.
+2. **QUIC over UDP (Rather Than Raw UDP Overwrites):** Raw UDP blind tensor overwrites risk `NaN`/bit-flip corruption or cross-layer version tearing under packet loss. **QUIC** (UDP-based with built-in TLS 1.3 and independent per-block streams) eliminates TCP head-of-line blocking across concurrent tensor chunks and heartbeats while guaranteeing per-block cryptographic integrity.
+
 ---
 
 ## 7. Vast.ai Spend & Operational Ledger

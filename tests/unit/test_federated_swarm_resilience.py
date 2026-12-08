@@ -1281,3 +1281,152 @@ def test_tls_pinned_and_join_federated_swarm_contract_safety(tmp_path: Path) -> 
     assert "?pin=sha256:" in local_result["local_federated"]["uri"]
     assert local_result["local_federated"]["worker_returncodes"] == [0]
     assert local_result["federated"]["syncs"] >= 1
+
+
+# ==============================================================================
+# 10. Trailing Throughput Window Sizing Across Multi-Sync Cadences
+# ==============================================================================
+
+
+def test_throughput_window_spans_two_sync_cycles_and_preserves_speedup(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=120, batch_size=8, seed=111)
+
+    # Part A: Verify _throughput_samples deque maxlen sizing for small, standard, and large sync cadences.
+    for sync_every, expected_maxlen in ((2, 25), (5, 25), (12, 25), (40, 81), (100, 201), (1000, 1000)):
+        m = FederatedMasterExecution(
+            cfg,
+            federated_config=FederatedConfig(
+                role="master",
+                bind="127.0.0.1:0",
+                warmup_steps=0,
+                sync_every_steps=sync_every,
+            ),
+            run_dir=tmp_path / f"sizing-{sync_every}",
+        )
+        assert m._throughput_samples.maxlen == expected_maxlen
+
+    # Part B: Simulate 350 steps with sync_every_steps=100 (1 worker merging +100 steps every 100 master steps).
+    # Verify speedup_ratio stays > 1.0 across the entire cycle and settles smoothly at ~2.0x without
+    # collapsing to 1.0x after 25 steps or spiking to 5.0x right after a merge.
+    m_cadence = FederatedMasterExecution(
+        cfg,
+        federated_config=FederatedConfig(
+            role="master",
+            bind="127.0.0.1:0",
+            warmup_steps=0,
+            sync_every_steps=100,
+        ),
+        run_dir=tmp_path / "cadence-100",
+    )
+    assert m_cadence._throughput_samples.maxlen == 201
+    assert m_cadence._compute_throughput() == (0.0, 0.0, 1.0)
+
+    m_cadence._throughput_samples.append((1000.0, 0, 0))
+    assert m_cadence._compute_throughput() == (0.0, 0.0, 1.0)
+
+    merged_steps = 0
+    for step in range(1, 351):
+        if step % 100 == 0:
+            merged_steps += 100
+        m_cadence._throughput_samples.append((1000.0 + float(step), step, step + merged_steps))
+        master_sps, eff_sps, speedup = m_cadence._compute_throughput()
+        assert master_sps == pytest.approx(1.0, rel=1e-6)
+        if step >= 100:
+            # Must NEVER collapse to 1.0x between syncs (steps 125..199, 225..299, 325..350).
+            assert speedup >= 1.5 - 1e-6
+            assert eff_sps >= 1.5 - 1e-6
+        if step >= 200:
+            # Exact two-cycle trailing window gives steady 2.0x speedup at every step of the cycle.
+            assert speedup == pytest.approx(2.0, rel=1e-6)
+            assert eff_sps == pytest.approx(2.0, rel=1e-6)
+
+    # Part C: Live FederatedMasterExecution with sync_every_steps=40 (> old 25-step window) + real sync merge.
+    master_dir = tmp_path / "live-speedup"
+    master_dir.mkdir()
+    master = FederatedMasterExecution(
+        cfg,
+        federated_config=FederatedConfig(
+            role="master",
+            bind="127.0.0.1:0",
+            warmup_steps=0,
+            sync_every_steps=40,
+            cooldown_steps=0,
+        ),
+        run_dir=master_dir,
+    )
+    try:
+        master.start()
+        assert master.coordinator is not None
+        assert master._throughput_samples.maxlen == 81
+        # Immediately after start(), only 1 sample exists -> clean default tuple.
+        assert master._compute_throughput() == (0.0, 0.0, 1.0)
+
+        # First update brings len == 2 -> finite positive master & effective sps.
+        first_upd = master.update()
+        assert len(master._throughput_samples) == 2
+        assert first_upd.metrics["federated/effective_steps_per_second"] > 0.0
+        assert first_upd.metrics["federated/speedup_ratio"] == pytest.approx(1.0, rel=1e-5)
+
+        info = master.island.federated_info()
+        client = FederatedClient(master.coordinator.uri, sync_timeout=10.0)
+        reg = client.register(
+            info["config_sha256"],
+            info["frozen_sha256"],
+            model_contract_sha256=info["model_contract_sha256"],
+            data_contract_sha256=info["data_contract_sha256"],
+            label="speedup-worker",
+        )
+        snap = master.island.extract_trainable_state(include_optimizer=False)
+        spec = master.island.state_spec
+        delta_wire = TrainableDelta(
+            delta_params={
+                k: torch.full_like(v, 1e-4)
+                for k, v in snap.params.items()
+                if k not in spec.prior_particle_keys
+            },
+            prior_touched_rows={k: torch.empty((0,), dtype=torch.int64) for k in spec.prior_particle_keys},
+        ).to_wire_dict()
+
+        sync_err: list[BaseException] = []
+        sync_out: list[Any] = []
+
+        def _do_sync() -> None:
+            try:
+                sync_out.append(
+                    client.sync(
+                        reg.worker_id,
+                        base_version=0,
+                        local_steps=40,
+                        payload_kind="delta",
+                        payload=delta_wire,
+                        sync_id="speedup-sync-1",
+                        session_id=reg.session_id,
+                        coordinator_epoch=reg.coordinator_epoch,
+                        round_metrics={"nan_steps": 0, "gp_mean": 0.1, "gp_max": 1.0},
+                    )
+                )
+            except BaseException as exc:
+                sync_err.append(exc)
+
+        st = threading.Thread(target=_do_sync, daemon=True)
+        st.start()
+        deadline = time.monotonic() + 5.0
+        while st.is_alive() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.01)
+        st.join(timeout=3.0)
+        assert not sync_err, f"sync failed: {sync_err[0]!r}"
+        assert sync_out and sync_out[0].merge_status == "merged"
+
+        # Advance 35 more Master steps without another merge (well past the legacy 25-step window!).
+        last_completed = None
+        for _ in range(35):
+            last_completed = master.update()
+
+        assert last_completed is not None
+        assert last_completed.metrics["federated/speedup_ratio"] > 1.5
+        summary = master.federated_manifest_summary()
+        assert summary["speedup_ratio"] > 1.5
+        assert summary["effective_steps_per_second"] > summary["master_steps_per_second"] > 0.0
+    finally:
+        master.shutdown()

@@ -5,11 +5,17 @@ gradient-penalty spikes, step-normalized delta-norm outliers, or repeated corrup
 payloads:
 
 1. **Pre-unpack ``round_metrics`` gate** (``check_round_metrics``): rejects rounds
-   reporting ``nan_steps > 0``, non-finite loss/GP scalars, or GP spikes exceeding
-   ``max_gp_spike_ratio * max(master_ema_gp, min_gp_baseline)`` (default
-   ``min_gp_baseline = 1.0``, so default ``max_gp_spike_ratio = 20.0`` gives
-   ``threshold >= 20.0``, catching genuine R1 blowups without false-triggering
-   on healthy low-GP batch variance when ``master_ema_gp`` is small).
+   reporting ``nan_steps > 0``, non-finite loss/GP scalars, or GP spikes. When a
+   round-mean GP key (``gp_mean``, ``gradient_penalty_mean``, ``grad_penalty_mean``)
+   is present and finite, gates that round mean against
+   ``threshold = max_gp_spike_ratio * max(master_ema_gp, min_gp_baseline)``
+   (default ``min_gp_baseline = 1.0``, ``max_gp_spike_ratio = 20.0`` =>
+   ``threshold >= 20.0``) and checks any single-step max GP key (``gp_max``,
+   ``gradient_penalty_max``, ``grad_penalty_max``) against a catastrophic ceiling
+   ``10.0 * threshold`` (default ``>= 200.0``), tolerating heavy-tailed single-batch
+   R1 noise while catching genuine explosions. Legacy callers sending only
+   ``gp_max`` / ``gradient_penalty`` / ``gp`` keep the direct ``gp_val > threshold``
+   gate.
 2. **Per-component step-normalized rolling MAD outlier guard** (``check_delta_norms``):
    tracks rolling windows (``maxlen=32``) of ``log(r + 1e-12)`` for step-normalized
    norms ``r_c = ||Delta_c||_2 / sqrt(max(1, L))`` across ``generator``, ``critic``,
@@ -39,13 +45,36 @@ from typing import Any
 
 COMPONENT_GROUPS: tuple[str, ...] = ("generator", "critic", "prior", "other")
 _GP_SPIKE_MIN_BASELINE: float = 1.0
-_GP_METRIC_KEYS: tuple[str, ...] = (
+_GP_CATASTROPHIC_MAX_MULTIPLIER: float = 10.0
+_GP_MEAN_METRIC_KEYS: tuple[str, ...] = (
+    "gp_mean",
+    "gradient_penalty_mean",
+    "grad_penalty_mean",
+)
+_GP_MAX_METRIC_KEYS: tuple[str, ...] = (
     "gp_max",
     "gradient_penalty_max",
     "grad_penalty_max",
+)
+_GP_METRIC_KEYS: tuple[str, ...] = (
+    *_GP_MAX_METRIC_KEYS,
     "gradient_penalty",
     "gp",
 )
+
+
+def _extract_finite_metric(
+    round_metrics: Mapping[str, Any],
+    keys: Sequence[str],
+) -> tuple[str, float] | None:
+    for key in keys:
+        if key in round_metrics and round_metrics[key] is not None:
+            raw = round_metrics[key]
+            if not isinstance(raw, bool) and isinstance(raw, (int, float)):
+                val = float(raw)
+                if math.isfinite(val):
+                    return key, val
+    return None
 
 
 def _extract_opt(config: Any, kwargs: Mapping[str, Any], name: str, default: Any) -> Any:
@@ -383,30 +412,63 @@ class SwarmSubmissionGuard:
             and math.isfinite(float(eff_master_gp))
             and float(eff_master_gp) > 0.0
         ):
-            gp_val: float | None = None
-            gp_key_used: str | None = None
-            for k in _GP_METRIC_KEYS:
-                if k in round_metrics and round_metrics[k] is not None:
-                    raw = round_metrics[k]
-                    if not isinstance(raw, bool) and isinstance(raw, (int, float)):
-                        gp_val = float(raw)
-                        gp_key_used = k
-                        break
-            if gp_val is not None:
-                threshold = self.max_gp_spike_ratio * max(float(eff_master_gp), self.min_gp_baseline)
-                if gp_val > threshold:
+            eff_master_gp_f = float(eff_master_gp)
+            threshold = self.max_gp_spike_ratio * max(eff_master_gp_f, self.min_gp_baseline)
+            gp_mean_entry = _extract_finite_metric(round_metrics, _GP_MEAN_METRIC_KEYS)
+            if gp_mean_entry is not None:
+                mean_key, mean_val = gp_mean_entry
+                if mean_val > threshold:
                     return GuardDecision(
                         action="reject",
                         reason="gp_spike",
                         clip_scale=0.0,
                         details={
-                            "metric": gp_key_used,
-                            "gp_max": gp_val,
-                            "master_ema_gp": float(eff_master_gp),
+                            "metric": mean_key,
+                            "value": mean_val,
+                            "gp_mean": mean_val,
+                            "master_ema_gp": eff_master_gp_f,
                             "min_gp_baseline": float(self.min_gp_baseline),
                             "threshold": threshold,
                         },
                     )
+                gp_max_entry = _extract_finite_metric(round_metrics, _GP_MAX_METRIC_KEYS)
+                if gp_max_entry is not None:
+                    max_key, max_val = gp_max_entry
+                    catastrophic_threshold = _GP_CATASTROPHIC_MAX_MULTIPLIER * threshold
+                    if max_val > catastrophic_threshold:
+                        return GuardDecision(
+                            action="reject",
+                            reason="gp_spike",
+                            clip_scale=0.0,
+                            details={
+                                "metric": max_key,
+                                "value": max_val,
+                                "gp_max": max_val,
+                                "gp_mean": mean_val,
+                                "master_ema_gp": eff_master_gp_f,
+                                "min_gp_baseline": float(self.min_gp_baseline),
+                                "threshold": catastrophic_threshold,
+                                "base_threshold": threshold,
+                            },
+                        )
+            else:
+                legacy_gp_entry = _extract_finite_metric(round_metrics, _GP_METRIC_KEYS)
+                if legacy_gp_entry is not None:
+                    gp_key_used, gp_val = legacy_gp_entry
+                    if gp_val > threshold:
+                        return GuardDecision(
+                            action="reject",
+                            reason="gp_spike",
+                            clip_scale=0.0,
+                            details={
+                                "metric": gp_key_used,
+                                "value": gp_val,
+                                "gp_max": gp_val,
+                                "master_ema_gp": eff_master_gp_f,
+                                "min_gp_baseline": float(self.min_gp_baseline),
+                                "threshold": threshold,
+                            },
+                        )
 
         return GuardDecision(action="accept", reason="ok", clip_scale=1.0)
 

@@ -184,8 +184,10 @@ class FederatedMasterExecution:
         self._baseline_step: int = 0
         self._master_baseline_samples: int = 0
 
-        # Trailing throughput, discrete swarm event ring buffer, and throttled federated.json writes.
-        self._throughput_samples: deque[tuple[float, int, int]] = deque(maxlen=25)
+        # Trailing throughput (sized to span at least two sync cycles so speedup stays smooth
+        # between worker merges), discrete swarm event ring buffer, and throttled federated.json writes.
+        throughput_window = min(1000, max(25, 2 * int(self._federated_config.sync_every_steps) + 1))
+        self._throughput_samples: deque[tuple[float, int, int]] = deque(maxlen=throughput_window)
         self._events_lock = threading.Lock()
         self._fed_json_lock = threading.Lock()
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=200)

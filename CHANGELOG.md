@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Gate `gp_spike` on round-mean GP with a 10× catastrophic `gp_max` ceiling and smooth federated speedup across sync cycles (`src/hypergan/federated/guard.py`, `src/hypergan/federated/master.py`, `src/hypergan/schema_info.py`, `docs/federated.md`, `tests/unit/test_federated_guard.py`, `tests/unit/test_federated_swarm_resilience.py`).**
+  - Updated `SwarmSubmissionGuard.check_round_metrics` so rounds reporting a finite round-mean GP (`gp_mean`, `gradient_penalty_mean`, `grad_penalty_mean`) are gated against `threshold = max_gp_spike_ratio * max(master_ema_gp, min_gp_baseline)` while single-step max GP (`gp_max`, `gradient_penalty_max`, `grad_penalty_max`) is checked against a `10×` catastrophic ceiling (`10 * threshold`, default `>= 200.0`), eliminating false-positive rejections on heavy-tailed single-batch R1 noise while still catching genuine explosions and preserving backward-compatible `gp_max`-only checks.
+  - Sized `FederatedMasterExecution._throughput_samples` to `min(1000, max(25, 2 * sync_every_steps + 1))` so trailing `effective_steps_per_second` and `speedup_ratio` span at least two sync cycles and stay steady between worker merges instead of collapsing to `1.0×` mid-round.
+
 - **Calibrate `SwarmSubmissionGuard` `gp_spike` baseline floor to prevent false-positive worker quarantines (`src/hypergan/federated/guard.py`, `src/hypergan/federated/worker.py`, `src/hypergan/schema_info.py`, `docs/federated.md`, `tests/unit/test_federated_guard.py`).**
   - Raised the Stage-1 `check_round_metrics` GP baseline floor (`min_gp_baseline`) from `1e-3` to `1.0` so the default `max_gp_spike_ratio = 20.0` enforces `threshold >= 20.0`, preventing false-positive `gp_spike` rejections and auto-quarantines during healthy low-GP GAN training (e.g. pretrained ViTs where `master_ema_gp ≈ 0.01–0.2` while normal batch `gp_max` fluctuates across `0.002–10`) while still rejecting genuine R1 explosions (`gp > 20+`). Also added `gp_mean` alongside `gp_max` in worker `round_metrics` telemetry and serialized `min_gp_baseline` in guard `state_dict()`.
 

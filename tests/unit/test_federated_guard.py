@@ -121,6 +121,104 @@ def test_round_metrics_gate_small_master_gp_no_false_positive() -> None:
     assert restored.check_round_metrics(1, {"gp_max": 5.1}, master_ema_gp=0.01).action == "reject"
 
 
+def test_round_metrics_gate_gp_mean_and_catastrophic_gp_max_ceiling() -> None:
+    """Round-mean GP gates against threshold while single-step gp_max uses a 10x catastrophic ceiling."""
+    guard = SwarmSubmissionGuard(max_gp_spike_ratio=20.0)
+
+    # With master_ema_gp=0.11 (heavy-tailed R1 like DINOv3), floor=1.0 => threshold=20.0, catastrophic=200.0.
+    # Healthy single-batch tail spike gp_max=25.0 (or up to 200.0) is ACCEPTED when gp_mean is healthy.
+    dec_tail_ok = guard.check_round_metrics(
+        1,
+        {"nan_steps": 0, "gp_mean": 0.45, "gp_max": 25.0},
+        master_ema_gp=0.11,
+    )
+    assert dec_tail_ok.action == "accept"
+    assert guard.check_round_metrics(
+        1,
+        {"nan_steps": 0, "gp_mean": 20.0, "gp_max": 200.0},
+        master_ema_gp=0.11,
+    ).action == "accept"
+
+    # Sustained elevated round-mean GP (> 20.0) is REJECTED even if gp_max < 200.0.
+    dec_mean_spike = guard.check_round_metrics(
+        1,
+        {"nan_steps": 0, "gp_mean": 20.1, "gp_max": 35.0},
+        master_ema_gp=0.11,
+    )
+    assert dec_mean_spike.action == "reject"
+    assert dec_mean_spike.reason == "gp_spike"
+    assert dec_mean_spike.details["metric"] == "gp_mean"
+    assert dec_mean_spike.details["value"] == pytest.approx(20.1)
+    assert dec_mean_spike.details["threshold"] == pytest.approx(20.0)
+    assert dec_mean_spike.details["master_ema_gp"] == pytest.approx(0.11)
+    assert dec_mean_spike.details["min_gp_baseline"] == pytest.approx(1.0)
+
+    # Catastrophic single-step R1 explosion (e.g. fwAD/NaN-adjacent gp_max=3668 > 10 * 20 = 200) is REJECTED
+    # even when gp_mean itself stays below threshold.
+    dec_catastrophic = guard.check_round_metrics(
+        1,
+        {"nan_steps": 0, "gp_mean": 18.0, "gp_max": 3668.0},
+        master_ema_gp=0.11,
+    )
+    assert dec_catastrophic.action == "reject"
+    assert dec_catastrophic.reason == "gp_spike"
+    assert dec_catastrophic.details["metric"] == "gp_max"
+    assert dec_catastrophic.details["value"] == pytest.approx(3668.0)
+    assert dec_catastrophic.details["threshold"] == pytest.approx(200.0)
+    assert dec_catastrophic.details["base_threshold"] == pytest.approx(20.0)
+    assert dec_catastrophic.details["master_ema_gp"] == pytest.approx(0.11)
+    assert dec_catastrophic.details["min_gp_baseline"] == pytest.approx(1.0)
+
+    # Threshold scales above min_gp_baseline: master_ema_gp=2.0 => threshold=40.0, catastrophic=400.0.
+    assert guard.check_round_metrics(1, {"gp_mean": 39.9, "gp_max": 399.9}, master_ema_gp=2.0).action == "accept"
+    dec_hi_mean = guard.check_round_metrics(1, {"gp_mean": 40.1, "gp_max": 50.0}, master_ema_gp=2.0)
+    assert dec_hi_mean.action == "reject"
+    assert dec_hi_mean.details["metric"] == "gp_mean"
+    assert dec_hi_mean.details["threshold"] == pytest.approx(40.0)
+    dec_hi_max = guard.check_round_metrics(1, {"gp_mean": 5.0, "gp_max": 400.1}, master_ema_gp=2.0)
+    assert dec_hi_max.action == "reject"
+    assert dec_hi_max.details["metric"] == "gp_max"
+    assert dec_hi_max.details["threshold"] == pytest.approx(400.0)
+
+    # Alternate round-mean / round-max key aliases are supported.
+    dec_alias_mean = guard.check_round_metrics(
+        1,
+        {"gradient_penalty_mean": 21.0, "gradient_penalty_max": 30.0},
+        master_ema_gp=0.2,
+    )
+    assert dec_alias_mean.action == "reject"
+    assert dec_alias_mean.details["metric"] == "gradient_penalty_mean"
+    assert guard.check_round_metrics(
+        1,
+        {"grad_penalty_mean": 0.5, "grad_penalty_max": 25.0},
+        master_ema_gp=0.2,
+    ).action == "accept"
+    dec_alias_max = guard.check_round_metrics(
+        1,
+        {"grad_penalty_mean": 0.5, "grad_penalty_max": 250.0},
+        master_ema_gp=0.2,
+    )
+    assert dec_alias_max.action == "reject"
+    assert dec_alias_max.details["metric"] == "grad_penalty_max"
+    assert dec_alias_max.details["threshold"] == pytest.approx(200.0)
+
+    # Non-finite gp_mean is caught before threshold checks.
+    dec_nan_mean = guard.check_round_metrics(1, {"gp_mean": float("nan"), "gp_max": 1.0}, master_ema_gp=0.5)
+    assert dec_nan_mean.action == "reject"
+    assert dec_nan_mean.reason == "non_finite_metric:gp_mean"
+
+    # Legacy callers without a round-mean key keep exact gp_val > threshold behavior.
+    for legacy_key in ("gp_max", "gradient_penalty", "gp"):
+        dec_legacy = guard.check_round_metrics(1, {legacy_key: 25.0}, master_ema_gp=0.11)
+        assert dec_legacy.action == "reject"
+        assert dec_legacy.reason == "gp_spike"
+        assert dec_legacy.details["metric"] == legacy_key
+        assert dec_legacy.details["value"] == pytest.approx(25.0)
+        assert dec_legacy.details["threshold"] == pytest.approx(20.0)
+        assert dec_legacy.details["master_ema_gp"] == pytest.approx(0.11)
+        assert dec_legacy.details["min_gp_baseline"] == pytest.approx(1.0)
+
+
 # ==============================================================================
 # 2. Stage 2: Per-component step-normalized rolling MAD outlier guard
 # ==============================================================================

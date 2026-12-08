@@ -827,7 +827,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "max_gp_spike_ratio": {
                     "type": "number",
-                    "description": "Maximum allowed worker gp_max / max(master_ema_gp, 1.0) ratio (>= 0.0) before pre-unpack rejection (0.0 disables).",
+                    "description": "Maximum allowed worker gp_mean / max(master_ema_gp, 1.0) ratio (>= 0.0) before pre-unpack rejection (with a 10x single-step gp_max catastrophic ceiling; falls back to gp_max when gp_mean is absent; 0.0 disables).",
                     "default": _FED_DEFAULTS.max_gp_spike_ratio,
                 },
                 "worker_strike_limit": {

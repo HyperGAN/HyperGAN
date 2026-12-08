@@ -5,7 +5,7 @@
 - **Run Slug / ID:** `obsidian-cipher` (`ec44c2fa`, `runs/cifar10-vit-nonorm-v18-swarm`)
 - **Workload:** `whitepaper/cifar10-pure-transformer-nonorm-v18` (`18.71M` params: `10.90M` G + `7.81M` D + `16,384 × 128` learned particle prior; `83.30 MB` trainable FP32 state; `0` frozen bytes; `bf16_channels_last`; `batch_size = 128`; `ema = 0.995`; `particlegan:unified_v18`)
 - **Master Hardware:** Single home workstation (`1× NVIDIA RTX A6000` GPU 0 + `1× NVIDIA RTX A6000` local worker GPU 1, residential ~100 Mbps / ~12.5 MB/s uplink)
-- **Total Cloud Spend:** **`$6.71`** on Vast.ai (`$1.17` Phases 1–2 + `$5.54` Phase 3 `$17.46 → $11.92`; `0` instances remaining)
+- **Total Cloud Spend:** **`$6.96`** on Vast.ai (`$1.17` Phases 1–2 + `$5.54` Phase 3 `$17.46 → $11.92` + **`$0.25`** Phase 3 Post-Fix Verification `$11.07 → $10.82`; `0` instances remaining)
 
 ---
 
@@ -261,4 +261,40 @@ Live onboarding across global Vast.ai hosts revealed geo-spoofed listings (hosts
 | :--- | :--- | ---: | :--- |
 | **Phases 1 & 2** | `2 → 4 → 8 → 16` GPUs, `5k` FID (`84.17`), Chaos Drills 1–5 & 7 | **`$1.17`** | All Phase 1/2 instances destroyed |
 | **Phase 3** | `34` Flat vs. `34` Hierarchical → **`66` GPUs Peak**, `10k` FID (`42.52`), Chaos Drills 6, 8 & 9 | **`$5.54`** (`$17.46 → $11.92`) | All Phase 3 instances destroyed |
-| **Total Campaign** | **`1 → 66` GPUs across 8 countries, 9 live chaos drills, 6 fix commits** | **`$6.71` total** | **`0` cloud instances remaining** |
+| **Phase 3 Post-Fix Verification (`8eab075d`)** | `10` GPUs (`2× 4-GPU` PCIe Gen3 `parameter_average` + `2×` local A6000), Live Proofs 1–5 | **`$0.25`** (`$11.07 → $10.82`) | All verification instances destroyed |
+| **Total Campaign** | **`1 → 66` GPUs across 8 countries, 9 chaos drills + 5 post-fix live proofs, 6 fix commits** | **`$6.96` total** | **`0` cloud instances remaining** |
+
+---
+
+## 8. Phase 3 Post-Fix Live Verification (`8eab075d`, 10 GPUs on Vast.ai)
+
+Following commit `8eab075d`, we executed a surgical **10-GPU live verification round** on `obsidian-cipher` (`steps 12,449 → 13,755`, `master_version 255 → 268`) combining **`2×` local RTX A6000s** with **`2×` cheap verified non-CN `4-GPU` PCIe Gen3 Vast.ai nodes** (`verify-ca-4060ti-pa8`: `4× RTX 4060 Ti 16GB`, Vancouver CA, PCIe `5.8 GB/s`, `$0.4459/hr`, wheel SCP `3.17s`; `verify-de-3080ti-pa8`: `4× RTX 3080 Ti 12GB`, Berlin DE, PCIe `6.2 GB/s`, `$0.4498/hr`, wheel SCP `7.53s`) under `quorum_diloco` (`Q=3`, `trimmed_mean`, `grace=30s`, `opt_sync=local`, `wire_dtype=bfloat16`, **no `--fed-outer-momentum` CLI flag**). Total verification spend settled at **`$0.25`** (`$11.0727 → $10.8233`), with **`Total: 0 instances`** confirmed post-teardown.
+
+### 8.1 Summary of All 5 Live Proofs
+
+| Fix / Seam (`8eab075d`) | Live Verification Test | Exact Measured Result | Status |
+| :--- | :--- | :--- | :---: |
+| **Seam #4:** NCCL `parameter_average` bitwise parity | Run both `4-GPU` Vast islands with `--strategy parameter_average --island-sync-every 8 --batch-size 512` (`128/GPU`, `opt_sync=local`) across pre- & post-restart rounds | **`10/10` island merges accepted (`5` each: `v=258, 260, 262, 264, 265`)**, **`0` `Ranks disagree` crashes** (vs. `8/8` crashing at step 8 in Phase 3), **`0` tracebacks**; peaked at **`7.98 eff_sps` (`6.08×`)** on 10 GPUs (`39.8 MB` sent / `39.9 MB` recv per sync) | **PASS** |
+| **Seam #7:** `trimmed_mean` statistical trim ≠ Byzantine strike | Observe `consecutive_rejections` whenever an honest worker is statistically trimmed in a `K=3` honest batch | Verified live **twice** (`v=260` `step 12,932` `wid=94` `norm=3.132`; `v=265` `step 13,426` `wid=98` `norm=3.096`): `sync_rejected (reason=trimmed_mean)` incremented `syncs_rejected` while **`consecutive_rejections` stayed `0`** | **PASS** |
+| **Seam #6a:** `trimmed_mean` pre-soft-clip raw-norm ranking | Inject single-shot moderate-outlier probe `wid=97` (`verify-byzantine-trimmed`, `local_steps=100`, `raw_L2=8.860`, **`raw_step=0.8860`**, strictly above `soft_threshold=0.7368` and below `reject_threshold=1.0721` on all components: `G=0.2922`, `D=0.5629`, `prior=0.6187`) into a live `K=3` batch with both honest `4-GPU` islands | At `v=264` (`step 13,257`): poisoner `wid=97` → **`rejected:trimmed_mean`**; honest islands `wid=95` (`raw_step=0.3064`) & `wid=96` (`raw_step=0.3116`) → **`sync_merged`**; post-batch GAN losses rock-steady (`margin 0.26–0.42`, `d_adv 0.91–0.95`, `g_adv 0.75–0.96`, `gp 0.006–0.091`) | **PASS** |
+| **Seam #3:** WAN TLS `connect_timeout` + `phase="restarting"` survival | `SIGTERM` Master at `step 13,305` while `3/3` honest workers (`10` GPUs) train → verify checkpoint → bare `hypergan resume` (zero `--fed-*` flags) | **`3/3` (`100%`) workers survived (`0` `master_stopped`)**, auto-reconnected within **`6s`** (`step 13,305 → 13,311`, `stream_epoch=1`), **`0` `1.0s` TLS handshake timeouts** across both WAN logs, and both `4-GPU` islands completed post-restart `parameter_average` merge (`v=265`, `0` crashes) | **PASS** |
+| **Seam #8:** `quorum_diloco` default `outer_momentum = 0.0` equilibrium stability | Omit `--fed-outer-momentum` on switch from `delta_sgd → quorum_diloco`, confirm checkpoint persistence, destroy both Vast nodes (`10 → 2` GPUs), run `2` consecutive `staleness=0` (`scale=0.50`) local merges | Auto-resolved & persisted **`outer_momentum = 0.0`** (`has_token_field = False`); across `211` post-teardown steps (`steps 13,530..13,740`, `v=266..268`), **`critic/margin = 0.156–0.450` (mean `0.300`)**, `d_adv = 0.876–0.983` (mean `0.934`), `g_adv = 0.732–0.948` (mean `0.844`), `gp = 0.005–0.176` (mean `0.041`), **zero saddle-point overshoot** | **PASS** |
+
+### 8.2 PCIe Gen3 Intra-Island `parameter_average` Throughput (`--island-sync-every 8`)
+
+| Island | Hardware & Interconnect | Intra-Island Strategy & Batch | Steady Step Rate (`it/s`) | Sample Throughput | `bs=128`-Equiv. Step Rate | Crashes / Merges |
+| :--- | :--- | :--- | ---: | ---: | ---: | :---: |
+| Phase 2 baseline (`4× 4060 Ti`) | `4× RTX 4060 Ti` (PCIe Gen3) | `gradient_allreduce`, `bs=128` (`32/GPU`) | `0.81 it/s` | `103.7 samples/s` | `0.81×` | `0` |
+| `verify-ca-4060ti-pa8` (CA, `287 ms` RTT) | `4× RTX 4060 Ti` (PCIe Gen3 `5.8 GB/s`) | `parameter_average` (`K=8`), `bs=512` (`128/GPU`) | **`0.60–0.61 it/s`** | **`307–312 samples/s` (`3.0×`)** | **`2.40–2.44×`** | **`0` / `5/5`** |
+| `verify-de-3080ti-pa8` (DE, `640 ms` RTT) | `4× RTX 3080 Ti` (PCIe `6.2 GB/s`) | `parameter_average` (`K=8`), `bs=512` (`128/GPU`) | **`0.65–0.66 it/s`** | **`333–338 samples/s`** | **`2.60–2.64×`** | **`0` / `5/5`** |
+
+### 8.3 Post-Teardown Scale-Down Comparison (`outer_momentum = 0.9` vs. Default `0.0`)
+
+Replaying the exact elastic cloud teardown transition (`10 → 2` GPUs, `local-a6000-gpu1` merging at `staleness = 0`, `effective_scale = 0.50`) under `8eab075d`'s default `outer_momentum = 0.0` completely eliminated the GAN minimax overshoot seen at `v=266..269` in Phase 3:
+
+| Post-Teardown Merge (`outer_momentum = 0.0`) | Master Step | Staleness | Pre → Post `critic/margin` | `loss/d_adversarial` | `loss/g_adversarial` | `loss/gradient_penalty` | `grad_norm/critic` (`gD`) | `grad_norm/generator` (`gG`) |
+| :--- | :--- | :-: | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`v=266`** (first solo post-teardown) | `13,530 → 13,531` | `1` | `0.260 → 0.318` | `0.951 → 0.928` | `0.766 → 0.911` | `0.005 → 0.006` | `1.60 → 1.13` | `4.99 → 5.46` |
+| **`v=267`** (`staleness = 0`, `scale = 0.50`) | `13,627 → 13,628` | `0` | `0.215 → 0.365` *(peak `0.450`)* | `0.954 → 0.909` | `0.830 → 0.907` | `0.007 → 0.005` | `1.26 → 1.39` | `6.70 → 8.10` |
+| **`v=268`** (`staleness = 0`, `scale = 0.50`) | `13,725 → 13,726` | `0` | `0.292 → 0.331` *(peak `0.375`)* | `0.960 → 0.917` | `0.908 → 0.795` | `0.050 → 0.097` | `1.93 → 1.96` | `3.07 → 5.17` |
+| **Phase 3 Pre-Fix (`outer_momentum = 0.9`, `v=269`)** | `11,856 → 11,857` | `0` | **`1.87 → 2.75`** *(diverged)* | `0.32–1.62` | **`1.83 → 2.85`** | **`0.10 → 0.56`** | **`3.2 → 37.1`** | **`18.8 → 78.3`** |

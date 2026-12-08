@@ -14,6 +14,8 @@ from .federated.config import (
     STEP_SCALE_MODES,
     STOP_ON_MODES,
     TLS_MODES,
+    TRANSPORTS,
+    WIRE_COMPRESSIONS,
     WIRE_DTYPES,
     FederatedConfig,
 )
@@ -604,7 +606,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "master": {
                     "type": "string",
-                    "description": "Master TCP/TLS endpoint URI ('tcp://<host>:<port>' or 'tls://<host>:<port>[?pin=sha256:<64hex>]', port 1-65535). Required when role='worker'.",
+                    "description": "Master TCP/TLS/QUIC endpoint URI ('tcp://<host>:<port>', 'tls://<host>:<port>[?pin=sha256:<64hex>]', or 'quic://<host>:<port>[?pin=sha256:<64hex>]', port 1-65535). Required when role='worker'.",
                 },
                 "token": {
                     "type": "string",
@@ -863,6 +865,63 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 "tls_pin": {
                     "type": "string",
                     "description": "Expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') verified in constant time by workers before sending auth tokens.",
+                },
+                "async_sync": {
+                    "type": "boolean",
+                    "description": "Enable zero-stall asynchronous sync overlap on workers: snapshots trainable state asynchronously and keeps stepping on GPU while syncing in the background, then reverse-merges overlap progress when the Master reply arrives.",
+                    "default": _FED_DEFAULTS.async_sync,
+                },
+                "reverse_merge_alpha": {
+                    "type": "number",
+                    "description": "Carry-over weight in [0.0, 1.0] for async overlap reverse-merge: theta_new = theta_master + alpha * (theta_cur - theta_snap). Set 1.0 for full carry-over or 0.0 to hard-reset to Master weights.",
+                    "default": _FED_DEFAULTS.reverse_merge_alpha,
+                },
+                "max_overlap_steps": {
+                    "type": "integer",
+                    "description": "Maximum local GPU training steps allowed while an async sync RPC is in flight (>= 0; 0 defaults to the round target steps, i.e. at most 1 round in flight).",
+                    "default": _FED_DEFAULTS.max_overlap_steps,
+                },
+                "quorum_cosine_min": {
+                    "type": "number",
+                    "description": "Minimum leave-one-out cosine similarity in [-1.0, 1.0] required by quorum_diloco trimmed_mean when K >= 3 to reject anti-aligned sign-flip Byzantine updates (<= -1.0 disables).",
+                    "default": _FED_DEFAULTS.quorum_cosine_min,
+                },
+                "quorum_min_trimmed": {
+                    "type": "integer",
+                    "description": "Minimum batch size (>= 1) required for full trimmed_mean protection; smaller grace-flushed batches apply unproven-worker trust capping and tighter MAD clipping.",
+                    "default": _FED_DEFAULTS.quorum_min_trimmed,
+                },
+                "quorum_grace_adaptive": {
+                    "type": "boolean",
+                    "description": "Dynamically scale quorum_grace_seconds from rolling median inter-arrival times of accepted syncs.",
+                    "default": _FED_DEFAULTS.quorum_grace_adaptive,
+                },
+                "delta_reply_ring_size": {
+                    "type": "integer",
+                    "description": "Number of recent weights-only Master state versions retained in memory for compact Master-to-Worker delta replies (>= 0; 0 disables delta replies).",
+                    "default": _FED_DEFAULTS.delta_reply_ring_size,
+                },
+                "wire_compression": {
+                    "type": "string",
+                    "description": "Lossless wire payload compression codec for federated RPC frames ('none', 'auto', 'zstd', or 'zlib').",
+                    "choices": list(WIRE_COMPRESSIONS),
+                    "default": _FED_DEFAULTS.wire_compression,
+                },
+                "transport": {
+                    "type": "string",
+                    "description": "Federated coordinator wire transport protocol: 'tcp' (default), 'quic' (UDP/QUIC with TLS 1.3), or 'dual' (TCP + QUIC listeners).",
+                    "choices": list(TRANSPORTS),
+                    "default": _FED_DEFAULTS.transport,
+                },
+                "quic_streams": {
+                    "type": "integer",
+                    "description": "Number of parallel QUIC data streams per transfer in [1, 16] when transport uses QUIC.",
+                    "default": _FED_DEFAULTS.quic_streams,
+                },
+                "quic_fallback": {
+                    "type": "boolean",
+                    "description": "Allow workers connecting via quic:// to fall back cleanly to tls:// TCP if UDP/QUIC is blocked by network firewalls.",
+                    "default": _FED_DEFAULTS.quic_fallback,
                 },
             },
         },

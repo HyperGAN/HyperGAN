@@ -156,9 +156,14 @@ def _inference(state, payload):
 
 def _validate_fed_attempt_path(context, raw_path, *, must_exist=False):
     path = Path(raw_path)
-    attempt_dir = Path(context['attempt_dir']).resolve()
+    allowed_roots = [Path(context['attempt_dir']).resolve()]
+    raw_ipc = context.get('fed_ipc_dir')
+    if isinstance(raw_ipc, str) and raw_ipc:
+        ipc_root = Path(raw_ipc)
+        if ipc_root.is_absolute() and not ipc_root.is_symlink() and ipc_root.is_dir():
+            allowed_roots.append(ipc_root.resolve())
     if (not path.is_absolute() or path != path.resolve()
-            or path.parent.parent != attempt_dir
+            or path.parent.parent not in allowed_roots
             or not path.parent.name.startswith('.fed-')
             or not path.parent.is_dir() or path.parent.is_symlink()
             or path.is_symlink()):
@@ -300,7 +305,7 @@ def handle_command(state, operation, payload):
         return {**_ready(state), **({'fed_info': info} if (not state.get('follower') and state['rank'] == 0) else {})}
     if operation == 'fed-extract':
         from .federated.island import read_payload_file, write_payload_file
-        from .federated.state import FederatedStateSpec, extract_trainable_state
+        from .federated.state import FederatedStateSpec, PinnedHostBufferPool, extract_trainable_state
 
         trainer.synchronize_replicas()
 
@@ -311,6 +316,10 @@ def handle_command(state, operation, payload):
                 state['fed_spec'] = spec
             if state.get('follower') or state['rank'] != 0:
                 return None
+            pinned_pool = state.get('fed_pinned_pool')
+            if pinned_pool is None:
+                pinned_pool = PinnedHostBufferPool()
+                state['fed_pinned_pool'] = pinned_pool
             dest = _validate_fed_attempt_path(context, payload['path'], must_exist=False)
             base_buffers = None
             bb_path = payload.get('base_buffers_path')
@@ -323,6 +332,7 @@ def handle_command(state, operation, payload):
                 base_buffers=base_buffers,
                 include_optimizer=bool(payload.get('include_optimizer', True)),
                 include_ema=bool(payload.get('include_ema', False)),
+                pinned_pool=pinned_pool,
             )
             write_payload_file(dest, ts.to_wire_dict())
             return {'path': str(dest), 'stats': ts.stats}
@@ -361,6 +371,60 @@ def handle_command(state, operation, payload):
                 trainer,
                 state['fed_spec'],
                 loaded_state,
+                sync_step=sync_step,
+                sync_optimizer_mode=sync_optimizer_mode,
+                apply_ema=apply_ema,
+            )
+            trainer.checkpoint_ready = True
+            return _ready(state)
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-reverse-apply':
+        from .federated.island import apply_replicated_broadcast_state, read_payload_file
+        from .federated.state import FederatedStateSpec, TrainableState
+
+        sync_step = payload.get('sync_step')
+        alpha = float(payload.get('alpha', 1.0))
+        sync_optimizer_mode = str(payload.get('sync_optimizer_mode', 'local'))
+        apply_ema = bool(payload.get('apply_ema', True))
+        trainer._agree(
+            'federated reverse-apply args',
+            (sync_step, alpha, sync_optimizer_mode, apply_ema),
+            force=True,
+        )
+
+        def load_rank0_reverse():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None, None
+            src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
+            bundle = read_payload_file(src)
+            if not isinstance(bundle, dict) or 'master' not in bundle or 'snap_params' not in bundle:
+                raise ValueError('Invalid fed-reverse-apply payload structure')
+            master_state = TrainableState.from_wire_dict(bundle['master'])
+            snap_state = TrainableState(params=dict(bundle['snap_params']), buffers={})
+            return master_state, snap_state
+
+        # Synchronize intra-island replicas FIRST so local-SGD overlap work is
+        # averaged across ranks before GPU-direct reverse-merge on rank 0, and
+        # local optimizer/EMA state stays bitwise-identical across ranks.
+        if sync_optimizer_mode == 'local' or not apply_ema or alpha > 0.0:
+            trainer.synchronize_replicas()
+
+        trainer.checkpoint_ready = False
+        try:
+            master_state, snap_state = trainer._phase('federated reverse-apply load', load_rank0_reverse, force=True)
+            apply_replicated_broadcast_state(
+                trainer,
+                state['fed_spec'],
+                master_state,
+                snap_state=snap_state,
+                reverse_merge_alpha=alpha,
                 sync_step=sync_step,
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,

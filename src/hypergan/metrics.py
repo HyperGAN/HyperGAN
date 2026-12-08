@@ -44,6 +44,8 @@ FEDERATED_METRICS = {
     'federated/workers_dropped': ('Federated dropped workers', 'workers'),
     'federated/workers_quarantined': ('Federated quarantined workers', 'workers'),
     'federated/mean_worker_rtt_ms': ('Federated mean worker RTT', 'ms'),
+    'federated/mean_worker_gpu_util_pct': ('Federated mean worker GPU utilization', '%'),
+    'federated/mean_sync_stall_ms': ('Federated mean sync stall', 'ms'),
 }
 DEFAULT_METRICS = {'preset': 'standard', 'disable': [], 'every_steps': 10, 'overrides': {}, 'custom': {}}
 MAX_CATALOG_BYTES = 1024 * 1024

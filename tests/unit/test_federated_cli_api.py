@@ -1594,4 +1594,84 @@ def test_hypergan_join_intra_island_strategy_cli_and_profile_parsing(tmp_path, m
             os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
 
 
+def test_wave1_async_overlap_and_quic_cli_flags_train_and_join(tmp_path, monkeypatch):
+    # 1. Verify train CLI maps all Wave 1 --fed-* flags into FederatedConfig cleanly.
+    cfg_path = _make_project(tmp_path, device="cpu", name="wave1-cli-project")
+
+    calls = _install_runtime_stubs(monkeypatch)
+    rc = cli.main([
+        "train",
+        str(cfg_path),
+        "--run-dir", str(tmp_path / "run-master"),
+        "--no-server",
+        "--no-previews",
+        "--federated", "master",
+        "--fed-bind", "127.0.0.1:0",
+        "--fed-async-sync",
+        "--fed-reverse-merge-alpha", "0.75",
+        "--fed-max-overlap-steps", "20",
+        "--fed-quorum-cosine-min", "-0.1",
+        "--fed-quorum-min-trimmed", "4",
+        "--fed-quorum-grace-adaptive",
+        "--fed-delta-reply-ring-size", "8",
+        "--fed-wire-compression", "zstd",
+        "--fed-transport", "dual",
+        "--fed-quic-streams", "8",
+        "--no-fed-quic-fallback",
+    ])
+    assert rc == 0
+    assert len(calls) == 1
+    fed_cfg = calls[0][2]["federated_config"]
+    assert fed_cfg.async_sync is True
+    assert fed_cfg.reverse_merge_alpha == 0.75
+    assert fed_cfg.max_overlap_steps == 20
+    assert fed_cfg.quorum_cosine_min == -0.1
+    assert fed_cfg.quorum_min_trimmed == 4
+    assert fed_cfg.quorum_grace_adaptive is True
+    assert fed_cfg.delta_reply_ring_size == 8
+    assert fed_cfg.wire_compression == "zstd"
+    assert fed_cfg.transport == "dual"
+    assert fed_cfg.tls == "auto"
+    assert fed_cfg.quic_streams == 8
+    assert fed_cfg.quic_fallback is False
+
+    # 2. Verify hypergan join parses quic:// URI + --no-async-sync / --async-sync + --no-quic-fallback.
+    join_calls: list[tuple[tuple, dict]] = []
+
+    def _fake_join(*args, **kwargs):
+        join_calls.append((args, kwargs))
+        return {"worker_id": 1, "exit_reason": "completed", "local_steps": 4, "syncs": 1}
+
+    worker_mod = types.ModuleType("hypergan.federated.worker")
+    worker_mod.join_federated_swarm = _fake_join
+    monkeypatch.setitem(sys.modules, "hypergan.federated.worker", worker_mod)
+
+    pin = "sha256:" + ("0a" * 32)
+    rc_join = cli.main([
+        "join",
+        f"quic://127.0.0.1:29600?pin={pin}",
+        "--run-dir", str(tmp_path / "join-quic"),
+        "--no-async-sync",
+        "--reverse-merge-alpha", "0.5",
+        "--max-overlap-steps", "10",
+        "--wire-compression", "zlib",
+        "--quic-streams", "6",
+        "--no-quic-fallback",
+        "--quiet",
+    ])
+    assert rc_join == 0
+    assert len(join_calls) == 1
+    j_args, j_kwargs = join_calls[0]
+    assert j_args[0] == f"quic://127.0.0.1:29600?pin={pin}"
+    assert j_kwargs["federated_overrides"] == {
+        "async_sync": False,
+        "reverse_merge_alpha": 0.5,
+        "max_overlap_steps": 10,
+        "wire_compression": "zlib",
+        "quic_streams": 6,
+        "quic_fallback": False,
+    }
+
+
+
 

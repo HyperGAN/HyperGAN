@@ -36,7 +36,10 @@ from .config import (
 from .island import ReplicatedIsland, SingleDeviceIsland
 from .merge import create_federated_merge_rule
 from .state import (
+    FederatedStateSpec,
+    TrainableDelta,
     TrainableState,
+    apply_delta_to_state,
     compute_delta,
     compute_touched_prior_rows,
 )
@@ -46,6 +49,7 @@ from .transport import (
     HandshakeMismatchError,
     RegisterResponse,
     ReRegisterRequiredError,
+    SyncResponse,
     TransportError,
     WorkerQuarantinedError,
 )
@@ -391,7 +395,7 @@ def _normalize_worker_federated_config(
     if not cfg.master:
         raise ValueError(
             "federated_config.master is required for federated worker "
-            "(expected 'tcp://<host>:<port>' or 'tls://<host>:<port>')"
+            "(expected 'tcp://<host>:<port>', 'tls://<host>:<port>', or 'quic://<host>:<port>')"
         )
 
     if cfg.token is None:
@@ -481,6 +485,382 @@ def _compute_round_max_seconds(
     return max(min_floor, max_s * (1.0 - stagger_frac))
 
 
+def _decode_reply_state(
+    state_payload: Any,
+    base_state: TrainableState,
+    spec: FederatedStateSpec,
+) -> TrainableState | None:
+    """Decode Master reply payload, supporting both full states and compact delta replies."""
+    if state_payload is None:
+        return None
+    if isinstance(state_payload, Mapping) and (
+        state_payload.get("kind") == "trainable_delta"
+        or state_payload.get("state_kind") == "delta"
+    ):
+        delta = TrainableDelta.from_wire_dict(state_payload)
+        return apply_delta_to_state(base_state, delta, spec)
+    return TrainableState.from_wire_dict(state_payload)
+
+
+class _RoundMetricsAccumulator:
+    """Per-round scalar metric accumulator shared by synchronous and async-overlap rounds."""
+
+    def __init__(self, *, round_start: float | None = None) -> None:
+        self.round_start: float = time.monotonic() if round_start is None else float(round_start)
+        self.d_losses: list[float] = []
+        self.g_losses: list[float] = []
+        self.gp_values: list[float] = []
+        self.gp_max: float = 0.0
+        self.has_gp: bool = False
+        self.grad_norm_d_max: float = 0.0
+        self.grad_norm_g_max: float = 0.0
+        self.nan_steps: int = 0
+
+    def record_step(self, metrics: Any) -> None:
+        row = metrics if isinstance(metrics, Mapping) else {}
+        step_nonfinite = False
+        d_loss = row.get("d_loss")
+        if isinstance(d_loss, (int, float)) and not isinstance(d_loss, bool):
+            if math.isfinite(float(d_loss)):
+                self.d_losses.append(float(d_loss))
+            else:
+                step_nonfinite = True
+        g_loss = row.get("g_loss")
+        if isinstance(g_loss, (int, float)) and not isinstance(g_loss, bool):
+            if math.isfinite(float(g_loss)):
+                self.g_losses.append(float(g_loss))
+            else:
+                step_nonfinite = True
+        gp_v = row.get("gradient_penalty")
+        if isinstance(gp_v, (int, float)) and not isinstance(gp_v, bool):
+            if math.isfinite(float(gp_v)):
+                gp_f = float(gp_v)
+                self.gp_values.append(gp_f)
+                self.gp_max = max(self.gp_max, gp_f) if self.has_gp else gp_f
+                self.has_gp = True
+            else:
+                step_nonfinite = True
+        gn_d = row.get("grad_norm_critic", row.get("grad_norm/critic"))
+        if isinstance(gn_d, (int, float)) and not isinstance(gn_d, bool) and math.isfinite(float(gn_d)):
+            self.grad_norm_d_max = max(self.grad_norm_d_max, float(gn_d))
+        gn_g = row.get("grad_norm_generator", row.get("grad_norm/generator"))
+        if isinstance(gn_g, (int, float)) and not isinstance(gn_g, bool) and math.isfinite(float(gn_g)):
+            self.grad_norm_g_max = max(self.grad_norm_g_max, float(gn_g))
+        if step_nonfinite:
+            self.nan_steps += 1
+
+    def to_round_metrics(self, *, batch_size: int, precision: str) -> dict[str, Any]:
+        round_seconds = max(1e-6, time.monotonic() - self.round_start)
+        return {
+            "d_loss_mean": (sum(self.d_losses) / len(self.d_losses)) if self.d_losses else 0.0,
+            "g_loss_mean": (sum(self.g_losses) / len(self.g_losses)) if self.g_losses else 0.0,
+            "gp_max": self.gp_max if self.has_gp else 0.0,
+            "gp_mean": (sum(self.gp_values) / len(self.gp_values)) if self.gp_values else 0.0,
+            "grad_norm_d_max": self.grad_norm_d_max,
+            "grad_norm_g_max": self.grad_norm_g_max,
+            "nan_steps": int(self.nan_steps),
+            "round_seconds": round(round_seconds, 4),
+            "local_batch_size": int(batch_size),
+            "precision": str(precision),
+        }
+
+
+@dataclasses.dataclass
+class _AsyncSyncResult:
+    """Completed background sync RPC job returned by ``_AsyncSyncWorker``."""
+
+    snap_state: TrainableState
+    base_state: TrainableState
+    base_version: int
+    base_master_step: int
+    local_steps: int
+    sync_id: str
+    round_seq: int
+    reply: SyncResponse | None = None
+    master_state: TrainableState | None = None
+    delta_seconds: float = 0.0
+    net_seconds: float = 0.0
+    decode_seconds: float = 0.0
+    need_reregister: bool = False
+    exit_reason: str | None = None
+    fatal_error: BaseException | None = None
+
+
+class _AsyncSyncWorker:
+    """Single-slot background thread executing delta compute, sync RPC, and reply decode off-GPU."""
+
+    def __init__(
+        self,
+        *,
+        client: FederatedClient,
+        spec: FederatedStateSpec,
+        reconnect_max_seconds: float,
+        reconnect_max_backoff: float,
+        log_fn: Any,
+    ) -> None:
+        self._client = client
+        self._spec = spec
+        self._reconnect_max_seconds = float(reconnect_max_seconds)
+        self._reconnect_max_backoff = float(reconnect_max_backoff)
+        self._log = log_fn
+
+        self._lock = threading.Lock()
+        self._job_ready = threading.Event()
+        self._done_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._shutdown_event = threading.Event()
+
+        self._in_flight: bool = False
+        self._job: dict[str, Any] | None = None
+        self._result: _AsyncSyncResult | None = None
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="hypergan-fed-async-sync",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def in_flight(self) -> bool:
+        with self._lock:
+            return self._in_flight
+
+    def submit(
+        self,
+        *,
+        worker_id: int,
+        session_id: str,
+        coordinator_epoch: str,
+        snap_state: TrainableState,
+        base_state: TrainableState,
+        base_version: int,
+        base_master_step: int,
+        local_steps: int,
+        payload_kind: str,
+        wire_dtype: str,
+        sync_id: str,
+        round_seq: int,
+        round_metrics: dict[str, Any],
+        stop_check: Any,
+        stop_reason_fn: Any,
+        deadline_exceeded_fn: Any,
+        hb_thread: Any,
+    ) -> None:
+        with self._lock:
+            if self._in_flight:
+                raise RuntimeError("Cannot submit async sync while a previous sync is still in flight")
+            self._cancel_event.clear()
+            self._done_event.clear()
+            self._result = None
+            self._job = {
+                "worker_id": int(worker_id),
+                "session_id": str(session_id),
+                "coordinator_epoch": str(coordinator_epoch),
+                "snap_state": snap_state,
+                "base_state": base_state,
+                "base_version": int(base_version),
+                "base_master_step": int(base_master_step),
+                "local_steps": int(local_steps),
+                "payload_kind": str(payload_kind),
+                "wire_dtype": str(wire_dtype),
+                "sync_id": str(sync_id),
+                "round_seq": int(round_seq),
+                "round_metrics": dict(round_metrics),
+                "stop_check": stop_check,
+                "stop_reason_fn": stop_reason_fn,
+                "deadline_exceeded_fn": deadline_exceeded_fn,
+                "hb_thread": hb_thread,
+            }
+            self._in_flight = True
+            self._job_ready.set()
+
+    def poll_completed(self) -> _AsyncSyncResult | None:
+        if not self._done_event.is_set():
+            return None
+        with self._lock:
+            if not self._done_event.is_set():
+                return None
+            res = self._result
+            self._result = None
+            self._in_flight = False
+            self._done_event.clear()
+            return res
+
+    def wait_completed(self, timeout: float | None = None) -> _AsyncSyncResult | None:
+        if not self._done_event.wait(timeout=timeout):
+            return None
+        return self.poll_completed()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def close(self, timeout: float = 2.0) -> None:
+        self._cancel_event.set()
+        self._shutdown_event.set()
+        self._job_ready.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _run_loop(self) -> None:
+        while True:
+            self._job_ready.wait()
+            if self._shutdown_event.is_set():
+                return
+            with self._lock:
+                job = self._job
+                self._job = None
+                self._job_ready.clear()
+            if job is None:
+                continue
+            res = self._execute_job(job)
+            with self._lock:
+                self._result = res
+                self._done_event.set()
+
+    def _execute_job(self, job: dict[str, Any]) -> _AsyncSyncResult:
+        snap_state: TrainableState = job["snap_state"]
+        base_state: TrainableState = job["base_state"]
+        base_version: int = job["base_version"]
+        base_master_step: int = job["base_master_step"]
+        local_steps: int = job["local_steps"]
+        payload_kind: str = job["payload_kind"]
+        wire_dtype: str = job["wire_dtype"]
+        sync_id: str = job["sync_id"]
+        round_seq: int = job["round_seq"]
+        round_metrics: dict[str, Any] = job["round_metrics"]
+        worker_id: int = job["worker_id"]
+        session_id: str = job["session_id"]
+        coordinator_epoch: str = job["coordinator_epoch"]
+        stop_check = job["stop_check"]
+        stop_reason_fn = job["stop_reason_fn"]
+        deadline_exceeded_fn = job["deadline_exceeded_fn"]
+        hb_thread = job["hb_thread"]
+
+        res = _AsyncSyncResult(
+            snap_state=snap_state,
+            base_state=base_state,
+            base_version=base_version,
+            base_master_step=base_master_step,
+            local_steps=local_steps,
+            sync_id=sync_id,
+            round_seq=round_seq,
+        )
+
+        try:
+            t_delta0 = time.monotonic()
+            if payload_kind == "delta":
+                delta = compute_delta(
+                    snap_state,
+                    base_state,
+                    self._spec,
+                    wire_dtype=wire_dtype,
+                )
+                wire_payload = delta.to_wire_dict()
+            else:
+                snap_copy = snap_state.clone()
+                snap_copy.prior_touched_rows = compute_touched_prior_rows(
+                    snap_copy.params,
+                    base_state.params,
+                    self._spec,
+                )
+                wire_payload = snap_copy.to_wire_dict(wire_dtype=wire_dtype)
+            res.delta_seconds = max(0.0, time.monotonic() - t_delta0)
+
+            sync_reconnect_deadline = (
+                time.monotonic() + self._reconnect_max_seconds
+                if self._reconnect_max_seconds > 0.0
+                else time.monotonic()
+            )
+            sync_attempt = 0
+            reply: SyncResponse | None = None
+
+            def _retry_aborted() -> bool:
+                return bool(self._cancel_event.is_set() or self._shutdown_event.is_set() or stop_check())
+
+            t_net0 = time.monotonic()
+            while True:
+                if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                    res.exit_reason = "cancelled"
+                    break
+                try:
+                    reply = self._client.sync(
+                        worker_id,
+                        base_version=base_version,
+                        local_steps=local_steps,
+                        payload_kind=payload_kind,
+                        payload=wire_payload,
+                        sync_id=sync_id,
+                        session_id=session_id,
+                        coordinator_epoch=coordinator_epoch,
+                        base_master_step=base_master_step,
+                        round_metrics=round_metrics,
+                    )
+                    break
+                except (AuthenticationError, HandshakeMismatchError) as exc:
+                    res.fatal_error = exc
+                    break
+                except WorkerQuarantinedError:
+                    res.exit_reason = "quarantined"
+                    break
+                except ReRegisterRequiredError:
+                    res.need_reregister = True
+                    break
+                except TransportError as exc:
+                    if hb_thread is not None and hb_thread.quarantined.is_set():
+                        res.exit_reason = "quarantined"
+                        break
+                    if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                        res.exit_reason = f"master_{hb_thread.master_phase}"
+                        break
+                    if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                        if hb_thread.master_phase == "restarting" and self._reconnect_max_seconds <= 0.0:
+                            res.exit_reason = "master_restarting"
+                            break
+                        res.need_reregister = True
+                        break
+                    if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                        res.exit_reason = "cancelled"
+                        break
+                    s_reason = stop_reason_fn()
+                    if s_reason:
+                        res.exit_reason = f"signal:{s_reason}"
+                        break
+                    if deadline_exceeded_fn():
+                        res.exit_reason = "max_seconds"
+                        break
+                    if self._reconnect_max_seconds <= 0.0 or time.monotonic() >= sync_reconnect_deadline:
+                        res.exit_reason = "master_disconnected"
+                        break
+                    cap = min(self._reconnect_max_backoff, 0.25 * (2 ** min(sync_attempt, 16)))
+                    sync_attempt += 1
+                    delay = min(
+                        max(0.0, sync_reconnect_deadline - time.monotonic()),
+                        max(min(0.05, cap), random.uniform(0.0, cap)),
+                    )
+                    self._log(
+                        f"disconnected (async sync, attempt={sync_attempt}): {exc}; retrying in {delay:.2f}s"
+                    )
+                    if _sleep_interruptible(delay, _retry_aborted):
+                        s_reason2 = stop_reason_fn()
+                        if s_reason2:
+                            res.exit_reason = f"signal:{s_reason2}"
+                        elif deadline_exceeded_fn():
+                            res.exit_reason = "max_seconds"
+                        else:
+                            res.exit_reason = "cancelled"
+                        break
+            res.net_seconds = max(0.0, time.monotonic() - t_net0)
+            res.reply = reply
+
+            if reply is not None and reply.state_payload is not None:
+                t_dec0 = time.monotonic()
+                res.master_state = _decode_reply_state(reply.state_payload, base_state, self._spec)
+                res.decode_seconds = max(0.0, time.monotonic() - t_dec0)
+        except BaseException as exc:
+            res.fatal_error = exc
+        return res
+
+
 class _WorkerHeartbeatThread:
     """Background daemon thread keeping the worker's coordinator lease alive."""
 
@@ -505,6 +885,9 @@ class _WorkerHeartbeatThread:
         self._round_steps_done: int = 0
         self._round_target: int = 0
         self._local_steps_per_second: float = 0.0
+        self._gpu_util_pct: float | None = None
+        self._sync_stall_ms_ema: float | None = None
+        self._async_overlap_enabled: bool = False
         self._master_phase: str = "active"
         self.re_register_needed = threading.Event()
         self.quarantined = threading.Event()
@@ -559,6 +942,9 @@ class _WorkerHeartbeatThread:
         round_steps_done: int | None = None,
         round_target: int | None = None,
         local_steps_per_second: float | None = None,
+        gpu_util_pct: float | None = None,
+        sync_stall_ms_ema: float | None = None,
+        async_overlap_enabled: bool | None = None,
     ) -> None:
         with self._lock:
             if state is not None:
@@ -571,6 +957,12 @@ class _WorkerHeartbeatThread:
                 self._round_target = int(round_target)
             if local_steps_per_second is not None and math.isfinite(float(local_steps_per_second)):
                 self._local_steps_per_second = max(0.0, float(local_steps_per_second))
+            if gpu_util_pct is not None and math.isfinite(float(gpu_util_pct)):
+                self._gpu_util_pct = max(0.0, min(100.0, float(gpu_util_pct)))
+            if sync_stall_ms_ema is not None and math.isfinite(float(sync_stall_ms_ema)) and float(sync_stall_ms_ema) >= 0.0:
+                self._sync_stall_ms_ema = float(sync_stall_ms_ema)
+            if async_overlap_enabled is not None:
+                self._async_overlap_enabled = bool(async_overlap_enabled)
 
     def _run(self) -> None:
         while True:
@@ -588,6 +980,9 @@ class _WorkerHeartbeatThread:
                 prog = self._round_steps_done
                 target = self._round_target
                 sps = self._local_steps_per_second
+                gu = self._gpu_util_pct
+                stall_ms = self._sync_stall_ms_ema
+                async_ov = self._async_overlap_enabled
             try:
                 resp = self._client.heartbeat(
                     wid,
@@ -597,6 +992,9 @@ class _WorkerHeartbeatThread:
                     round_target_steps=target,
                     local_steps_per_second=sps,
                     state=st,
+                    gpu_util_pct=gu,
+                    sync_stall_ms_ema=stall_ms,
+                    async_overlap_enabled=async_ov,
                     timeout=min(5.0, max(1.0, interval)),
                 )
             except WorkerQuarantinedError as exc:
@@ -751,6 +1149,26 @@ class FederatedWorkerRunner:
             if "heartbeat_interval" in explicit
             else max(0.05, float(reg.heartbeat_interval or cfg.heartbeat_interval))
         )
+        async_sync = (
+            bool(cfg.async_sync)
+            if "async_sync" in explicit
+            else bool(policy.get("async_sync", cfg.async_sync))
+        )
+        reverse_merge_alpha = (
+            float(cfg.reverse_merge_alpha)
+            if "reverse_merge_alpha" in explicit
+            else max(0.0, min(1.0, float(policy.get("reverse_merge_alpha", cfg.reverse_merge_alpha))))
+        )
+        max_overlap_steps = (
+            int(cfg.max_overlap_steps)
+            if "max_overlap_steps" in explicit
+            else max(0, int(policy.get("max_overlap_steps", cfg.max_overlap_steps)))
+        )
+        wire_compression = (
+            str(cfg.wire_compression)
+            if "wire_compression" in explicit
+            else str(policy.get("wire_compression") or cfg.wire_compression)
+        )
         return {
             "merge_rule": merge_rule,
             "payload_kind": payload_kind,
@@ -762,6 +1180,10 @@ class FederatedWorkerRunner:
             "min_round_steps": min_round_steps,
             "stagger_offset": stagger_offset,
             "heartbeat_interval": heartbeat_interval,
+            "async_sync": async_sync,
+            "reverse_merge_alpha": reverse_merge_alpha,
+            "max_overlap_steps": max_overlap_steps,
+            "wire_compression": wire_compression,
         }
 
     def run(self) -> dict[str, Any]:
@@ -801,6 +1223,16 @@ class FederatedWorkerRunner:
         exit_reason = "completed"
         eff_merge_rule = cfg.merge_rule
         eff_payload_kind = self._payload_kind
+        eff_async_sync_used = bool(cfg.async_sync)
+        # GPU utilization & sync-stall telemetry (tracked in BOTH sync and async modes).
+        train_seconds: float = 0.0
+        snapshot_seconds: float = 0.0
+        sync_stall_seconds: float = 0.0
+        apply_seconds: float = 0.0
+        async_overlap_steps: int = 0
+        async_overlap_rounds: int = 0
+        sync_stall_ms_ema: float | None = None
+        async_worker: _AsyncSyncWorker | None = None
         info: dict[str, Any] = {
             "config_sha256": "",
             "model_contract_sha256": "",
@@ -986,7 +1418,7 @@ class FederatedWorkerRunner:
                     self._log(
                         f"registered worker_id={worker_id} master_version={reg.master_version} "
                         f"phase={reg.phase} uri={cfg.master} wire_dtype={adopted['wire_dtype']} "
-                        f"opt_sync={adopted['sync_optimizer_state']}"
+                        f"opt_sync={adopted['sync_optimizer_state']} async_sync={adopted['async_sync']}"
                     )
 
                     if hb_thread is None:
@@ -1171,6 +1603,110 @@ class FederatedWorkerRunner:
                     base_state, base_version, base_master_step, initial_stagger, raw_initial_stagger, adopted = boot
                     round_idx = 0
                     round_seq = 0
+                    carried_steps = 0
+                    carried_metrics: _RoundMetricsAccumulator | None = None
+
+                    def _current_gpu_util_pct() -> float:
+                        denom = train_seconds + snapshot_seconds + sync_stall_seconds + apply_seconds
+                        if denom <= 1e-9:
+                            return 100.0
+                        return max(0.0, min(100.0, 100.0 * train_seconds / denom))
+
+                    def _update_stall_ema(round_stall_s: float) -> None:
+                        nonlocal sync_stall_ms_ema
+                        ms = max(0.0, float(round_stall_s) * 1000.0)
+                        sync_stall_ms_ema = ms if sync_stall_ms_ema is None else (0.7 * sync_stall_ms_ema + 0.3 * ms)
+
+                    def _send_preemption_flush(
+                        *,
+                        flush_steps: int,
+                        flush_base_state: TrainableState,
+                        flush_base_version: int,
+                        flush_base_master_step: int,
+                        flush_metrics: dict[str, Any],
+                        flush_payload_kind: str,
+                        flush_wire_dtype: str,
+                        flush_include_ema: bool,
+                        flush_timeout: float,
+                    ) -> None:
+                        nonlocal round_seq, bytes_sent, bytes_received, sync_count, rejected_count
+                        nonlocal preemption_flushed, flushed_deregistered, exit_reason, snapshot_seconds
+                        if flush_steps < int(cfg.min_flush_steps) or worker_id is None:
+                            self._log(
+                                f"preemption ({stop.reason}): skipping flush "
+                                f"({flush_steps} < min_flush_steps={cfg.min_flush_steps})"
+                            )
+                            exit_reason = f"signal:{stop.reason}"
+                            return
+                        round_steps_history.append(flush_steps)
+                        round_seq += 1
+                        flush_sync_id = f"{session_id}:{round_seq}"
+                        self._log(
+                            f"preemption ({stop.reason}): flushing {flush_steps} steps (weights-only)"
+                        )
+                        t_sn = time.monotonic()
+                        cur_st = island.extract_trainable_state(
+                            base_buffers=flush_base_state.buffers,
+                            include_optimizer=False,
+                            include_ema=flush_include_ema,
+                        )
+                        snapshot_seconds += max(0.0, time.monotonic() - t_sn)
+                        if flush_payload_kind == "delta":
+                            wire_pl = compute_delta(
+                                cur_st,
+                                flush_base_state,
+                                spec,
+                                wire_dtype=flush_wire_dtype,
+                            ).to_wire_dict()
+                        else:
+                            cur_st.prior_touched_rows = compute_touched_prior_rows(
+                                cur_st.params,
+                                flush_base_state.params,
+                                spec,
+                            )
+                            wire_pl = cur_st.to_wire_dict(wire_dtype=flush_wire_dtype)
+                        if hb_thread is not None:
+                            hb_thread.update_progress(state="syncing")
+                        try:
+                            flush_reply = client.sync(
+                                worker_id,
+                                base_version=flush_base_version,
+                                local_steps=flush_steps,
+                                payload_kind=flush_payload_kind,
+                                payload=wire_pl,
+                                sync_id=flush_sync_id,
+                                session_id=session_id,
+                                coordinator_epoch=coordinator_epoch,
+                                base_master_step=flush_base_master_step,
+                                final_flush=True,
+                                want_state=False,
+                                disconnect_reason=f"preempted:{stop.reason}",
+                                round_metrics=flush_metrics,
+                                io_timeout=max(0.5, float(flush_timeout)),
+                            )
+                        except (TransportError, OSError) as exc:
+                            self._log(f"preemption flush failed: {exc}")
+                            exit_reason = f"signal:{stop.reason}"
+                        else:
+                            bytes_sent += int(flush_reply.bytes_sent)
+                            bytes_received += int(flush_reply.bytes_received)
+                            self._log(
+                                f"preemption flush complete status={flush_reply.merge_status} "
+                                f"ver={flush_reply.master_version} "
+                                f"mb_sent={flush_reply.bytes_sent / (1024.0 * 1024.0):.2f}"
+                            )
+                            if (
+                                flush_reply.merge_status not in ("phase_ended", "restarting")
+                                and flush_reply.phase != "restarting"
+                            ):
+                                sync_count += 1
+                                if str(flush_reply.merge_status).startswith("rejected"):
+                                    rejected_count += 1
+                                preemption_flushed = True
+                                flushed_deregistered = True
+                                exit_reason = f"preempted_flushed:{stop.reason}"
+                            else:
+                                exit_reason = f"master_{flush_reply.phase}"
 
                     while True:
                         if hb_thread is not None and hb_thread.quarantined.is_set():
@@ -1210,6 +1746,8 @@ class FederatedWorkerRunner:
                             ) = reboot
                             round_idx = 0
                             round_seq = 0
+                            carried_steps = 0
+                            carried_metrics = None
                             continue
 
                         eff_sync_every = int(adopted["sync_every_steps"])
@@ -1219,6 +1757,10 @@ class FederatedWorkerRunner:
                         eff_opt_sync = str(adopted["sync_optimizer_state"])
                         eff_ema_mode = str(adopted["ema_mode"])
                         eff_wire_dtype = str(adopted["wire_dtype"])
+                        eff_async_sync = bool(adopted["async_sync"])
+                        eff_async_sync_used = eff_async_sync
+                        eff_reverse_merge_alpha = float(adopted["reverse_merge_alpha"])
+                        eff_max_overlap_cfg = int(adopted["max_overlap_steps"])
                         include_opt = eff_opt_sync in ("merge", "moments_only")
                         include_ema = eff_ema_mode == "merge"
 
@@ -1235,28 +1777,30 @@ class FederatedWorkerRunner:
                             stagger_offset=eff_stagger_offset,
                         )
                         if self.stop_after_steps is not None:
-                            round_target = min(round_target, self.stop_after_steps - total_local_steps)
+                            remaining_total = self.stop_after_steps - total_local_steps
+                            round_target = min(round_target, carried_steps + remaining_total)
                         if round_target <= 0:
                             exit_reason = "stop_after_steps"
                             break
 
-                        local_steps_done = 0
-                        round_start = time.monotonic()
-                        d_losses: list[float] = []
-                        g_losses: list[float] = []
-                        gp_values: list[float] = []
-                        gp_max = 0.0
-                        has_gp = False
-                        grad_norm_d_max = 0.0
-                        grad_norm_g_max = 0.0
-                        nan_steps = 0
+                        if carried_steps > 0 and carried_metrics is not None:
+                            local_steps_done = carried_steps
+                            active_metrics = carried_metrics
+                            carried_steps = 0
+                            carried_metrics = None
+                        else:
+                            local_steps_done = 0
+                            active_metrics = _RoundMetricsAccumulator()
 
                         if hb_thread is not None:
                             hb_thread.update_progress(
                                 state="training",
                                 local_step=total_local_steps,
-                                round_steps_done=0,
+                                round_steps_done=local_steps_done,
                                 round_target=round_target,
+                                gpu_util_pct=_current_gpu_util_pct(),
+                                sync_stall_ms_ema=sync_stall_ms_ema,
+                                async_overlap_enabled=eff_async_sync,
                             )
 
                         while local_steps_done < round_target:
@@ -1271,49 +1815,23 @@ class FederatedWorkerRunner:
                             ):
                                 break
 
+                            t_step0 = time.monotonic()
                             completed = island.update()
+                            train_seconds += max(0.0, time.monotonic() - t_step0)
                             local_steps_done += 1
                             total_local_steps += 1
+                            active_metrics.record_step(completed.metrics)
 
-                            row = completed.metrics if isinstance(completed.metrics, Mapping) else {}
-                            step_nonfinite = False
-                            d_loss = row.get("d_loss")
-                            if isinstance(d_loss, (int, float)) and not isinstance(d_loss, bool):
-                                if math.isfinite(float(d_loss)):
-                                    d_losses.append(float(d_loss))
-                                else:
-                                    step_nonfinite = True
-                            g_loss = row.get("g_loss")
-                            if isinstance(g_loss, (int, float)) and not isinstance(g_loss, bool):
-                                if math.isfinite(float(g_loss)):
-                                    g_losses.append(float(g_loss))
-                                else:
-                                    step_nonfinite = True
-                            gp_v = row.get("gradient_penalty")
-                            if isinstance(gp_v, (int, float)) and not isinstance(gp_v, bool):
-                                if math.isfinite(float(gp_v)):
-                                    gp_f = float(gp_v)
-                                    gp_values.append(gp_f)
-                                    gp_max = max(gp_max, gp_f) if has_gp else gp_f
-                                    has_gp = True
-                                else:
-                                    step_nonfinite = True
-                            gn_d = row.get("grad_norm_critic", row.get("grad_norm/critic"))
-                            if isinstance(gn_d, (int, float)) and not isinstance(gn_d, bool) and math.isfinite(float(gn_d)):
-                                grad_norm_d_max = max(grad_norm_d_max, float(gn_d))
-                            gn_g = row.get("grad_norm_generator", row.get("grad_norm/generator"))
-                            if isinstance(gn_g, (int, float)) and not isinstance(gn_g, bool) and math.isfinite(float(gn_g)):
-                                grad_norm_g_max = max(grad_norm_g_max, float(gn_g))
-                            if step_nonfinite:
-                                nan_steps += 1
-
-                            elapsed_round = max(1e-6, time.monotonic() - round_start)
+                            elapsed_round = max(1e-6, time.monotonic() - active_metrics.round_start)
                             if hb_thread is not None:
                                 hb_thread.update_progress(
                                     local_step=total_local_steps,
                                     round_steps_done=local_steps_done,
                                     round_target=round_target,
                                     local_steps_per_second=float(local_steps_done) / elapsed_round,
+                                    gpu_util_pct=_current_gpu_util_pct(),
+                                    sync_stall_ms_ema=sync_stall_ms_ema,
+                                    async_overlap_enabled=eff_async_sync,
                                 )
 
                             if (
@@ -1333,8 +1851,6 @@ class FederatedWorkerRunner:
                             if hb_thread.master_phase == "restarting" and cfg.reconnect_max_seconds <= 0.0:
                                 exit_reason = "master_restarting"
                                 break
-                            # Session/epoch invalidated or Master restarting mid-round:
-                            # discard obsolete local delta and re-register.
                             re_register_count += 1
                             reboot = _bootstrap_session(
                                 is_reregister=True,
@@ -1352,6 +1868,8 @@ class FederatedWorkerRunner:
                             ) = reboot
                             round_idx = 0
                             round_seq = 0
+                            carried_steps = 0
+                            carried_metrics = None
                             continue
 
                         if local_steps_done == 0:
@@ -1363,110 +1881,424 @@ class FederatedWorkerRunner:
                                 exit_reason = "stop_after_steps"
                             break
 
-                        round_seconds = max(1e-6, time.monotonic() - round_start)
-                        round_metrics: dict[str, Any] = {
-                            "d_loss_mean": (sum(d_losses) / len(d_losses)) if d_losses else 0.0,
-                            "g_loss_mean": (sum(g_losses) / len(g_losses)) if g_losses else 0.0,
-                            "gp_max": gp_max if has_gp else 0.0,
-                            "gp_mean": (sum(gp_values) / len(gp_values)) if gp_values else 0.0,
-                            "grad_norm_d_max": grad_norm_d_max,
-                            "grad_norm_g_max": grad_norm_g_max,
-                            "nan_steps": int(nan_steps),
-                            "round_seconds": round(round_seconds, 4),
-                            "local_batch_size": int(info.get("batch_size", 0)),
-                            "precision": str(info.get("precision", "float32")),
-                        }
+                        round_metrics = active_metrics.to_round_metrics(
+                            batch_size=int(info.get("batch_size", 0)),
+                            precision=str(info.get("precision", "float32")),
+                        )
 
-                        def _build_wire_payload(*, include_optimizer_override: bool | None = None) -> dict[str, Any]:
-                            use_opt = include_opt if include_optimizer_override is None else bool(include_optimizer_override)
-                            cur_state = island.extract_trainable_state(
+                        # Spot preemption fast-flush path on SIGTERM/SIGINT mid-round.
+                        if stop.reason:
+                            _send_preemption_flush(
+                                flush_steps=local_steps_done,
+                                flush_base_state=base_state,
+                                flush_base_version=base_version,
+                                flush_base_master_step=base_master_step,
+                                flush_metrics=round_metrics,
+                                flush_payload_kind=eff_payload_kind,
+                                flush_wire_dtype=eff_wire_dtype,
+                                flush_include_ema=include_ema,
+                                flush_timeout=float(cfg.preemption_flush_timeout),
+                            )
+                            break
+
+                        round_steps_history.append(local_steps_done)
+                        round_seq += 1
+                        sync_id = f"{session_id}:{round_seq}"
+
+                        # ==========================================================
+                        # Path A: Zero-Stall Async Sync Overlap + Reverse-Merge
+                        # ==========================================================
+                        if eff_async_sync:
+                            if async_worker is None:
+                                async_worker = _AsyncSyncWorker(
+                                    client=client,
+                                    spec=spec,
+                                    reconnect_max_seconds=float(cfg.reconnect_max_seconds),
+                                    reconnect_max_backoff=float(cfg.reconnect_max_backoff),
+                                    log_fn=self._log,
+                                )
+
+                            t_snap0 = time.monotonic()
+                            snap_state = island.extract_trainable_state(
                                 base_buffers=base_state.buffers,
-                                include_optimizer=use_opt,
+                                include_optimizer=include_opt,
                                 include_ema=include_ema,
                             )
-                            if eff_payload_kind == "delta":
-                                delta = compute_delta(
-                                    cur_state,
-                                    base_state,
-                                    spec,
-                                    wire_dtype=eff_wire_dtype,
+                            dt_snap = max(0.0, time.monotonic() - t_snap0)
+                            snapshot_seconds += dt_snap
+
+                            assert worker_id is not None
+                            async_worker.submit(
+                                worker_id=worker_id,
+                                session_id=session_id,
+                                coordinator_epoch=coordinator_epoch,
+                                snap_state=snap_state,
+                                base_state=base_state,
+                                base_version=base_version,
+                                base_master_step=base_master_step,
+                                local_steps=local_steps_done,
+                                payload_kind=eff_payload_kind,
+                                wire_dtype=eff_wire_dtype,
+                                sync_id=sync_id,
+                                round_seq=round_seq,
+                                round_metrics=round_metrics,
+                                stop_check=_should_stop,
+                                stop_reason_fn=lambda: stop.reason,
+                                deadline_exceeded_fn=_deadline_exceeded,
+                                hb_thread=hb_thread,
+                            )
+
+                            overlap_steps = 0
+                            overlap_metrics = _RoundMetricsAccumulator()
+                            eff_max_overlap = (
+                                eff_max_overlap_cfg if eff_max_overlap_cfg > 0 else max(1, eff_sync_every)
+                            )
+                            dt_wait_stall = 0.0
+                            async_res: _AsyncSyncResult | None = None
+                            preempted_in_flight = False
+
+                            while True:
+                                polled = async_worker.poll_completed()
+                                if polled is not None:
+                                    async_res = polled
+                                    break
+
+                                if stop.reason:
+                                    preempted_in_flight = True
+                                    break
+                                if hb_thread is not None and hb_thread.quarantined.is_set():
+                                    async_worker.cancel()
+                                    exit_reason = "quarantined"
+                                    break
+                                if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                                    async_worker.cancel()
+                                    exit_reason = f"master_{hb_thread.master_phase}"
+                                    break
+                                if hb_thread is not None and hb_thread.re_register_needed.is_set():
+                                    async_worker.cancel()
+                                    async_res = async_worker.wait_completed(timeout=2.0)
+                                    break
+
+                                hit_budget = _deadline_exceeded() or (
+                                    self.stop_after_steps is not None and total_local_steps >= self.stop_after_steps
                                 )
-                                return delta.to_wire_dict()
-                            # CRITICAL for weight_average: annotate touched prior rows so
-                            # untouched particle rows never drag toward stale weights.
+                                if hit_budget or overlap_steps >= eff_max_overlap:
+                                    if hb_thread is not None:
+                                        hb_thread.update_progress(state="syncing")
+                                    t_w0 = time.monotonic()
+                                    waited = async_worker.wait_completed(timeout=0.05)
+                                    dt_w = max(0.0, time.monotonic() - t_w0)
+                                    sync_stall_seconds += dt_w
+                                    dt_wait_stall += dt_w
+                                    if waited is not None:
+                                        async_res = waited
+                                        break
+                                    continue
+
+                                t_st0 = time.monotonic()
+                                completed_ov = island.update()
+                                train_seconds += max(0.0, time.monotonic() - t_st0)
+                                overlap_steps += 1
+                                total_local_steps += 1
+                                overlap_metrics.record_step(completed_ov.metrics)
+
+                                elapsed_ov = max(1e-6, time.monotonic() - overlap_metrics.round_start)
+                                if hb_thread is not None:
+                                    hb_thread.update_progress(
+                                        state="training",
+                                        local_step=total_local_steps,
+                                        round_steps_done=overlap_steps,
+                                        round_target=eff_sync_every,
+                                        local_steps_per_second=float(overlap_steps) / elapsed_ov,
+                                        gpu_util_pct=_current_gpu_util_pct(),
+                                        sync_stall_ms_ema=sync_stall_ms_ema,
+                                        async_overlap_enabled=True,
+                                    )
+
+                            # Handle SIGTERM preemption while an async sync was in flight.
+                            if preempted_in_flight:
+                                in_flight_wait_budget = min(float(cfg.preemption_flush_timeout) * 0.5, 10.0)
+                                t_pw0 = time.monotonic()
+                                async_res = async_worker.wait_completed(timeout=max(0.1, in_flight_wait_budget))
+                                elapsed_pw = time.monotonic() - t_pw0
+                                remaining_flush_budget = max(0.5, float(cfg.preemption_flush_timeout) - elapsed_pw)
+
+                                in_flight_committed = False
+                                if async_res is not None and async_res.reply is not None:
+                                    bytes_sent += int(async_res.reply.bytes_sent)
+                                    bytes_received += int(async_res.reply.bytes_received)
+                                    if (
+                                        async_res.reply.merge_status not in ("quarantined", "phase_ended", "restarting")
+                                        and async_res.reply.phase not in ("cooldown", "stopped", "restarting")
+                                    ):
+                                        sync_count += 1
+                                        is_rej_pf = str(async_res.reply.merge_status).startswith("rejected")
+                                        if is_rej_pf:
+                                            rejected_count += 1
+                                        elif async_res.master_state is not None:
+                                            t_ap0 = time.monotonic()
+                                            if overlap_steps > 0:
+                                                island.apply_reverse_merge(
+                                                    async_res.master_state,
+                                                    async_res.snap_state,
+                                                    alpha=eff_reverse_merge_alpha,
+                                                    sync_step=int(async_res.reply.master_step),
+                                                    sync_optimizer_mode=eff_opt_sync,
+                                                    apply_ema=include_ema,
+                                                )
+                                                async_overlap_rounds += 1
+                                                async_overlap_steps += overlap_steps
+                                            else:
+                                                island.apply_trainable_state(
+                                                    async_res.master_state,
+                                                    sync_step=int(async_res.reply.master_step),
+                                                    sync_optimizer_mode=eff_opt_sync,
+                                                    apply_ema=include_ema,
+                                                )
+                                            apply_seconds += max(0.0, time.monotonic() - t_ap0)
+                                            base_state = async_res.master_state
+                                            base_version = int(async_res.reply.master_version)
+                                            base_master_step = int(async_res.reply.master_step)
+                                            in_flight_committed = True
+                                else:
+                                    async_worker.cancel()
+
+                                if in_flight_committed:
+                                    flush_steps_pf = (
+                                        max(1, int(round(overlap_steps * eff_reverse_merge_alpha)))
+                                        if (overlap_steps > 0 and eff_reverse_merge_alpha > 0.0)
+                                        else 0
+                                    )
+                                    flush_rm_pf = overlap_metrics.to_round_metrics(
+                                        batch_size=int(info.get("batch_size", 0)),
+                                        precision=str(info.get("precision", "float32")),
+                                    )
+                                    if flush_steps_pf >= int(cfg.min_flush_steps):
+                                        _send_preemption_flush(
+                                            flush_steps=flush_steps_pf,
+                                            flush_base_state=base_state,
+                                            flush_base_version=base_version,
+                                            flush_base_master_step=base_master_step,
+                                            flush_metrics=flush_rm_pf,
+                                            flush_payload_kind=eff_payload_kind,
+                                            flush_wire_dtype=eff_wire_dtype,
+                                            flush_include_ema=include_ema,
+                                            flush_timeout=remaining_flush_budget,
+                                        )
+                                    else:
+                                        preemption_flushed = True
+                                        exit_reason = f"preempted_flushed:{stop.reason}"
+                                else:
+                                    total_unflushed = local_steps_done + overlap_steps
+                                    flush_rm_pf = overlap_metrics.to_round_metrics(
+                                        batch_size=int(info.get("batch_size", 0)),
+                                        precision=str(info.get("precision", "float32")),
+                                    ) if overlap_steps > 0 else round_metrics
+                                    _send_preemption_flush(
+                                        flush_steps=total_unflushed,
+                                        flush_base_state=base_state,
+                                        flush_base_version=base_version,
+                                        flush_base_master_step=base_master_step,
+                                        flush_metrics=flush_rm_pf,
+                                        flush_payload_kind=eff_payload_kind,
+                                        flush_wire_dtype=eff_wire_dtype,
+                                        flush_include_ema=include_ema,
+                                        flush_timeout=remaining_flush_budget,
+                                    )
+                                break
+
+                            if hb_thread is not None and hb_thread.quarantined.is_set():
+                                exit_reason = "quarantined"
+                                break
+                            if hb_thread is not None and hb_thread.master_phase in ("cooldown", "stopped"):
+                                exit_reason = f"master_{hb_thread.master_phase}"
+                                break
+
+                            need_rereg_async = (
+                                (async_res is not None and async_res.need_reregister)
+                                or (hb_thread is not None and hb_thread.re_register_needed.is_set())
+                            )
+                            if async_res is not None and async_res.fatal_error is not None:
+                                raise async_res.fatal_error
+                            if need_rereg_async:
+                                if (
+                                    hb_thread is not None
+                                    and hb_thread.master_phase == "restarting"
+                                    and cfg.reconnect_max_seconds <= 0.0
+                                ):
+                                    exit_reason = "master_restarting"
+                                    break
+                                if hb_thread is not None:
+                                    hb_thread.re_register_needed.set()
+                                re_register_count += 1
+                                reboot = _bootstrap_session(
+                                    is_reregister=True,
+                                    budget_seconds=_reregister_budget(),
+                                )
+                                if reboot is None:
+                                    break
+                                (
+                                    base_state,
+                                    base_version,
+                                    base_master_step,
+                                    initial_stagger,
+                                    raw_initial_stagger,
+                                    adopted,
+                                ) = reboot
+                                round_idx = 0
+                                round_seq = 0
+                                carried_steps = 0
+                                carried_metrics = None
+                                continue
+
+                            if async_res is None or async_res.reply is None:
+                                if async_res is not None and async_res.exit_reason:
+                                    exit_reason = async_res.exit_reason
+                                break
+
+                            reply = async_res.reply
+                            bytes_sent += int(reply.bytes_sent)
+                            bytes_received += int(reply.bytes_received)
+
+                            if reply.merge_status == "quarantined":
+                                exit_reason = "quarantined"
+                                break
+                            if reply.phase == "restarting" or reply.merge_status == "restarting":
+                                if cfg.reconnect_max_seconds <= 0.0:
+                                    exit_reason = "master_restarting"
+                                    break
+                                self._log(
+                                    f"master restarting (async sync); re-registering worker_id={worker_id} uri={cfg.master}"
+                                )
+                                if hb_thread is not None:
+                                    hb_thread.re_register_needed.set()
+                                re_register_count += 1
+                                reboot = _bootstrap_session(
+                                    is_reregister=True,
+                                    budget_seconds=_reregister_budget(),
+                                )
+                                if reboot is None:
+                                    break
+                                (
+                                    base_state,
+                                    base_version,
+                                    base_master_step,
+                                    initial_stagger,
+                                    raw_initial_stagger,
+                                    adopted,
+                                ) = reboot
+                                round_idx = 0
+                                round_seq = 0
+                                carried_steps = 0
+                                carried_metrics = None
+                                continue
+                            if reply.phase in ("cooldown", "stopped") or reply.merge_status == "phase_ended":
+                                exit_reason = f"master_{reply.phase}"
+                                break
+
+                            sync_count += 1
+                            is_rejected_async = str(reply.merge_status).startswith("rejected")
+                            if is_rejected_async:
+                                rejected_count += 1
+
+                            new_state = async_res.master_state
+                            if new_state is None and reply.state_payload is not None:
+                                new_state = _decode_reply_state(reply.state_payload, base_state, spec)
+
+                            dt_apply = 0.0
+                            if new_state is not None:
+                                t_ap0 = time.monotonic()
+                                if is_rejected_async:
+                                    # NEVER reverse-merge on rejected sync: hard-reset cleanly to Master.
+                                    island.apply_trainable_state(
+                                        new_state,
+                                        sync_step=int(reply.master_step),
+                                        sync_optimizer_mode=eff_opt_sync,
+                                        apply_ema=include_ema,
+                                    )
+                                    carried_steps = 0
+                                    carried_metrics = None
+                                elif overlap_steps > 0:
+                                    island.apply_reverse_merge(
+                                        new_state,
+                                        async_res.snap_state,
+                                        alpha=eff_reverse_merge_alpha,
+                                        sync_step=int(reply.master_step),
+                                        sync_optimizer_mode=eff_opt_sync,
+                                        apply_ema=include_ema,
+                                    )
+                                    async_overlap_rounds += 1
+                                    async_overlap_steps += overlap_steps
+                                    if eff_reverse_merge_alpha > 0.0:
+                                        carried_steps = max(1, int(round(overlap_steps * eff_reverse_merge_alpha)))
+                                        carried_metrics = overlap_metrics
+                                    else:
+                                        carried_steps = 0
+                                        carried_metrics = None
+                                else:
+                                    island.apply_trainable_state(
+                                        new_state,
+                                        sync_step=int(reply.master_step),
+                                        sync_optimizer_mode=eff_opt_sync,
+                                        apply_ema=include_ema,
+                                    )
+                                    carried_steps = 0
+                                    carried_metrics = None
+                                dt_apply = max(0.0, time.monotonic() - t_ap0)
+                                apply_seconds += dt_apply
+                                base_state = new_state
+                                base_version = int(reply.master_version)
+                                base_master_step = int(reply.master_step)
+                            else:
+                                carried_steps = 0
+                                carried_metrics = None
+
+                            _update_stall_ema(dt_snap + dt_wait_stall + dt_apply)
+                            self._log(
+                                f"async sync round={round_idx + 1} steps={local_steps_done} "
+                                f"overlap={overlap_steps} ver={reply.master_version} "
+                                f"status={reply.merge_status} gpu_util={_current_gpu_util_pct():.1f}% "
+                                f"stall_ms={(dt_snap + dt_wait_stall + dt_apply) * 1000.0:.1f}"
+                            )
+                            if hb_thread is not None:
+                                hb_thread.update_progress(
+                                    state="training",
+                                    round_steps_done=carried_steps,
+                                    gpu_util_pct=_current_gpu_util_pct(),
+                                    sync_stall_ms_ema=sync_stall_ms_ema,
+                                    async_overlap_enabled=True,
+                                )
+                            round_idx += 1
+                            continue
+
+                        # ==========================================================
+                        # Path B: Synchronous (Blocking) Sync Path (default)
+                        # ==========================================================
+                        t_snap0 = time.monotonic()
+                        cur_state = island.extract_trainable_state(
+                            base_buffers=base_state.buffers,
+                            include_optimizer=include_opt,
+                            include_ema=include_ema,
+                        )
+                        dt_snap = max(0.0, time.monotonic() - t_snap0)
+                        snapshot_seconds += dt_snap
+
+                        t_stall0 = time.monotonic()
+                        if eff_payload_kind == "delta":
+                            wire_payload = compute_delta(
+                                cur_state,
+                                base_state,
+                                spec,
+                                wire_dtype=eff_wire_dtype,
+                            ).to_wire_dict()
+                        else:
                             cur_state.prior_touched_rows = compute_touched_prior_rows(
                                 cur_state.params,
                                 base_state.params,
                                 spec,
                             )
-                            return cur_state.to_wire_dict(wire_dtype=eff_wire_dtype)
+                            wire_payload = cur_state.to_wire_dict(wire_dtype=eff_wire_dtype)
 
-                        # Spot preemption fast-flush path on SIGTERM/SIGINT mid-round.
-                        if stop.reason:
-                            if local_steps_done >= int(cfg.min_flush_steps) and worker_id is not None:
-                                round_steps_history.append(local_steps_done)
-                                round_seq += 1
-                                flush_sync_id = f"{session_id}:{round_seq}"
-                                # Preemption fast-flush omits heavy optimizer moments so the
-                                # final weight delta uploads well inside a cloud spot kill window.
-                                self._log(
-                                    f"preemption ({stop.reason}): flushing {local_steps_done} steps (weights-only)"
-                                )
-                                wire_payload = _build_wire_payload(include_optimizer_override=False)
-                                if hb_thread is not None:
-                                    hb_thread.update_progress(state="syncing")
-                                try:
-                                    flush_reply = client.sync(
-                                        worker_id,
-                                        base_version=base_version,
-                                        local_steps=local_steps_done,
-                                        payload_kind=eff_payload_kind,
-                                        payload=wire_payload,
-                                        sync_id=flush_sync_id,
-                                        session_id=session_id,
-                                        coordinator_epoch=coordinator_epoch,
-                                        base_master_step=base_master_step,
-                                        final_flush=True,
-                                        want_state=False,
-                                        disconnect_reason=f"preempted:{stop.reason}",
-                                        round_metrics=round_metrics,
-                                        io_timeout=float(cfg.preemption_flush_timeout),
-                                    )
-                                except (TransportError, OSError) as exc:
-                                    self._log(f"preemption flush failed: {exc}")
-                                    exit_reason = f"signal:{stop.reason}"
-                                else:
-                                    bytes_sent += int(flush_reply.bytes_sent)
-                                    bytes_received += int(flush_reply.bytes_received)
-                                    self._log(
-                                        f"preemption flush complete status={flush_reply.merge_status} "
-                                        f"ver={flush_reply.master_version} "
-                                        f"mb_sent={flush_reply.bytes_sent / (1024.0 * 1024.0):.2f}"
-                                    )
-                                    if (
-                                        flush_reply.merge_status not in ("phase_ended", "restarting")
-                                        and flush_reply.phase != "restarting"
-                                    ):
-                                        sync_count += 1
-                                        if str(flush_reply.merge_status).startswith("rejected"):
-                                            rejected_count += 1
-                                        preemption_flushed = True
-                                        flushed_deregistered = True
-                                        exit_reason = f"preempted_flushed:{stop.reason}"
-                                    else:
-                                        exit_reason = f"master_{flush_reply.phase}"
-                            else:
-                                self._log(
-                                    f"preemption ({stop.reason}): skipping flush "
-                                    f"({local_steps_done} < min_flush_steps={cfg.min_flush_steps})"
-                                )
-                                exit_reason = f"signal:{stop.reason}"
-                            break
-
-                        round_steps_history.append(local_steps_done)
-                        wire_payload = _build_wire_payload()
-                        round_seq += 1
-                        sync_id = f"{session_id}:{round_seq}"
                         if hb_thread is not None:
                             hb_thread.update_progress(state="syncing")
 
@@ -1538,6 +2370,9 @@ class FederatedWorkerRunner:
                                 if _sleep_interruptible(delay, _should_stop):
                                     exit_reason = f"signal:{stop.reason}" if stop.reason else "max_seconds"
                                     break
+
+                        dt_sync_stall = max(0.0, time.monotonic() - t_stall0)
+                        sync_stall_seconds += dt_sync_stall
 
                         if need_reregister:
                             if hb_thread is not None:
@@ -1611,22 +2446,36 @@ class FederatedWorkerRunner:
                             f"mb_recv={reply.bytes_received / (1024.0 * 1024.0):.2f}"
                         )
 
+                        dt_apply = 0.0
                         if reply.state_payload is not None:
-                            new_state = TrainableState.from_wire_dict(reply.state_payload)
+                            t_dec_ap0 = time.monotonic()
+                            new_state = _decode_reply_state(reply.state_payload, base_state, spec)
+                            assert new_state is not None
                             island.apply_trainable_state(
                                 new_state,
                                 sync_step=int(reply.master_step),
                                 sync_optimizer_mode=eff_opt_sync,
                                 apply_ema=include_ema,
                             )
+                            dt_apply = max(0.0, time.monotonic() - t_dec_ap0)
+                            apply_seconds += dt_apply
                             base_state = new_state
                             base_version = int(reply.master_version)
                             base_master_step = int(reply.master_step)
 
+                        _update_stall_ema(dt_snap + dt_sync_stall + dt_apply)
                         if hb_thread is not None:
-                            hb_thread.update_progress(state="training", round_steps_done=0)
+                            hb_thread.update_progress(
+                                state="training",
+                                round_steps_done=0,
+                                gpu_util_pct=_current_gpu_util_pct(),
+                                sync_stall_ms_ema=sync_stall_ms_ema,
+                                async_overlap_enabled=False,
+                            )
                         round_idx += 1
             finally:
+                if async_worker is not None:
+                    async_worker.close()
                 if hb_thread is not None:
                     hb_thread.stop()
                 if worker_id is not None and not flushed_deregistered:
@@ -1638,6 +2487,13 @@ class FederatedWorkerRunner:
                     )
                 island.shutdown()
 
+        denom_util = train_seconds + snapshot_seconds + sync_stall_seconds + apply_seconds
+        final_gpu_util_pct = (
+            max(0.0, min(100.0, 100.0 * train_seconds / denom_util))
+            if denom_util > 1e-9
+            else 100.0
+        )
+
         receipt = {
             "role": "worker",
             "worker_id": worker_id,
@@ -1648,6 +2504,7 @@ class FederatedWorkerRunner:
             "master": cfg.master,
             "merge_rule": eff_merge_rule,
             "payload_kind": eff_payload_kind,
+            "async_sync_enabled": bool(eff_async_sync_used),
             "total_local_steps": int(total_local_steps),
             "sync_count": int(sync_count),
             "rejected_count": int(rejected_count),
@@ -1659,6 +2516,14 @@ class FederatedWorkerRunner:
             "bytes_received": int(bytes_received),
             "trainable_bytes": int(info["trainable_bytes"]),
             "excluded_frozen_bytes": int(info["excluded_frozen_bytes"]),
+            "train_seconds": round(train_seconds, 4),
+            "snapshot_seconds": round(snapshot_seconds, 4),
+            "sync_stall_seconds": round(sync_stall_seconds, 4),
+            "apply_seconds": round(apply_seconds, 4),
+            "async_overlap_steps": int(async_overlap_steps),
+            "async_overlap_rounds": int(async_overlap_rounds),
+            "gpu_util_pct": round(final_gpu_util_pct, 2),
+            "sync_stall_ms_ema": None if sync_stall_ms_ema is None else round(sync_stall_ms_ema, 3),
             "config_sha256": info["config_sha256"],
             "model_contract_sha256": info.get("model_contract_sha256", ""),
             "data_contract_sha256": info.get("data_contract_sha256", ""),
@@ -1890,6 +2755,10 @@ def join_federated_swarm(
         "min_round_steps",
         "stagger_offset",
         "step_scale_mode",
+        "async_sync",
+        "reverse_merge_alpha",
+        "max_overlap_steps",
+        "wire_compression",
     ):
         if policy_key in swarm_policy and swarm_policy[policy_key] is not None:
             fed_dict[policy_key] = swarm_policy[policy_key]

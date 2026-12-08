@@ -57,6 +57,8 @@ def test_constants_match_contract():
     assert fed_config.STEP_SCALE_MODES == ("auto", "linear", "sqrt", "none")
     assert fed_config.QUORUM_AGGREGATORS == ("mean", "trimmed_mean")
     assert fed_config.TLS_MODES == ("off", "auto", "cert")
+    assert fed_config.WIRE_COMPRESSIONS == ("none", "auto", "zstd", "zlib")
+    assert fed_config.TRANSPORTS == ("tcp", "quic", "dual")
     assert FEDERATED_LAUNCH_KEYS == (
         "role",
         "bind",
@@ -82,6 +84,11 @@ def test_constants_match_contract():
         "tls_cert",
         "tls_key",
         "tls_pin",
+        "delta_reply_ring_size",
+        "wire_compression",
+        "transport",
+        "quic_streams",
+        "quic_fallback",
     )
     assert set(FEDERATED_LAUNCH_KEYS) < set(FEDERATED_FIELDS)
 
@@ -847,3 +854,107 @@ for mod in ('torch', 'numpy', 'particlegan'):
         timeout=20,
     )
     assert result.returncode == 0, f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
+def test_async_overlap_and_quic_config_validation_and_tls_promotion():
+    cfg = FederatedConfig()
+    assert cfg.async_sync is False
+    assert cfg.reverse_merge_alpha == 1.0
+    assert cfg.max_overlap_steps == 0
+    assert cfg.quorum_cosine_min == -0.25
+    assert cfg.quorum_min_trimmed == 3
+    assert cfg.quorum_grace_adaptive is False
+    assert cfg.delta_reply_ring_size == 16
+    assert cfg.wire_compression == "none"
+    assert cfg.transport == "tcp"
+    assert cfg.quic_streams == 4
+    assert cfg.quic_fallback is True
+    assert cfg.tls == "off"
+
+    # QUIC / dual auto-promotes TLS to "auto" when omitted.
+    assert FederatedConfig(transport="quic").tls == "auto"
+    assert FederatedConfig(transport="dual").tls == "auto"
+    q_cfg = resolve_federated_config({"role": "master", "transport": "quic"})
+    assert q_cfg is not None and q_cfg.tls == "auto" and q_cfg.transport == "quic"
+    d_cfg = resolve_federated_config({"role": "master", "transport": "dual"})
+    assert d_cfg is not None and d_cfg.tls == "auto" and d_cfg.transport == "dual"
+
+    # Switching from TCP FederatedConfig to QUIC via cli_overrides auto-promotes TLS.
+    promoted = resolve_federated_config(FederatedConfig(role="master"), cli_overrides={"transport": "quic"})
+    assert promoted is not None and promoted.tls == "auto" and promoted.transport == "quic"
+
+    # Explicitly forcing tls="off" with QUIC or dual must fail clearly.
+    with pytest.raises(ValueError, match="QUIC mandates TLS 1.3"):
+        validate_federated_table({"role": "master", "transport": "quic", "tls": "off"})
+    with pytest.raises(ValueError, match="QUIC mandates TLS 1.3"):
+        resolve_federated_config({"role": "master"}, cli_overrides={"transport": "dual", "tls": "off"})
+
+    # quic:// URI parsing matches tls:// identically (with normalized lowercase pin).
+    pin_upper = "SHA256:" + ("AB" * 32)
+    w_cfg = resolve_federated_config(
+        {"role": "worker", "master": f"quic://10.0.0.5:29600?pin={pin_upper}", "transport": "quic"}
+    )
+    assert w_cfg is not None
+    assert w_cfg.master == f"quic://10.0.0.5:29600?pin={pin_upper.lower()}"
+    assert w_cfg.tls == "auto"
+
+    # Boundary validations for all new fields.
+    valid_all = validate_federated_table(
+        {
+            "role": "master",
+            "async_sync": True,
+            "reverse_merge_alpha": 0.5,
+            "max_overlap_steps": 12,
+            "quorum_cosine_min": -1.0,
+            "quorum_min_trimmed": 4,
+            "quorum_grace_adaptive": True,
+            "delta_reply_ring_size": 0,
+            "wire_compression": "auto",
+            "transport": "dual",
+            "quic_streams": 16,
+            "quic_fallback": False,
+        }
+    )
+    assert valid_all["async_sync"] is True
+    assert valid_all["reverse_merge_alpha"] == 0.5
+    assert valid_all["max_overlap_steps"] == 12
+    assert valid_all["quorum_cosine_min"] == -1.0
+    assert valid_all["quorum_min_trimmed"] == 4
+    assert valid_all["quorum_grace_adaptive"] is True
+    assert valid_all["delta_reply_ring_size"] == 0
+    assert valid_all["wire_compression"] == "auto"
+    assert valid_all["transport"] == "dual"
+    assert valid_all["quic_streams"] == 16
+    assert valid_all["quic_fallback"] is False
+    assert valid_all["tls"] == "auto"
+
+    for bad_table, match in (
+        ({"reverse_merge_alpha": -0.01}, "reverse_merge_alpha"),
+        ({"reverse_merge_alpha": 1.01}, "reverse_merge_alpha"),
+        ({"max_overlap_steps": -1}, "max_overlap_steps"),
+        ({"quorum_cosine_min": -1.1}, "quorum_cosine_min"),
+        ({"quorum_cosine_min": 1.1}, "quorum_cosine_min"),
+        ({"quorum_min_trimmed": 0}, "quorum_min_trimmed"),
+        ({"delta_reply_ring_size": -1}, "delta_reply_ring_size"),
+        ({"wire_compression": "lz4"}, "wire_compression"),
+        ({"transport": "udp"}, "transport"),
+        ({"quic_streams": 0}, "quic_streams"),
+        ({"quic_streams": 17}, "quic_streams"),
+        ({"async_sync": "yes"}, "async_sync"),
+        ({"quorum_grace_adaptive": 1}, "quorum_grace_adaptive"),
+        ({"quic_fallback": "no"}, "quic_fallback"),
+        ({"role": "worker", "master": "quic://10.0.0.5:29600?foo=bar"}, "only supports the 'pin'"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            validate_federated_table(bad_table)
+
+    # Also verify transport.parse_master_uri_full & FederatedClient accept quic:// with pin.
+    from hypergan.federated.transport import FederatedClient, parse_master_uri_full
+
+    scheme, host, port, pin = parse_master_uri_full(f"quic://127.0.0.1:29600?pin={pin_upper}")
+    assert (scheme, host, port, pin) == ("quic", "127.0.0.1", 29600, pin_upper.lower())
+    cli_q = FederatedClient("quic://127.0.0.1:29600", tls_pin=pin_upper)
+    assert cli_q.scheme == "quic"
+    assert cli_q.use_tls is True
+    assert cli_q.tls_pin == pin_upper.lower()
+

@@ -61,6 +61,7 @@ class WorkerSubmission:
     force_moments_only: bool = False
     round_metrics: dict[str, Any] | None = None
     soft_clip_scale: float = 1.0
+    active_workers: int | None = None
 
 
 @dataclass
@@ -80,6 +81,11 @@ class MergeOutcome:
     soft_clipped: bool = False
     trimmed_indices: tuple[int, ...] = ()
     trimmed_workers: tuple[int, ...] = ()
+    cosine_rejected_indices: tuple[int, ...] = ()
+    cosine_rejected_workers: tuple[int, ...] = ()
+    cosine_strike_indices: tuple[int, ...] = ()
+    cosine_strike_workers: tuple[int, ...] = ()
+    cosine_similarities: dict[int, float] = field(default_factory=dict)
 
 
 def staleness_weight(
@@ -831,6 +837,8 @@ class FederatedMergeRule:
         self.step_scale_mode = str(_extract_rule_option(config, kwargs, "step_scale_mode", "auto"))
         self.max_round_seconds = float(_extract_rule_option(config, kwargs, "max_round_seconds", 0.0))
         self.quorum_aggregator = str(_extract_rule_option(config, kwargs, "quorum_aggregator", "mean"))
+        self.quorum_cosine_min = float(_extract_rule_option(config, kwargs, "quorum_cosine_min", -0.25))
+        self.quorum_min_trimmed = int(_extract_rule_option(config, kwargs, "quorum_min_trimmed", 3))
         self.opt_blend_cap = float(_extract_rule_option(config, kwargs, "opt_blend_cap", 0.15))
 
         if self.staleness_decay not in STALENESS_MODES:
@@ -843,6 +851,10 @@ class FederatedMergeRule:
             raise ValueError(f"Invalid step_scale_mode {self.step_scale_mode!r}")
         if self.quorum_aggregator not in QUORUM_AGGREGATORS:
             raise ValueError(f"Invalid quorum_aggregator {self.quorum_aggregator!r}")
+        if not math.isfinite(self.quorum_cosine_min) or not (-1.0 <= self.quorum_cosine_min <= 1.0):
+            raise ValueError("quorum_cosine_min must be a finite float in [-1.0, 1.0]")
+        if self.quorum_min_trimmed < 1:
+            raise ValueError("quorum_min_trimmed must be >= 1")
         if not math.isfinite(self.max_round_seconds) or self.max_round_seconds < 0.0:
             raise ValueError("max_round_seconds must be a finite float >= 0.0")
         if not math.isfinite(self.opt_blend_cap) or not (0.0 <= self.opt_blend_cap <= 1.0):
@@ -994,6 +1006,8 @@ class FederatedMergeRule:
             "step_scale_mode": self.step_scale_mode,
             "max_round_seconds": self.max_round_seconds,
             "quorum_aggregator": self.quorum_aggregator,
+            "quorum_cosine_min": self.quorum_cosine_min,
+            "quorum_min_trimmed": self.quorum_min_trimmed,
             "opt_blend_cap": self.opt_blend_cap,
             "merges_applied": self.merges_applied,
             "merges_rejected": self.merges_rejected,
@@ -1034,6 +1048,10 @@ class FederatedMergeRule:
             self.max_round_seconds = float(state["max_round_seconds"])
         if "quorum_aggregator" in state:
             self.quorum_aggregator = str(state["quorum_aggregator"])
+        if "quorum_cosine_min" in state:
+            self.quorum_cosine_min = float(state["quorum_cosine_min"])
+        if "quorum_min_trimmed" in state:
+            self.quorum_min_trimmed = int(state["quorum_min_trimmed"])
         if "opt_blend_cap" in state:
             self.opt_blend_cap = float(state["opt_blend_cap"])
         self.merges_applied = int(state.get("merges_applied", 0))
@@ -1200,6 +1218,27 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
     def __init__(self, *, config: Any = None, **kwargs: Any) -> None:
         super().__init__(config=config, **kwargs)
         self.velocity: dict[str, torch.Tensor] = {}
+        self._prev_effective_workers: float | None = None
+
+    def _damp_velocity_on_scale_down(self, current_effective: float) -> float:
+        """Scale outer velocity buffer down proportionally if effective workers drop > 50%."""
+        if current_effective <= 0.0:
+            return 1.0
+        if self.outer_momentum <= 0.0:
+            self._prev_effective_workers = current_effective
+            return 1.0
+        prev = self._prev_effective_workers
+        if prev is not None and prev > 0.0:
+            ratio = current_effective / prev
+            if ratio < 0.5:
+                for u_buf in self.velocity.values():
+                    u_buf.mul_(ratio)
+                self._prev_effective_workers = current_effective
+                return float(ratio)
+            self._prev_effective_workers = 0.5 * prev + 0.5 * current_effective
+        else:
+            self._prev_effective_workers = current_effective
+        return 1.0
 
     def _ensure_velocity(self, key: str, ref: torch.Tensor) -> torch.Tensor:
         work_dtype = torch.float64 if ref.dtype == torch.float64 else torch.float32
@@ -1275,6 +1314,12 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
         }
 
         g_scale = s_w * step_f * trust_w * clip_scale
+        eff_workers = (
+            float(submission.active_workers)
+            if submission.active_workers is not None and int(submission.active_workers) > 0
+            else float(trust_w)
+        )
+        self._damp_velocity_on_scale_down(eff_workers)
         mu_eff = _effective_momentum(
             self.outer_momentum,
             submission.local_steps,
@@ -1364,6 +1409,7 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
             k: v.detach().to(device="cpu").contiguous().clone()
             for k, v in self.velocity.items()
         }
+        out["prev_effective_workers"] = self._prev_effective_workers
         return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -1374,6 +1420,8 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
             for k, v in raw_vel.items()
             if isinstance(v, torch.Tensor)
         }
+        raw_prev = state.get("prev_effective_workers")
+        self._prev_effective_workers = None if raw_prev is None else float(raw_prev)
 
 
 # ==============================================================================
@@ -1565,6 +1613,142 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         super().__init__(config=config, **kwargs)
         self.velocity: dict[str, torch.Tensor] = {}
         self._pending: list[WorkerSubmission] = []
+        self._prev_effective_workers: float | None = None
+
+    def _damp_velocity_on_scale_down(self, current_effective: float) -> float:
+        """Scale outer velocity buffer down proportionally if effective workers/weight drop > 50%."""
+        if current_effective <= 0.0:
+            return 1.0
+        if self.outer_momentum <= 0.0:
+            self._prev_effective_workers = current_effective
+            return 1.0
+        prev = self._prev_effective_workers
+        if prev is not None and prev > 0.0:
+            ratio = current_effective / prev
+            if ratio < 0.5:
+                for u_buf in self.velocity.values():
+                    u_buf.mul_(ratio)
+                self._prev_effective_workers = current_effective
+                return float(ratio)
+            self._prev_effective_workers = 0.5 * prev + 0.5 * current_effective
+        else:
+            self._prev_effective_workers = current_effective
+        return 1.0
+
+    def _filter_cosine_outliers(
+        self,
+        raw_batch: list[WorkerSubmission],
+        master_state: TrainableState,
+        spec: FederatedStateSpec,
+    ) -> tuple[list[int], list[int], dict[int, float]]:
+        """Iterative O(K*D) unit-normalized leave-one-out cosine guard for trimmed_mean.
+
+        Returns ``(rejected_raw_indices, strike_raw_indices, cosine_by_raw_idx)``.
+        Unit-normalizing each submission before forming the leave-one-out reference
+        prevents a large-magnitude sign-flip attacker from flipping the reference
+        direction of honest workers in small (K=3) batches. Zero-norm deltas
+        (norm < 1e-12) are never cosine-rejected.
+        """
+        n = len(raw_batch)
+        if n < 3 or self.quorum_cosine_min <= -1.0:
+            return [], [], {}
+
+        sub_deltas: list[dict[str, tuple[torch.Tensor | None, torch.Tensor | None]]] = []
+        sub_norms: list[float] = []
+        sub_weights: list[float] = []
+        for sub in raw_batch:
+            assert isinstance(sub.payload, TrainableDelta)
+            d_map: dict[str, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+            sq_sum = 0.0
+            for key, m_p in master_state.params.items():
+                touched, d_val = _resolve_delta_for_key(key, m_p, sub.payload, spec)
+                d_map[key] = (touched, d_val)
+                if d_val is not None and d_val.numel() > 0 and d_val.is_floating_point():
+                    sq_sum += float(d_val.to(dtype=torch.float64).pow(2).sum().item())
+            sub_deltas.append(d_map)
+            sub_norms.append(math.sqrt(max(0.0, sq_sum)))
+            sub_weights.append(max(1e-6, min(1.0, float(sub.trust_weight))))
+
+        active = [i for i in range(n) if sub_norms[i] >= 1e-12]
+        if len(active) < 3:
+            return [], [], {}
+
+        unit_sum: dict[str, torch.Tensor] = {}
+        for key, m_p in master_state.params.items():
+            if not m_p.is_floating_point():
+                continue
+            acc = torch.zeros(m_p.shape, dtype=torch.float64)
+            is_particle = key in spec.prior_particle_keys
+            for j in active:
+                touched, d_val = sub_deltas[j][key]
+                if d_val is None or d_val.numel() == 0 or not d_val.is_floating_point():
+                    continue
+                scale = sub_weights[j] / sub_norms[j]
+                if is_particle and touched is not None:
+                    if touched.numel() > 0:
+                        acc[touched] += scale * d_val.to(dtype=torch.float64)
+                else:
+                    acc.add_(d_val.to(dtype=torch.float64), alpha=scale)
+            unit_sum[key] = acc
+
+        active_weight = sum(sub_weights[j] for j in active)
+        rejected: list[int] = []
+        strikes: list[int] = []
+        final_cosines: dict[int, float] = {}
+
+        while len(active) >= 3:
+            round_cos: dict[int, float] = {}
+            for i in active:
+                w_other = active_weight - sub_weights[i]
+                if w_other <= 1e-12:
+                    continue
+                dot_with_sum = 0.0
+                inv_norm = 1.0 / sub_norms[i]
+                for key, s_tensor in unit_sum.items():
+                    touched, d_val = sub_deltas[i][key]
+                    if d_val is None or d_val.numel() == 0 or not d_val.is_floating_point():
+                        continue
+                    if key in spec.prior_particle_keys and touched is not None:
+                        if touched.numel() > 0:
+                            dot_with_sum += float(
+                                (d_val.to(dtype=torch.float64) * s_tensor[touched]).sum().item()
+                            ) * inv_norm
+                    else:
+                        dot_with_sum += float(
+                            (d_val.to(dtype=torch.float64) * s_tensor).sum().item()
+                        ) * inv_norm
+                cos_i = (dot_with_sum - sub_weights[i]) / w_other
+                cos_i = max(-1.0, min(1.0, float(cos_i)))
+                round_cos[i] = cos_i
+
+            if not round_cos:
+                break
+            for i, c_val in round_cos.items():
+                final_cosines[i] = c_val
+
+            worst_idx = min(round_cos, key=lambda idx: round_cos[idx])
+            worst_cos = round_cos[worst_idx]
+            if worst_cos >= self.quorum_cosine_min:
+                break
+
+            rejected.append(worst_idx)
+            if worst_cos < -0.5:
+                strikes.append(worst_idx)
+
+            active.remove(worst_idx)
+            active_weight -= sub_weights[worst_idx]
+            scale_drop = sub_weights[worst_idx] / sub_norms[worst_idx]
+            for key, s_tensor in unit_sum.items():
+                touched, d_val = sub_deltas[worst_idx][key]
+                if d_val is None or d_val.numel() == 0 or not d_val.is_floating_point():
+                    continue
+                if key in spec.prior_particle_keys and touched is not None:
+                    if touched.numel() > 0:
+                        s_tensor[touched] -= scale_drop * d_val.to(dtype=torch.float64)
+                else:
+                    s_tensor.add_(d_val.to(dtype=torch.float64), alpha=-scale_drop)
+
+        return rejected, strikes, final_cosines
 
     @property
     def pending_count(self) -> int:
@@ -1586,7 +1770,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
 
     def merge(
         self,
-        master_state: TrainableState,
+        master_state: TrainableState | None,
         submission: WorkerSubmission,
         spec: FederatedStateSpec,
         master_version: int | None = None,
@@ -1608,6 +1792,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 delta_norm=0.0,
                 new_state=None,
             )
+        if master_state is None:
+            raise ValueError("master_state is required when applying a full quorum batch")
         return self._apply_batch(master_state, spec, master_version, master_step=master_step)
 
     def flush(
@@ -1639,23 +1825,62 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         master_step: int | None = None,
     ) -> MergeOutcome:
         raw_batch = list(self._pending)
+        cosine_rejected_indices: tuple[int, ...] = ()
+        cosine_rejected_workers: tuple[int, ...] = ()
+        cosine_strike_indices: tuple[int, ...] = ()
+        cosine_strike_workers: tuple[int, ...] = ()
+        cosine_similarities: dict[int, float] = {}
         trimmed_indices: tuple[int, ...] = ()
         trimmed_workers: tuple[int, ...] = ()
+
+        surviving_raw_indices = list(range(len(raw_batch)))
         if self.quorum_aggregator == "trimmed_mean" and len(raw_batch) >= 3:
-            # Rank by raw pre-soft-clip, step-normalized L2 norm (matching SwarmSubmissionGuard)
-            # so a soft-clipped outlier never ranks below a smaller honest delta.
-            sub_norms: list[float] = []
-            for sub in raw_batch:
-                c_norms = compute_component_delta_norms(sub.payload, spec)
-                raw_norm = math.sqrt(sum(v * v for v in c_norms.values()))
-                step_denom = math.sqrt(float(max(1, int(sub.local_steps))))
-                sub_norms.append(raw_norm / step_denom)
-            drop_idx = max(range(len(raw_batch)), key=lambda idx: sub_norms[idx])
-            trimmed_indices = (drop_idx,)
-            trimmed_workers = (int(raw_batch[drop_idx].worker_id),)
-            batch = [sub for idx, sub in enumerate(raw_batch) if idx != drop_idx]
-        else:
-            batch = raw_batch
+            if self.quorum_cosine_min > -1.0:
+                cos_rej, cos_strikes, cos_map = self._filter_cosine_outliers(raw_batch, master_state, spec)
+                cosine_similarities = {int(raw_batch[idx].worker_id): float(val) for idx, val in cos_map.items()}
+                if cos_rej:
+                    rej_set = set(cos_rej)
+                    cosine_rejected_indices = tuple(cos_rej)
+                    cosine_rejected_workers = tuple(int(raw_batch[idx].worker_id) for idx in cos_rej)
+                    cosine_strike_indices = tuple(cos_strikes)
+                    cosine_strike_workers = tuple(int(raw_batch[idx].worker_id) for idx in cos_strikes)
+                    surviving_raw_indices = [idx for idx in surviving_raw_indices if idx not in rej_set]
+
+            # Rank surviving submissions by raw pre-soft-clip, step-normalized L2 norm
+            # (matching SwarmSubmissionGuard) only when at least max(3, quorum_min_trimmed)
+            # submissions remain after cosine filtering so honest workers are preserved.
+            if len(surviving_raw_indices) >= max(3, self.quorum_min_trimmed):
+                sub_norms: dict[int, float] = {}
+                for raw_idx in surviving_raw_indices:
+                    sub = raw_batch[raw_idx]
+                    c_norms = compute_component_delta_norms(sub.payload, spec)
+                    raw_norm = math.sqrt(sum(v * v for v in c_norms.values()))
+                    step_denom = math.sqrt(float(max(1, int(sub.local_steps))))
+                    sub_norms[raw_idx] = raw_norm / step_denom
+                drop_raw_idx = max(surviving_raw_indices, key=lambda idx: sub_norms[idx])
+                trimmed_indices = (drop_raw_idx,)
+                trimmed_workers = (int(raw_batch[drop_raw_idx].worker_id),)
+                surviving_raw_indices = [idx for idx in surviving_raw_indices if idx != drop_raw_idx]
+
+        batch = [raw_batch[idx] for idx in surviving_raw_indices]
+        if not batch:
+            self._pending.clear()
+            self.merges_rejected += len(raw_batch)
+            return MergeOutcome(
+                accepted=False,
+                reason="rejected:cosine_outlier",
+                merged_workers=(),
+                merged_steps=0,
+                staleness_values=(),
+                effective_scale=0.0,
+                delta_norm=0.0,
+                new_state=None,
+                cosine_rejected_indices=cosine_rejected_indices,
+                cosine_rejected_workers=cosine_rejected_workers,
+                cosine_strike_indices=cosine_strike_indices,
+                cosine_strike_workers=cosine_strike_workers,
+                cosine_similarities=cosine_similarities,
+            )
 
         eff_master_ver = (
             max(int(s.base_version) for s in batch)
@@ -1785,7 +2010,21 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         }
 
         g_scale = batch_staleness * batch_step_f * clip_scale
-        mu = self.outer_momentum
+        explicit_active = [
+            int(s.active_workers)
+            for s in batch
+            if s.active_workers is not None and int(s.active_workers) > 0
+        ]
+        eff_workers = float(explicit_active[-1]) if explicit_active else float(sum(trust_weights))
+        self._damp_velocity_on_scale_down(eff_workers)
+        avg_local_steps = int(round(sum(float(s.local_steps) * w for s, w in zip(batch, norm_weights))))
+        mu = _effective_momentum(
+            self.outer_momentum,
+            avg_local_steps,
+            self.sync_every_steps,
+            step_scale_mode=self.step_scale_mode,
+            max_round_seconds=self.max_round_seconds,
+        )
         eta = self.outer_lr
 
         new_params: dict[str, torch.Tensor] = {}
@@ -1999,6 +2238,11 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
             soft_clipped=any(float(s.soft_clip_scale) < 1.0 for s in batch),
             trimmed_indices=trimmed_indices,
             trimmed_workers=trimmed_workers,
+            cosine_rejected_indices=cosine_rejected_indices,
+            cosine_rejected_workers=cosine_rejected_workers,
+            cosine_strike_indices=cosine_strike_indices,
+            cosine_strike_workers=cosine_strike_workers,
+            cosine_similarities=cosine_similarities,
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -2007,6 +2251,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
             k: v.detach().to(device="cpu").contiguous().clone()
             for k, v in self.velocity.items()
         }
+        out["prev_effective_workers"] = self._prev_effective_workers
         return out
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -2017,6 +2262,8 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
             for k, v in raw_vel.items()
             if isinstance(v, torch.Tensor)
         }
+        raw_prev = state.get("prev_effective_workers")
+        self._prev_effective_workers = None if raw_prev is None else float(raw_prev)
         self._pending.clear()
 
 

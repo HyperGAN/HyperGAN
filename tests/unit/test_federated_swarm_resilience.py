@@ -15,6 +15,7 @@ under hostile cloud/spot conditions:
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ from hypergan.config import resolve_config
 from hypergan.federated.config import DEFAULT_TOKEN_ENV, FederatedConfig
 from hypergan.federated.local import run_federated_local
 from hypergan.federated.master import FederatedMasterExecution
-from hypergan.federated.state import TrainableDelta
+from hypergan.federated.state import TrainableDelta, TrainableState
 from hypergan.federated.transport import (
     MAGIC,
     PROTOCOL_VERSION,
@@ -2311,5 +2312,573 @@ def test_join_federated_swarm_replicated_cpu_gloo_parameter_average_local_opt_sy
         assert master._master_version >= 2
     finally:
         master.shutdown()
+
+
+def test_master_lazy_snapshot_extraction_weights_only_local_opt_and_version_ring(tmp_path: Path) -> None:
+    """Verify Stage-1 rejections skip GPU extract, opt_sync=local extracts weights-only on merges + full on late join, and version ring builds exact delta replies."""
+    from hypergan.federated.state import apply_delta_to_state, compute_delta
+
+    cfg = _make_fast_mlp_config(steps=100, batch_size=8, seed=211)
+    master_dir = tmp_path / "master-lazy-eff"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="eff-tok",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        sync_optimizer_state="local",
+        delta_reply_ring_size=2,
+        heartbeat_interval=0.5,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    extract_calls: list[bool] = []
+    orig_extract = master.island.extract_trainable_state
+
+    def _spy_extract(*args: Any, **kwargs: Any):
+        extract_calls.append(bool(kwargs.get("include_optimizer", True)))
+        return orig_extract(*args, **kwargs)
+
+    master.island.extract_trainable_state = _spy_extract  # type: ignore[method-assign]
+    try:
+        master.start()
+        assert master.coordinator is not None
+        # Initial publish_active extracted with include_optimizer=True for bootstrap.
+        assert extract_calls == [True]
+        assert 0 in master._version_ring
+        assert master._version_ring[0].optimizers is None
+
+        client1 = FederatedClient(master.coordinator.uri, token="eff-tok", sync_timeout=10.0)
+        reg1 = client1.register(
+            master._info["config_sha256"],
+            master._info["frozen_sha256"],
+            model_contract_sha256=master._info["model_contract_sha256"],
+            data_contract_sha256=master._info["data_contract_sha256"],
+        )
+        assert reg1.state_payload is not None
+        assert reg1.state_payload.get("optimizers") is not None
+        base_state = TrainableState.from_wire_dict(reg1.state_payload)
+        spec = master.island.state_spec
+
+        # 1. Stage-1 rejection (nan_steps=1): MUST trigger ZERO extract_trainable_state calls!
+        extract_calls.clear()
+        cur = base_state.clone()
+        for k in cur.params:
+            cur.params[k] = cur.params[k] + 0.01
+        delta_wire = compute_delta(cur, base_state, spec).to_wire_dict()
+
+        rej_replies: list[Any] = []
+        t_rej = threading.Thread(
+            target=lambda: rej_replies.append(
+                client1.sync(
+                    reg1.worker_id,
+                    base_version=0,
+                    local_steps=2,
+                    payload_kind="delta",
+                    payload=delta_wire,
+                    sync_id="s-nan-1",
+                    session_id=reg1.session_id,
+                    coordinator_epoch=reg1.coordinator_epoch,
+                    round_metrics={"nan_steps": 1, "gp_mean": 1.0},
+                )
+            ),
+            daemon=True,
+        )
+        t_rej.start()
+        deadline = time.monotonic() + 5.0
+        while master.coordinator.queue_depth == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        master._drain_and_merge(master._current_step())
+        t_rej.join(timeout=5.0)
+        assert len(rej_replies) == 1
+        assert rej_replies[0].merge_status.startswith("rejected:nan_steps")
+        assert extract_calls == [], f"Stage-1 rejection must not extract GPU state; got {extract_calls}"
+
+        # 2. Three accepted merges under opt_sync="local": MUST extract weights-only (include_optimizer=False)!
+        for idx in range(1, 4):
+            extract_calls.clear()
+            ok_replies: list[Any] = []
+            t_ok = threading.Thread(
+                target=lambda i=idx: ok_replies.append(
+                    client1.sync(
+                        reg1.worker_id,
+                        base_version=master._master_version,
+                        local_steps=2,
+                        payload_kind="delta",
+                        payload=delta_wire,
+                        sync_id=f"s-ok-{i}",
+                        session_id=reg1.session_id,
+                        coordinator_epoch=reg1.coordinator_epoch,
+                        round_metrics={"nan_steps": 0, "gp_mean": 1.0},
+                    )
+                ),
+                daemon=True,
+            )
+            t_ok.start()
+            dl = time.monotonic() + 5.0
+            while master.coordinator.queue_depth == 0 and time.monotonic() < dl:
+                time.sleep(0.01)
+            master._drain_and_merge(master._current_step())
+            t_ok.join(timeout=5.0)
+            assert len(ok_replies) == 1 and ok_replies[0].merge_status == "merged"
+            assert extract_calls == [False], f"Merge under opt_sync=local must extract weights-only; got {extract_calls}"
+
+        # 3. Bounded version ring (size=2) retains versions {2, 3}, evicted {0, 1}, and build_delta_reply is exact!
+        assert list(master._version_ring.keys()) == [2, 3]
+        assert master.build_delta_reply(0, master._version_ring[3]) is None
+        d_reply = master.build_delta_reply(2, master._version_ring[3])
+        assert d_reply is not None
+        reconstructed = apply_delta_to_state(master._version_ring[2], d_reply, spec)
+        for k in spec.canonical_trainable_param_keys:
+            assert torch.allclose(reconstructed.params[k], master._version_ring[3].params[k], atol=1e-6)
+
+        # 4. Late-joining worker triggers consume_join_snapshot_request() -> include_optimizer=True bootstrap!
+        extract_calls.clear()
+        late_reg: list[Any] = []
+        client2 = FederatedClient(master.coordinator.uri, token="eff-tok", sync_timeout=10.0)
+        t_late = threading.Thread(
+            target=lambda: late_reg.append(
+                client2.register(
+                    master._info["config_sha256"],
+                    master._info["frozen_sha256"],
+                    model_contract_sha256=master._info["model_contract_sha256"],
+                    data_contract_sha256=master._info["data_contract_sha256"],
+                )
+            ),
+            daemon=True,
+        )
+        t_late.start()
+        dl2 = time.monotonic() + 5.0
+        while t_late.is_alive() and time.monotonic() < dl2:
+            if master.coordinator._join_snapshot_requested:
+                master.update()
+                break
+            time.sleep(0.01)
+        t_late.join(timeout=5.0)
+        assert len(late_reg) == 1
+        assert late_reg[0].state_payload is not None
+        assert late_reg[0].state_payload.get("optimizers") is not None
+        assert True in extract_calls
+    finally:
+        master.shutdown()
+
+
+def test_quorum_min_trimmed_grace_protection_and_adaptive_grace(tmp_path: Path) -> None:
+    """Verify quorum_min_trimmed grace-bypass protection caps unproven workers and adaptive grace follows 2*median_dt."""
+    from hypergan.federated.state import compute_delta
+
+    cfg = _make_fast_mlp_config(steps=100, batch_size=8, seed=223)
+    master_dir = tmp_path / "master-grace-protect"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="grace-tok",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        merge_rule="quorum_diloco",
+        quorum=3,
+        quorum_grace_seconds=0.15,
+        quorum_grace_adaptive=True,
+        quorum_aggregator="trimmed_mean",
+        quorum_min_trimmed=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        heartbeat_interval=0.5,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        # 1. Verify adaptive quorum grace formula: max(min(1.0, base), min(max(base, 15.0), 2 * median_dt))
+        assert master._effective_quorum_grace_seconds() == pytest.approx(0.15)
+        for dt in (1.0, 2.0, 3.0):
+            master._accepted_inter_arrivals.append(dt)
+        # median_dt = 2.0 -> 2 * 2.0 = 4.0 (clamped to [0.15, 15.0])
+        assert master._effective_quorum_grace_seconds() == pytest.approx(4.0)
+        master._accepted_inter_arrivals.clear()
+        for dt in (12.0, 14.0, 16.0):
+            master._accepted_inter_arrivals.append(dt)
+        # 2 * 14.0 = 28.0 -> clamped to upper 15.0
+        assert master._effective_quorum_grace_seconds() == pytest.approx(15.0)
+        master._accepted_inter_arrivals.clear()
+
+        # Disable adaptive during deterministic grace-timing assertion below.
+        master._federated_config = dataclasses.replace(master._federated_config, quorum_grace_adaptive=False)
+        master.start()
+        assert master.coordinator is not None
+
+        c1 = FederatedClient(master.coordinator.uri, token="grace-tok", sync_timeout=10.0)
+        c2 = FederatedClient(master.coordinator.uri, token="grace-tok", sync_timeout=10.0)
+        r1 = c1.register(
+            master._info["config_sha256"],
+            master._info["frozen_sha256"],
+            model_contract_sha256=master._info["model_contract_sha256"],
+            data_contract_sha256=master._info["data_contract_sha256"],
+        )
+        _r2 = c2.register(
+            master._info["config_sha256"],
+            master._info["frozen_sha256"],
+            model_contract_sha256=master._info["model_contract_sha256"],
+            data_contract_sha256=master._info["data_contract_sha256"],
+        )
+        # Both workers are active, so quorum_size = min(3, 2) = 2 < quorum_min_trimmed (3).
+        # Worker 1 is unproven (total_accepted == 0). Only worker 1 submits while worker 2 stays silent!
+        base = TrainableState.from_wire_dict(r1.state_payload)
+        cur = base.clone()
+        spec = master.island.state_spec
+        first_reg = next(k for k in spec.canonical_trainable_param_keys if k != "prior.z")
+        cur.params[first_reg] = base.params[first_reg] + 0.4
+        delta_wire = compute_delta(cur, base, spec).to_wire_dict()
+
+        replies: list[Any] = []
+        t_sub = threading.Thread(
+            target=lambda: replies.append(
+                c1.sync(
+                    r1.worker_id,
+                    base_version=0,
+                    local_steps=2,
+                    payload_kind="delta",
+                    payload=delta_wire,
+                    sync_id="solo-unproven-1",
+                    session_id=r1.session_id,
+                    coordinator_epoch=r1.coordinator_epoch,
+                    round_metrics={"nan_steps": 0, "gp_mean": 1.0},
+                )
+            ),
+            daemon=True,
+        )
+        t_sub.start()
+        dl = time.monotonic() + 5.0
+        while master.coordinator.queue_depth == 0 and time.monotonic() < dl:
+            time.sleep(0.01)
+
+        # After 1.0 * grace (0.16s), unproven w1 MUST still be held because other live worker exists!
+        time.sleep(0.18)
+        master._drain_and_merge(master._current_step())
+        assert master._master_version == 0
+        assert len(master._quorum_pending_syncs) == 1
+
+        # After 2.0 * grace (additional 0.18s -> >0.30s total), w1 flushes with trust_weight capped <= 0.25!
+        time.sleep(0.18)
+        master._drain_and_merge(master._current_step())
+        t_sub.join(timeout=5.0)
+        assert len(replies) == 1 and replies[0].merge_status == "merged"
+        assert master._master_version == 1
+        # Because trust_weight was capped <= 0.25 (instead of 1.0), Master moved by at most 0.25 * 0.4 = 0.10!
+        after = master.island.extract_trainable_state(include_optimizer=False, include_ema=False)
+        moved = float((after.params[first_reg] - base.params[first_reg]).abs().max().item())
+        assert moved <= 0.105, f"Expected unproven K<quorum_min_trimmed flush capped at <=0.25*0.4=0.10, got {moved}"
+    finally:
+        master.shutdown()
+
+
+def test_async_sync_overlap_slow_master_backpressure_policy_and_observatory(tmp_path: Path) -> None:
+    """Prove async_sync keeps GPU stepping during slow Master replies, boosts gpu_util_pct, enforces max_overlap_steps, inherits swarm_policy, and publishes Observatory efficiency telemetry."""
+    cfg = _make_fast_mlp_config(steps=500, batch_size=8, seed=241)
+
+    def _run_pair(*, master_async_sync: bool, worker_max_overlap: int = 0) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        tag = f"async-{master_async_sync}-ov-{worker_max_overlap}"
+        m_dir = tmp_path / f"master-{tag}"
+        w_dir = tmp_path / f"worker-{tag}"
+        m_dir.mkdir()
+        w_dir.mkdir()
+        fed_cfg = FederatedConfig(
+            role="master",
+            bind="127.0.0.1:0",
+            token="async-tok",
+            warmup_steps=0,
+            sync_every_steps=4,
+            cooldown_steps=0,
+            sync_optimizer_state="local",
+            async_sync=master_async_sync,
+            reverse_merge_alpha=1.0,
+            max_overlap_steps=worker_max_overlap,
+            heartbeat_interval=0.1,
+            worker_lease_seconds=30.0,
+        )
+        master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=m_dir)
+        last_metrics: dict[str, Any] = {}
+        try:
+            master.start()
+            assert master.coordinator is not None
+
+            # Worker omits async_sync -> inherits automatically from Master's swarm_policy!
+            w_fed = FederatedConfig(
+                role="worker",
+                master=master.coordinator.uri,
+                token="async-tok",
+                sync_every_steps=4,
+                heartbeat_interval=0.1,
+                worker_lease_seconds=30.0,
+            )
+            w_done = threading.Event()
+            w_receipts: list[dict[str, Any]] = []
+            w_errors: list[BaseException] = []
+
+            def _run_w() -> None:
+                try:
+                    runner = FederatedWorkerRunner(
+                        cfg,
+                        w_dir,
+                        federated_config=w_fed,
+                        stop_after_steps=16,
+                        quiet=True,
+                    )
+                    w_receipts.append(runner.run())
+                except BaseException as exc:
+                    w_errors.append(exc)
+                finally:
+                    w_done.set()
+
+            wt = threading.Thread(target=_run_w, daemon=True)
+            wt.start()
+
+            deadline = time.monotonic() + 30.0
+            while not w_done.is_set() and time.monotonic() < deadline:
+                if master.coordinator.queue_depth > 0:
+                    # Simulate a slow WAN/quorum Master reply (120 ms delay per sync).
+                    time.sleep(0.12)
+                    cu = master.update()
+                    last_metrics = dict(cu.metrics)
+                else:
+                    time.sleep(0.01)
+            wt.join(timeout=5.0)
+            assert w_done.is_set()
+            assert not w_errors, f"Worker failed: {w_errors[0]!r}"
+            # Ensure one final update captures heartbeat telemetry & federated.json.
+            cu_final = master.update()
+            last_metrics = dict(cu_final.metrics)
+            master._write_federated_json(force=True)
+            fed_doc = json.loads((m_dir / "federated.json").read_text(encoding="utf-8"))
+            return w_receipts[0], fed_doc, last_metrics
+        finally:
+            master.shutdown()
+
+    sync_receipt, _, _ = _run_pair(master_async_sync=False)
+    async_receipt, async_fed_doc, async_metrics = _run_pair(master_async_sync=True, worker_max_overlap=0)
+    capped_receipt, _, _ = _run_pair(master_async_sync=True, worker_max_overlap=2)
+
+    # 1. Blocking sync has 0 overlap and suffers full 120ms stall per sync.
+    assert sync_receipt["async_sync_enabled"] is False
+    assert sync_receipt["async_overlap_steps"] == 0
+    assert sync_receipt["async_overlap_rounds"] == 0
+    assert sync_receipt["sync_stall_ms_ema"] is not None and sync_receipt["sync_stall_ms_ema"] >= 90.0
+
+    # 2. Async overlap inherited from swarm_policy kept stepping during the 120ms Master delay!
+    assert async_receipt["async_sync_enabled"] is True
+    assert async_receipt["async_overlap_steps"] > 0
+    assert async_receipt["async_overlap_rounds"] >= 1
+    assert async_receipt["gpu_util_pct"] > sync_receipt["gpu_util_pct"]
+    assert async_receipt["sync_stall_ms_ema"] is not None
+    assert async_receipt["sync_stall_ms_ema"] < sync_receipt["sync_stall_ms_ema"]
+
+    # 3. Backpressure cap (max_overlap_steps=2): worker stalls at 2 overlap steps per sync.
+    assert capped_receipt["async_sync_enabled"] is True
+    assert capped_receipt["async_overlap_rounds"] >= 1
+    assert capped_receipt["async_overlap_steps"] <= 2 * capped_receipt["async_overlap_rounds"]
+    assert capped_receipt["sync_stall_seconds"] > 0.0
+
+    # 4. Observatory & metrics contain live efficiency fields.
+    assert "federated/mean_worker_gpu_util_pct" in async_metrics
+    assert "federated/mean_sync_stall_ms" in async_metrics
+    assert len(async_fed_doc["workers"]) == 1
+    w_entry = async_fed_doc["workers"][0]
+    assert w_entry["async_overlap_enabled"] is True
+    assert w_entry["gpu_util_pct"] is not None and w_entry["gpu_util_pct"] > 0.0
+    assert "mean_worker_gpu_util_pct" in async_fed_doc["summary"]
+    assert "mean_sync_stall_ms" in async_fed_doc["summary"]
+
+
+def test_async_sync_rejection_hard_resets_without_reverse_merge(tmp_path: Path) -> None:
+    """When Master rejects an async sync, the worker MUST hard-reset to Master weights and NEVER reverse-merge."""
+    cfg = _make_fast_mlp_config(steps=500, batch_size=8, seed=251)
+    m_dir = tmp_path / "master-async-rej"
+    w_dir = tmp_path / "worker-async-rej"
+    m_dir.mkdir()
+    w_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="rej-tok",
+        warmup_steps=0,
+        sync_every_steps=3,
+        cooldown_steps=0,
+        sync_optimizer_state="local",
+        async_sync=True,
+        reverse_merge_alpha=1.0,
+        worker_strike_limit=5,
+        heartbeat_interval=0.2,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=m_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        w_fed = FederatedConfig(
+            role="worker",
+            master=master.coordinator.uri,
+            token="rej-tok",
+            sync_every_steps=3,
+            async_sync=True,
+            reverse_merge_alpha=1.0,
+            heartbeat_interval=0.2,
+            worker_lease_seconds=30.0,
+        )
+        runner = FederatedWorkerRunner(cfg, w_dir, federated_config=w_fed, stop_after_steps=6, quiet=True)
+        reverse_apply_calls = 0
+        hard_apply_calls = 0
+        orig_build = runner._build_island
+
+        def _wrapped_build():
+            island = orig_build()
+            orig_rm = island.apply_reverse_merge
+            orig_ap = island.apply_trainable_state
+            orig_upd = island.update
+
+            def _spy_rm(*a, **kw):
+                nonlocal reverse_apply_calls
+                reverse_apply_calls += 1
+                return orig_rm(*a, **kw)
+
+            def _spy_ap(*a, **kw):
+                nonlocal hard_apply_calls
+                hard_apply_calls += 1
+                return orig_ap(*a, **kw)
+
+            def _poison_upd():
+                cu = orig_upd()
+                # Inject a NaN loss scalar so Master Stage-1 rejects EVERY round!
+                poisoned = dict(cu.metrics)
+                poisoned["d_loss"] = float("nan")
+                return dataclasses.replace(cu, metrics=poisoned)
+
+            island.apply_reverse_merge = _spy_rm  # type: ignore[method-assign]
+            island.apply_trainable_state = _spy_ap  # type: ignore[method-assign]
+            island.update = _poison_upd  # type: ignore[method-assign]
+            return island
+
+        runner._build_island = _wrapped_build  # type: ignore[method-assign]
+
+        w_done = threading.Event()
+        w_res: list[dict[str, Any]] = []
+        w_err: list[BaseException] = []
+
+        def _go() -> None:
+            try:
+                w_res.append(runner.run())
+            except BaseException as exc:
+                w_err.append(exc)
+            finally:
+                w_done.set()
+
+        wt = threading.Thread(target=_go, daemon=True)
+        wt.start()
+        dl = time.monotonic() + 20.0
+        while not w_done.is_set() and time.monotonic() < dl:
+            if master.coordinator.queue_depth > 0:
+                time.sleep(0.06)
+                master.update()
+            else:
+                time.sleep(0.01)
+        wt.join(timeout=5.0)
+
+        assert w_done.is_set()
+        assert not w_err, f"Worker failed: {w_err[0]!r}"
+        receipt = w_res[0]
+        assert receipt["rejected_count"] >= 1
+        assert reverse_apply_calls == 0, "Rejected async sync MUST NEVER call apply_reverse_merge!"
+        # Initial bootstrap apply (1) + at least 1 hard-reset apply on rejection (>= 2).
+        assert hard_apply_calls >= 2
+        assert receipt["async_overlap_rounds"] == 0
+    finally:
+        master.shutdown()
+
+
+def test_async_sync_sigterm_preemption_while_in_flight(tmp_path: Path) -> None:
+    """Real SIGTERM arriving while an async sync RPC is in flight waits cleanly and flushes overlap work without double-counting."""
+    cfg = _make_fast_mlp_config(steps=500, batch_size=8, seed=263)
+    m_dir = tmp_path / "master-async-sigterm"
+    w_dir = tmp_path / "worker-async-sigterm"
+    m_dir.mkdir()
+    w_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="sig-async-tok",
+        warmup_steps=0,
+        sync_every_steps=4,
+        cooldown_steps=0,
+        sync_optimizer_state="local",
+        async_sync=True,
+        reverse_merge_alpha=1.0,
+        heartbeat_interval=0.2,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=m_dir)
+    proc: subprocess.Popen[str] | None = None
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        worker_cfg_path = tmp_path / "worker_cfg.json"
+        worker_cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        script = (
+            "import json, sys\n"
+            "from hypergan.federated.config import FederatedConfig\n"
+            "from hypergan.federated.worker import FederatedWorkerRunner\n"
+            "cfg = json.loads(open(sys.argv[1]).read())\n"
+            "fc = FederatedConfig(\n"
+            "    role='worker', master=sys.argv[2], token='sig-async-tok',\n"
+            "    sync_every_steps=4, async_sync=True, reverse_merge_alpha=1.0,\n"
+            "    min_flush_steps=1, preemption_flush_timeout=10.0,\n"
+            "    heartbeat_interval=0.2, worker_lease_seconds=30.0,\n"
+            ")\n"
+            "FederatedWorkerRunner(cfg, sys.argv[3], federated_config=fc, quiet=True).run()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, str(worker_cfg_path), master.coordinator.uri, str(w_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Wait until the worker's first async sync lands in Master's queue (so it is IN FLIGHT!).
+        dl = time.monotonic() + 25.0
+        while master.coordinator.queue_depth == 0 and time.monotonic() < dl:
+            assert proc.poll() is None, f"Worker exited early: {proc.stderr.read() if proc.stderr else ''}"
+            time.sleep(0.01)
+        assert master.coordinator.queue_depth >= 1
+
+        # Let worker run a couple overlap steps, then send real SIGTERM while sync #1 is STILL in flight!
+        time.sleep(0.08)
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.05)
+
+        # Now Master drains sync #1 (in-flight) and any subsequent final_flush until worker exits!
+        dl_exit = time.monotonic() + 20.0
+        while proc.poll() is None and time.monotonic() < dl_exit:
+            if master.coordinator.queue_depth > 0:
+                master.update()
+            else:
+                time.sleep(0.01)
+        rc = proc.wait(timeout=10.0)
+        assert rc == 0, f"Worker failed on SIGTERM (rc={rc}):\n{proc.stderr.read() if proc.stderr else ''}"
+
+        receipt = json.loads((w_dir / "worker_receipt.json").read_text(encoding="utf-8"))
+        assert receipt["async_sync_enabled"] is True
+        assert receipt["preemption_flushed"] is True
+        assert receipt["exit_reason"].startswith("preempted_flushed:")
+        assert receipt["sync_count"] >= 1
+        assert master._master_version >= 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        master.shutdown()
+
 
 

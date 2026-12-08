@@ -21,6 +21,8 @@ STOP_ON_MODES: tuple[str, ...] = ("effective_steps", "master_steps")
 STEP_SCALE_MODES: tuple[str, ...] = ("auto", "linear", "sqrt", "none")
 QUORUM_AGGREGATORS: tuple[str, ...] = ("mean", "trimmed_mean")
 TLS_MODES: tuple[str, ...] = ("off", "auto", "cert")
+WIRE_COMPRESSIONS: tuple[str, ...] = ("none", "auto", "zstd", "zlib")
+TRANSPORTS: tuple[str, ...] = ("tcp", "quic", "dual")
 FEDERATED_LAUNCH_KEYS: tuple[str, ...] = (
     "role",
     "bind",
@@ -46,6 +48,11 @@ FEDERATED_LAUNCH_KEYS: tuple[str, ...] = (
     "tls_cert",
     "tls_key",
     "tls_pin",
+    "delta_reply_ring_size",
+    "wire_compression",
+    "transport",
+    "quic_streams",
+    "quic_fallback",
 )
 
 DEFAULT_MASTER_BIND = "0.0.0.0:29600"
@@ -137,15 +144,30 @@ class FederatedConfig:
     max_gp_spike_ratio: float = 20.0
     worker_strike_limit: int = 3
     quorum_aggregator: str = "mean"
-    # TLS transport security
-    tls: str = "off"
+    # TLS & wire transport
+    tls: str | None = None
     tls_cert: str | None = None
     tls_key: str | None = None
     tls_pin: str | None = None
+    # Async sync overlap, reverse-merge, directional quorum guards, and QUIC/compression
+    async_sync: bool = False
+    reverse_merge_alpha: float = 1.0
+    max_overlap_steps: int = 0
+    quorum_cosine_min: float = -0.25
+    quorum_min_trimmed: int = 3
+    quorum_grace_adaptive: bool = False
+    delta_reply_ring_size: int = 16
+    wire_compression: str = "none"
+    transport: str = "tcp"
+    quic_streams: int = 4
+    quic_fallback: bool = True
 
     def __post_init__(self) -> None:
         if self.outer_momentum is None:
             object.__setattr__(self, "outer_momentum", default_outer_momentum(self.merge_rule))
+        if self.tls is None:
+            default_tls = "auto" if self.transport in ("quic", "dual") else "off"
+            object.__setattr__(self, "tls", default_tls)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict representation of all fields."""
@@ -204,6 +226,17 @@ class FederatedConfig:
             "tls_cert": self.tls_cert,
             "tls_key": self.tls_key,
             "tls_pin": self.tls_pin,
+            "async_sync": self.async_sync,
+            "reverse_merge_alpha": self.reverse_merge_alpha,
+            "max_overlap_steps": self.max_overlap_steps,
+            "quorum_cosine_min": self.quorum_cosine_min,
+            "quorum_min_trimmed": self.quorum_min_trimmed,
+            "quorum_grace_adaptive": self.quorum_grace_adaptive,
+            "delta_reply_ring_size": self.delta_reply_ring_size,
+            "wire_compression": self.wire_compression,
+            "transport": self.transport,
+            "quic_streams": self.quic_streams,
+            "quic_fallback": self.quic_fallback,
         }
 
     def numerical_dict(self) -> dict[str, Any]:
@@ -320,7 +353,10 @@ def _validate_tls_pin(value: Any, name: str = "federated.tls_pin") -> str:
 
 
 def _validate_master_uri(value: Any) -> str:
-    expected = "tcp://<host>:<port> or tls://<host>:<port>[?pin=sha256:<64hex>]"
+    expected = (
+        "tcp://<host>:<port>, tls://<host>:<port>[?pin=sha256:<64hex>], "
+        "or quic://<host>:<port>[?pin=sha256:<64hex>]"
+    )
     if not isinstance(value, str) or not value:
         raise ValueError(f"federated.master must be a non-empty string formatted as {expected}")
     if any(ch.isspace() for ch in value):
@@ -328,39 +364,44 @@ def _validate_master_uri(value: Any) -> str:
     if value.startswith("tcp://"):
         remainder = value[len("tcp://") :]
         if "?" in remainder:
-            raise ValueError("federated.master tcp:// URI must not include a query string (use tls:// for ?pin=)")
+            raise ValueError(
+                "federated.master tcp:// URI must not include a query string (use tls:// or quic:// for ?pin=)"
+            )
         _validate_host_port(remainder, "federated.master", min_port=1, expected_fmt="tcp://<host>:<port>")
         return value
-    if value.startswith("tls://"):
-        remainder = value[len("tls://") :]
-        if "#" in remainder:
-            raise ValueError(f"federated.master must not contain fragment '#': {value!r}")
-        if "?" in remainder:
-            addr_part, query = remainder.split("?", 1)
+    for scheme in ("tls", "quic"):
+        prefix = f"{scheme}://"
+        if value.startswith(prefix):
+            remainder = value[len(prefix) :]
+            if "#" in remainder:
+                raise ValueError(f"federated.master must not contain fragment '#': {value!r}")
+            fmt = f"{scheme}://<host>:<port>[?pin=sha256:<64hex>]"
+            if "?" in remainder:
+                addr_part, query = remainder.split("?", 1)
+                _validate_host_port(
+                    addr_part,
+                    "federated.master",
+                    min_port=1,
+                    expected_fmt=fmt,
+                )
+                if not query or "&" in query or "?" in query or "/" in query or "=" not in query:
+                    raise ValueError(
+                        f"federated.master {scheme}:// query must be '?pin=sha256:<64hex>', got {query!r}"
+                    )
+                key, pin_val = query.split("=", 1)
+                if key != "pin":
+                    raise ValueError(
+                        f"federated.master {scheme}:// only supports the 'pin' query parameter, got {key!r}"
+                    )
+                norm_pin = _validate_tls_pin(pin_val, "federated.master pin")
+                return f"{scheme}://{addr_part}?pin={norm_pin}"
             _validate_host_port(
-                addr_part,
+                remainder,
                 "federated.master",
                 min_port=1,
-                expected_fmt="tls://<host>:<port>[?pin=sha256:<64hex>]",
+                expected_fmt=fmt,
             )
-            if not query or "&" in query or "?" in query or "/" in query or "=" not in query:
-                raise ValueError(
-                    f"federated.master tls:// query must be '?pin=sha256:<64hex>', got {query!r}"
-                )
-            key, pin_val = query.split("=", 1)
-            if key != "pin":
-                raise ValueError(
-                    f"federated.master tls:// only supports the 'pin' query parameter, got {key!r}"
-                )
-            norm_pin = _validate_tls_pin(pin_val, "federated.master pin")
-            return f"tls://{addr_part}?pin={norm_pin}"
-        _validate_host_port(
-            remainder,
-            "federated.master",
-            min_port=1,
-            expected_fmt="tls://<host>:<port>[?pin=sha256:<64hex>]",
-        )
-        return value
+            return value
     raise ValueError(f"federated.master must be formatted as {expected}")
 
 
@@ -489,7 +530,7 @@ def validate_federated_table(raw: dict) -> dict:
     if role == "worker" and master is None:
         raise ValueError(
             "federated.master is required when federated.role == 'worker' "
-            "(expected 'tcp://<host>:<port>' or 'tls://<host>:<port>')"
+            "(expected 'tcp://<host>:<port>', 'tls://<host>:<port>', or 'quic://<host>:<port>')"
         )
 
     token_raw = raw.get("token", None)
@@ -724,7 +765,76 @@ def validate_federated_table(raw: dict) -> dict:
         QUORUM_AGGREGATORS,
     )
 
-    tls = _check_choice(raw.get("tls", _DEFAULT.tls), "federated.tls", TLS_MODES)
+    async_sync = _check_bool(
+        raw.get("async_sync", _DEFAULT.async_sync), "federated.async_sync"
+    )
+    reverse_merge_alpha = _check_float(
+        raw.get("reverse_merge_alpha", _DEFAULT.reverse_merge_alpha),
+        "federated.reverse_merge_alpha",
+        min_value=0.0,
+        min_inclusive=True,
+        max_value=1.0,
+        max_inclusive=True,
+    )
+    max_overlap_steps = _check_int(
+        raw.get("max_overlap_steps", _DEFAULT.max_overlap_steps),
+        "federated.max_overlap_steps",
+        minimum=0,
+    )
+    quorum_cosine_min = _check_float(
+        raw.get("quorum_cosine_min", _DEFAULT.quorum_cosine_min),
+        "federated.quorum_cosine_min",
+        min_value=-1.0,
+        min_inclusive=True,
+        max_value=1.0,
+        max_inclusive=True,
+    )
+    quorum_min_trimmed = _check_int(
+        raw.get("quorum_min_trimmed", _DEFAULT.quorum_min_trimmed),
+        "federated.quorum_min_trimmed",
+        minimum=1,
+    )
+    quorum_grace_adaptive = _check_bool(
+        raw.get("quorum_grace_adaptive", _DEFAULT.quorum_grace_adaptive),
+        "federated.quorum_grace_adaptive",
+    )
+    delta_reply_ring_size = _check_int(
+        raw.get("delta_reply_ring_size", _DEFAULT.delta_reply_ring_size),
+        "federated.delta_reply_ring_size",
+        minimum=0,
+    )
+    wire_compression = _check_choice(
+        raw.get("wire_compression", _DEFAULT.wire_compression),
+        "federated.wire_compression",
+        WIRE_COMPRESSIONS,
+    )
+    transport = _check_choice(
+        raw.get("transport", _DEFAULT.transport),
+        "federated.transport",
+        TRANSPORTS,
+    )
+    quic_streams = _check_int(
+        raw.get("quic_streams", _DEFAULT.quic_streams),
+        "federated.quic_streams",
+        minimum=1,
+    )
+    if quic_streams > 16:
+        raise ValueError(f"federated.quic_streams must be <= 16, got {quic_streams}")
+    quic_fallback = _check_bool(
+        raw.get("quic_fallback", _DEFAULT.quic_fallback),
+        "federated.quic_fallback",
+    )
+
+    raw_tls = raw.get("tls", None)
+    if raw_tls is None:
+        tls = "auto" if transport in ("quic", "dual") else "off"
+    else:
+        tls = _check_choice(raw_tls, "federated.tls", TLS_MODES)
+        if transport in ("quic", "dual") and tls == "off":
+            raise ValueError(
+                f"federated.tls cannot be 'off' when federated.transport == {transport!r} "
+                "(QUIC mandates TLS 1.3; use tls='auto' or tls='cert')"
+            )
 
     tls_cert_raw = raw.get("tls_cert", None)
     if tls_cert_raw is None:
@@ -810,6 +920,17 @@ def validate_federated_table(raw: dict) -> dict:
         "tls_cert": tls_cert,
         "tls_key": tls_key,
         "tls_pin": tls_pin,
+        "async_sync": async_sync,
+        "reverse_merge_alpha": reverse_merge_alpha,
+        "max_overlap_steps": max_overlap_steps,
+        "quorum_cosine_min": quorum_cosine_min,
+        "quorum_min_trimmed": quorum_min_trimmed,
+        "quorum_grace_adaptive": quorum_grace_adaptive,
+        "delta_reply_ring_size": delta_reply_ring_size,
+        "wire_compression": wire_compression,
+        "transport": transport,
+        "quic_streams": quic_streams,
+        "quic_fallback": quic_fallback,
     }
 
 
@@ -850,6 +971,7 @@ def resolve_federated_config(
         )
 
     prev_merge_rule = merged.get("merge_rule")
+    prev_transport = merged.get("transport", "tcp")
     merged.update(effective_overrides)
     if (
         "merge_rule" in effective_overrides
@@ -859,6 +981,14 @@ def resolve_federated_config(
         and merged.get("outer_momentum") == default_outer_momentum(str(prev_merge_rule))
     ):
         merged.pop("outer_momentum", None)
+    if (
+        "transport" in effective_overrides
+        and "tls" not in effective_overrides
+        and effective_overrides["transport"] in ("quic", "dual")
+        and prev_transport != effective_overrides["transport"]
+        and merged.get("tls") == "off"
+    ):
+        merged.pop("tls", None)
     validated = validate_federated_table(merged)
 
     role = validated["role"]
@@ -930,6 +1060,17 @@ def resolve_federated_config(
         tls_cert=validated["tls_cert"],
         tls_key=validated["tls_key"],
         tls_pin=validated["tls_pin"],
+        async_sync=validated["async_sync"],
+        reverse_merge_alpha=validated["reverse_merge_alpha"],
+        max_overlap_steps=validated["max_overlap_steps"],
+        quorum_cosine_min=validated["quorum_cosine_min"],
+        quorum_min_trimmed=validated["quorum_min_trimmed"],
+        quorum_grace_adaptive=validated["quorum_grace_adaptive"],
+        delta_reply_ring_size=validated["delta_reply_ring_size"],
+        wire_compression=validated["wire_compression"],
+        transport=validated["transport"],
+        quic_streams=validated["quic_streams"],
+        quic_fallback=validated["quic_fallback"],
     )
 
 
@@ -959,6 +1100,8 @@ __all__ = [
     "STEP_SCALE_MODES",
     "QUORUM_AGGREGATORS",
     "TLS_MODES",
+    "WIRE_COMPRESSIONS",
+    "TRANSPORTS",
     "FEDERATED_LAUNCH_KEYS",
     "FEDERATED_FIELDS",
     "DEFAULT_MASTER_BIND",

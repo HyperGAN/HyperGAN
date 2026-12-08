@@ -1316,6 +1316,95 @@ def test_local_federated_launcher_end_to_end(tmp_path: Path) -> None:
     assert local_meta["worker_receipts"][0]["sync_count"] >= 1
 
 
+def test_replicated_gloo_island_shm_ipc_and_reverse_apply_parity(tmp_path: Path) -> None:
+    """Verify CPU Gloo ReplicatedIsland uses /dev/shm IPC when available, computes fed-reverse-apply with exact math and untouched prior rows, and cleans up /dev/shm on shutdown."""
+    from hypergan.federated.island import ReplicatedIsland
+    from hypergan.federated.state import compute_reverse_merge_tensors
+    from hypergan.run_controller import AttemptContext
+
+    cfg = _make_v18_config(steps=10, batch_size=8, seed=67)
+    profile = {
+        "schema_version": 1,
+        "execution": {
+            "name": "cpu-replicated-gloo",
+            "world_size": 2,
+            "nodes": 1,
+            "node_rank": 0,
+            "ranks_per_node": 2,
+            "accumulation_steps": 1,
+        },
+        "aggregation": {
+            "strategy": "parameter_average",
+            "sync_every_steps": 4,
+        },
+    }
+    run_dir = tmp_path / "gloo-reverse-run"
+    attempt_dir = run_dir / "attempts" / "0001-rev"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    island = ReplicatedIsland.from_config(cfg, profile)
+    ctx = AttemptContext(
+        run_id="run-gloo-rev",
+        attempt_id="0001-rev",
+        attempt_index=1,
+        run_dir=run_dir,
+        attempt_dir=attempt_dir,
+    )
+    island.execution.configure_attempt(ctx, preview_every=0, on_event=None)
+    ipc_dir_created: Path | None = None
+    try:
+        island.start()
+        spec = island.state_spec
+        ipc_dir_created = island.execution._fed_ipc_dir
+        if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK | os.X_OK):
+            assert ipc_dir_created is not None
+            assert str(ipc_dir_created).startswith("/dev/shm/hypergan-fed-ipc-")
+            assert ipc_dir_created.is_dir()
+
+        island.update()
+        snap_state = island.extract_trainable_state(include_optimizer=False, include_ema=True)
+        island.update()
+        island.update()
+        cur_state = island.extract_trainable_state(include_optimizer=False, include_ema=True)
+
+        master_state = snap_state.clone()
+        for k in spec.canonical_trainable_param_keys:
+            master_state.params[k] = snap_state.params[k] + 0.05
+
+        expected = compute_reverse_merge_tensors(
+            cur_state.params,
+            snap_state.params,
+            master_state.params,
+            spec,
+            alpha=0.5,
+        )
+        island.apply_reverse_merge(
+            master_state,
+            snap_state,
+            alpha=0.5,
+            sync_step=3,
+            sync_optimizer_mode="local",
+            apply_ema=True,
+        )
+        applied = island.extract_trainable_state(include_optimizer=False, include_ema=False)
+        for k in spec.canonical_trainable_param_keys:
+            assert torch.allclose(applied.params[k], expected[k], atol=1e-5)
+        if "prior.z" in spec.prior_particle_keys:
+            changed = (cur_state.params["prior.z"] != snap_state.params["prior.z"]).any(dim=-1)
+            untouched = torch.nonzero(~changed, as_tuple=False).reshape(-1)
+            if untouched.numel() > 0:
+                assert torch.equal(
+                    applied.params["prior.z"][untouched],
+                    master_state.params["prior.z"][untouched],
+                )
+        cu = island.update()
+        assert cu.step == 4
+    finally:
+        island.shutdown()
+
+    if ipc_dir_created is not None:
+        assert not ipc_dir_created.exists()
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--_run-test-proc":
         raise SystemExit(_child_entrypoint(sys.argv[2]))

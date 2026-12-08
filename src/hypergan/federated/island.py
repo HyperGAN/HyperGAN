@@ -31,10 +31,12 @@ from ..run_controller import CompletedUpdate
 from ..training import NOISE_SEED_OFFSET
 from .state import (
     FederatedStateSpec,
+    PinnedHostBufferPool,
     TrainableState,
     _move_tensors_to_device,
     _skip_cpu_capture_guard_if_needed,
     _tensor_nbytes,
+    apply_reverse_merge_state as _apply_reverse_merge_state,
     apply_trainable_state as _apply_trainable_state,
     compute_frozen_digest,
     extract_trainable_state as _extract_trainable_state,
@@ -585,11 +587,13 @@ def apply_replicated_broadcast_state(
     spec: FederatedStateSpec,
     loaded_state: TrainableState | None,
     *,
+    snap_state: TrainableState | None = None,
+    reverse_merge_alpha: float = 1.0,
     sync_step: int | None = None,
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
 ) -> None:
-    """Apply ``loaded_state`` on global rank 0 and broadcast bit-identically across all island ranks."""
+    """Apply ``loaded_state`` (optionally reverse-merged against ``snap_state``) on rank 0 and broadcast bit-identically across all island ranks."""
     import torch.distributed as dist
 
     rank = int(getattr(trainer, "rank", dist.get_rank()))
@@ -600,14 +604,26 @@ def apply_replicated_broadcast_state(
         if rank == 0:
             if loaded_state is None:
                 raise ValueError("Rank 0 requires a loaded TrainableState for federated apply")
-            _apply_trainable_state(
-                trainer,
-                spec,
-                loaded_state,
-                sync_step=sync_step,
-                sync_optimizer_mode=sync_optimizer_mode,
-                apply_ema=apply_ema,
-            )
+            if snap_state is not None:
+                _apply_reverse_merge_state(
+                    trainer,
+                    spec,
+                    loaded_state,
+                    snap_state,
+                    alpha=reverse_merge_alpha,
+                    sync_step=sync_step,
+                    sync_optimizer_mode=sync_optimizer_mode,
+                    apply_ema=apply_ema,
+                )
+            else:
+                _apply_trainable_state(
+                    trainer,
+                    spec,
+                    loaded_state,
+                    sync_step=sync_step,
+                    sync_optimizer_mode=sync_optimizer_mode,
+                    apply_ema=apply_ema,
+                )
 
     # Validate & apply on rank 0 inside a fenced phase BEFORE entering collectives so
     # any shape/key mismatch aborts cleanly on every rank without a broadcast hang.
@@ -728,6 +744,17 @@ class IslandBackend(Protocol):
         apply_ema: bool = False,
     ) -> None: ...
 
+    def apply_reverse_merge(
+        self,
+        master_state: TrainableState,
+        snap_state: TrainableState,
+        *,
+        alpha: float = 1.0,
+        sync_step: int | None = None,
+        sync_optimizer_mode: str = "local",
+        apply_ema: bool = True,
+    ) -> None: ...
+
     def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None: ...
 
     def start(self) -> Any: ...
@@ -751,6 +778,7 @@ class SingleDeviceIsland:
             self._direct_trainer = backend
         self._state_spec: FederatedStateSpec | None = None
         self._info_cache: dict[str, Any] | None = None
+        self._pinned_pool: PinnedHostBufferPool = PinnedHostBufferPool()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> "SingleDeviceIsland":
@@ -798,6 +826,7 @@ class SingleDeviceIsland:
         return CompletedUpdate(step=int(self._direct_trainer.step), metrics=metrics, estimated_flops=None)
 
     def shutdown(self) -> None:
+        self._pinned_pool.clear()
         if self._execution is not None:
             self._execution.shutdown()
         elif self._direct_trainer is not None:
@@ -823,6 +852,7 @@ class SingleDeviceIsland:
             base_buffers=base_buffers,
             include_optimizer=include_optimizer,
             include_ema=include_ema,
+            pinned_pool=self._pinned_pool,
         )
 
     def apply_trainable_state(
@@ -837,6 +867,27 @@ class SingleDeviceIsland:
             self.trainer,
             self.state_spec,
             state,
+            sync_step=sync_step,
+            sync_optimizer_mode=sync_optimizer_mode,
+            apply_ema=apply_ema,
+        )
+
+    def apply_reverse_merge(
+        self,
+        master_state: TrainableState,
+        snap_state: TrainableState,
+        *,
+        alpha: float = 1.0,
+        sync_step: int | None = None,
+        sync_optimizer_mode: str = "local",
+        apply_ema: bool = True,
+    ) -> None:
+        _apply_reverse_merge_state(
+            self.trainer,
+            self.state_spec,
+            master_state,
+            snap_state,
+            alpha=alpha,
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
@@ -860,6 +911,7 @@ class ReplicatedIsland:
             self._direct_trainer = backend
         self._state_spec: FederatedStateSpec | None = None
         self._info_cache: dict[str, Any] | None = None
+        self._pinned_pool: PinnedHostBufferPool = PinnedHostBufferPool()
 
     @classmethod
     def from_config(
@@ -918,6 +970,7 @@ class ReplicatedIsland:
         return CompletedUpdate(step=int(self._direct_trainer.step), metrics=metrics, estimated_flops=None)
 
     def shutdown(self) -> None:
+        self._pinned_pool.clear()
         if self._execution is not None:
             self._execution.shutdown()
         elif self._direct_trainer is not None:
@@ -950,6 +1003,7 @@ class ReplicatedIsland:
                 base_buffers=base_buffers,
                 include_optimizer=include_optimizer,
                 include_ema=include_ema,
+                pinned_pool=self._pinned_pool,
             )
         assert self._execution is not None
         wire_dict = self._execution.fed_extract(
@@ -985,6 +1039,43 @@ class ReplicatedIsland:
         assert self._execution is not None
         self._execution.fed_apply(
             state.to_wire_dict(),
+            sync_step=sync_step,
+            sync_optimizer_mode=sync_optimizer_mode,
+            apply_ema=apply_ema,
+        )
+
+    def apply_reverse_merge(
+        self,
+        master_state: TrainableState,
+        snap_state: TrainableState,
+        *,
+        alpha: float = 1.0,
+        sync_step: int | None = None,
+        sync_optimizer_mode: str = "local",
+        apply_ema: bool = True,
+    ) -> None:
+        if self._direct_trainer is not None:
+            if sync_optimizer_mode == "local" or not apply_ema or float(alpha) > 0.0:
+                sync_fn = getattr(self._direct_trainer, "synchronize_replicas", None)
+                if callable(sync_fn):
+                    sync_fn()
+            rank = int(getattr(self._direct_trainer, "rank", 0))
+            apply_replicated_broadcast_state(
+                self._direct_trainer,
+                self.state_spec,
+                master_state if rank == 0 else None,
+                snap_state=snap_state if rank == 0 else None,
+                reverse_merge_alpha=float(alpha),
+                sync_step=sync_step,
+                sync_optimizer_mode=sync_optimizer_mode,
+                apply_ema=apply_ema,
+            )
+            return
+        assert self._execution is not None
+        self._execution.fed_reverse_apply(
+            master_state.to_wire_dict(),
+            snap_state.params,
+            alpha=float(alpha),
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,

@@ -7,7 +7,7 @@ zero-pickle TCP ``FederatedCoordinatorServer``.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 import dataclasses
 import json
@@ -44,7 +44,7 @@ from .merge import (
     create_federated_merge_rule,
     validate_payload_finite,
 )
-from .state import TrainableDelta, TrainableState
+from .state import FederatedStateSpec, TrainableDelta, TrainableState, compute_delta
 from .transport import FederatedCoordinatorServer, PendingSync
 
 
@@ -195,6 +195,12 @@ class FederatedMasterExecution:
         self._seen_worker_identities: set[str] = set()
         self._last_federated_json_write: float = 0.0
 
+        # Bounded weights-only Master state version ring (for Master->Worker delta replies)
+        # and adaptive quorum grace inter-arrival tracking.
+        self._version_ring: OrderedDict[int, TrainableState] = OrderedDict()
+        self._accepted_inter_arrivals: deque[float] = deque(maxlen=16)
+        self._last_accepted_sync_ts: float | None = None
+
     @property
     def island(self) -> SingleDeviceIsland | ReplicatedIsland:
         return self._island
@@ -246,6 +252,87 @@ class FederatedMasterExecution:
         stripped["prior_regularizer"] = None
         return stripped
 
+    def _record_version_ring(self, version: int, state: TrainableState) -> None:
+        """Retain a weights-only CPU snapshot in the bounded version ring for delta replies."""
+        ring_size = int(self._federated_config.delta_reply_ring_size)
+        if ring_size <= 0:
+            return
+        weights_only = TrainableState(
+            params={k: v.detach().to(device="cpu").contiguous().clone() for k, v in state.params.items()},
+            buffers={k: v.detach().to(device="cpu").contiguous().clone() for k, v in state.buffers.items()},
+            ema_params=(
+                None
+                if (state.ema_params is None or self._federated_config.ema_mode != "merge")
+                else {k: v.detach().to(device="cpu").contiguous().clone() for k, v in state.ema_params.items()}
+            ),
+            optimizers=None,
+            prior_regularizer=None,
+            prior_touched_rows=None,
+            stats=dict(state.stats),
+        )
+        ver = int(version)
+        self._version_ring.pop(ver, None)
+        self._version_ring[ver] = weights_only
+        while len(self._version_ring) > ring_size:
+            self._version_ring.popitem(last=False)
+
+    def build_delta_reply(
+        self,
+        base_version: int,
+        target_state: TrainableState,
+        spec: FederatedStateSpec | None = None,
+    ) -> TrainableDelta | None:
+        """Compute a compact Master->Worker delta from ``base_version`` to ``target_state``.
+
+        Returns ``None`` if ``delta_reply_ring_size == 0`` or ``base_version``
+        has been evicted from the bounded version ring.
+        """
+        if int(self._federated_config.delta_reply_ring_size) <= 0:
+            return None
+        base_state = self._version_ring.get(int(base_version))
+        if base_state is None:
+            return None
+        use_spec = self._island.state_spec if spec is None else spec
+        effective_target = target_state
+        if self._federated_config.sync_optimizer_state == "local" and (
+            target_state.optimizers is not None or target_state.prior_regularizer is not None
+        ):
+            effective_target = TrainableState(
+                params=target_state.params,
+                buffers=target_state.buffers,
+                ema_params=target_state.ema_params,
+                optimizers=None,
+                prior_regularizer=None,
+                prior_touched_rows=target_state.prior_touched_rows,
+                stats=target_state.stats,
+            )
+        return compute_delta(
+            effective_target,
+            base_state,
+            use_spec,
+            wire_dtype=self._federated_config.wire_dtype,
+        )
+
+    def _record_accepted_sync_arrival(self, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        if self._last_accepted_sync_ts is not None:
+            dt = max(0.0, ts - self._last_accepted_sync_ts)
+            self._accepted_inter_arrivals.append(dt)
+        self._last_accepted_sync_ts = ts
+
+    def _effective_quorum_grace_seconds(self) -> float:
+        cfg = self._federated_config
+        base = float(cfg.quorum_grace_seconds)
+        if not cfg.quorum_grace_adaptive or not self._accepted_inter_arrivals:
+            return base
+        ordered = sorted(self._accepted_inter_arrivals)
+        n = len(ordered)
+        mid = n // 2
+        median_dt = ordered[mid] if (n % 2 == 1) else 0.5 * (ordered[mid - 1] + ordered[mid])
+        lower = min(1.0, base)
+        upper = max(base, 15.0)
+        return max(lower, min(upper, 2.0 * median_dt))
+
     def _build_swarm_policy(self) -> dict[str, Any]:
         cfg = self._federated_config
         return {
@@ -259,6 +346,10 @@ class FederatedMasterExecution:
             "min_round_steps": int(cfg.min_round_steps),
             "stagger_offset": int(cfg.stagger_offset),
             "step_scale_mode": cfg.step_scale_mode,
+            "async_sync": bool(cfg.async_sync),
+            "reverse_merge_alpha": float(cfg.reverse_merge_alpha),
+            "max_overlap_steps": int(cfg.max_overlap_steps),
+            "wire_compression": str(cfg.wire_compression),
         }
 
     def _record_swarm_event(
@@ -431,6 +522,24 @@ class FederatedMasterExecution:
         mean_rtt_ms = (sum(rtts) / len(rtts)) if rtts else 0.0
         return master_gpu_count, active_swarm_gpus, active_islands, gpu_inventory, mean_rtt_ms
 
+    @staticmethod
+    def _compute_worker_efficiency_stats(
+        roster: list[dict[str, Any]],
+    ) -> tuple[float | None, float | None]:
+        active_roster = [w for w in roster if w.get("active")]
+        gpu_utils: list[float] = []
+        stalls: list[float] = []
+        for w in active_roster:
+            gu = w.get("gpu_util_pct")
+            if isinstance(gu, (int, float)) and not isinstance(gu, bool) and math.isfinite(float(gu)):
+                gpu_utils.append(max(0.0, min(100.0, float(gu))))
+            st = w.get("sync_stall_ms_ema")
+            if isinstance(st, (int, float)) and not isinstance(st, bool) and math.isfinite(float(st)) and float(st) >= 0.0:
+                stalls.append(float(st))
+        mean_gpu_util = (sum(gpu_utils) / len(gpu_utils)) if gpu_utils else None
+        mean_stall_ms = (sum(stalls) / len(stalls)) if stalls else None
+        return mean_gpu_util, mean_stall_ms
+
     def _format_federated_json_workers(self, roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
         lease_s = float(self._federated_config.worker_lease_seconds)
         formatted: list[dict[str, Any]] = []
@@ -455,6 +564,9 @@ class FederatedMasterExecution:
                     "last_seen_at": float(rec.get("last_seen") or 0.0),
                     "lease_seconds": lease_s,
                     "rtt_ms_ema": rec.get("rtt_ms_ema"),
+                    "gpu_util_pct": rec.get("gpu_util_pct"),
+                    "sync_stall_ms_ema": rec.get("sync_stall_ms_ema"),
+                    "async_overlap_enabled": bool(rec.get("async_overlap_enabled", False)),
                     "last_staleness": int(rec.get("last_staleness") or 0),
                     "mean_staleness": float(rec.get("mean_staleness") or 0.0),
                     "last_delta_norm": rec.get("last_delta_norm"),
@@ -569,7 +681,7 @@ class FederatedMasterExecution:
         reason: str,
         *,
         master_step: int,
-        master_state: TrainableState,
+        master_state: TrainableState | None,
         master_wire: dict[str, Any] | None,
         delta_norm: float | None = None,
     ) -> dict[str, Any] | None:
@@ -612,14 +724,23 @@ class FederatedMasterExecution:
             return master_wire
 
         if master_wire is None:
-            master_wire = master_state.to_wire_dict(wire_dtype=self._federated_config.wire_dtype)
-            self._coordinator.update_snapshot(
-                self._master_version,
-                master_step,
-                eff_steps,
-                master_wire,
-                lazy=True,
-            )
+            cached_wire = self._coordinator.latest_snapshot_payload()
+            if isinstance(cached_wire, dict):
+                master_wire = cached_wire
+            else:
+                snap_for_reply = (
+                    master_state
+                    if master_state is not None
+                    else self._extract_master_snapshot(for_join=False)
+                )
+                master_wire = snap_for_reply.to_wire_dict(wire_dtype=self._federated_config.wire_dtype)
+                self._coordinator.update_snapshot(
+                    self._master_version,
+                    master_step,
+                    eff_steps,
+                    master_wire,
+                    lazy=True,
+                )
         status_reason = reason if reason.startswith("rejected") else f"rejected:{reason}"
         self._coordinator.complete_sync(
             pending,
@@ -633,15 +754,54 @@ class FederatedMasterExecution:
         self._write_federated_json(force=True)
         return master_wire
 
+    def _is_unproven_worker(self, worker_id: int) -> bool:
+        ws = self._guard.worker_state(worker_id)
+        return float(ws.get("trust_weight", 1.0)) < 1.0 or int(ws.get("total_accepted", 0)) < 2
+
+    def _other_live_workers_count(self, pending_list: list[PendingSync]) -> int:
+        if self._coordinator is None:
+            return 0
+        pending_wids = {p.worker_id for p in pending_list}
+        return sum(1 for wid, rec in self._coordinator.workers.items() if rec.active and wid not in pending_wids)
+
+    def _harden_under_trimmed_quorum_batch(
+        self,
+        pending_list: list[PendingSync],
+        norms_map: Mapping[int, tuple[dict[str, float], float] | None],
+    ) -> None:
+        """Apply grace-bypass protection when trimmed_mean flushes with K < quorum_min_trimmed."""
+        cfg = self._federated_config
+        if (
+            cfg.quorum_aggregator != "trimmed_mean"
+            or len(pending_list) >= cfg.quorum_min_trimmed
+            or not isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
+        ):
+            return
+        tight_sigma = min(float(cfg.outlier_soft_sigma), 2.5) if float(cfg.outlier_soft_sigma) > 0.0 else 2.5
+        for pending, sub in zip(pending_list, self._merge_rule._pending):
+            if not self._is_unproven_worker(pending.worker_id):
+                continue
+            sub.trust_weight = min(float(sub.trust_weight), 0.25)
+            norm_pair = norms_map.get(id(pending))
+            if norm_pair is not None:
+                c_norms, _ = norm_pair
+                tight_dec = self._guard.check_delta_norms(
+                    pending.worker_id,
+                    c_norms,
+                    pending.local_steps,
+                    soft_sigma_override=tight_sigma,
+                )
+                if tight_dec.accepted and float(tight_dec.clip_scale) < float(sub.soft_clip_scale):
+                    sub.soft_clip_scale = float(tight_dec.clip_scale)
+
     def _flush_or_cancel_quorum_buffer(self, master_step: int, *, flush_valid: bool) -> None:
         if not self._quorum_pending_syncs:
             return
         buffered = list(self._quorum_pending_syncs)
         buffered_norms = {id(p): self._quorum_pending_norms.pop(id(p), None) for p in buffered}
         if flush_valid and isinstance(self._merge_rule, QuorumDiLoCoMergeRule) and self._merge_rule.pending_count > 0:
-            master_state = self._extract_master_snapshot(
-                for_join=(self._federated_config.sync_optimizer_state == "local")
-            )
+            self._harden_under_trimmed_quorum_batch(buffered, buffered_norms)
+            master_state = self._extract_master_snapshot(for_join=False)
             outcome = self._merge_rule.flush(
                 master_state,
                 self._island.state_spec,
@@ -651,6 +811,17 @@ class FederatedMasterExecution:
             self._quorum_pending_syncs.clear()
             if outcome.accepted and outcome.new_state is not None:
                 self._commit_merge_outcome(outcome, buffered, master_step, batch_norms=buffered_norms)
+                return
+            if not outcome.accepted and outcome.cosine_rejected_indices:
+                m_wire: dict[str, Any] | None = None
+                for pending in buffered:
+                    m_wire = self._handle_rejected_sync(
+                        pending,
+                        outcome.reason,
+                        master_step=master_step,
+                        master_state=master_state,
+                        master_wire=m_wire,
+                    )
                 return
         self._quorum_pending_syncs.clear()
         self._quorum_pending_norms.clear()
@@ -699,7 +870,13 @@ class FederatedMasterExecution:
             else int(outcome.merged_steps)
         )
         trimmed_idx_set = set(outcome.trimmed_indices)
-        merged_count = sum(1 for i in range(len(batch)) if i not in trimmed_idx_set)
+        cosine_rej_set = set(outcome.cosine_rejected_indices)
+        cosine_strike_set = set(outcome.cosine_strike_indices)
+        merged_count = sum(
+            1
+            for i in range(len(batch))
+            if i not in trimmed_idx_set and i not in cosine_rej_set
+        )
         self._federated_merged_steps += credited_steps
         self._syncs_applied += merged_count
         if outcome.staleness_values:
@@ -707,6 +884,7 @@ class FederatedMasterExecution:
         if math.isfinite(float(outcome.delta_norm)):
             self._last_delta_norm = float(outcome.delta_norm)
 
+        self._record_version_ring(self._master_version, outcome.new_state)
         eff_steps = master_step + self._federated_merged_steps
         snapshot_wire = outcome.new_state.to_wire_dict(wire_dtype=cfg.wire_dtype)
         self._coordinator.update_snapshot(
@@ -728,6 +906,60 @@ class FederatedMasterExecution:
                 c_norms = dict(outcome.component_delta_norms)
                 p_delta_norm = float(outcome.delta_norm)
             w_rec = workers_map.get(pending.worker_id)
+            if idx in cosine_rej_set:
+                tau_cos = max(0, (self._master_version - 1) - int(pending.base_version))
+                is_strike = idx in cosine_strike_set
+                self._syncs_rejected += 1
+                quarantined_now = False
+                if is_strike:
+                    strike = self._guard.record_rejection(pending.worker_id, "cosine_outlier")
+                    quarantined_now = bool(strike.quarantined)
+                    if quarantined_now:
+                        q_reason = strike.quarantine_reason or "cosine_outlier"
+                        self._coordinator.quarantine_worker(pending.worker_id, q_reason)
+                self._coordinator.record_worker_sync_metrics(
+                    pending.worker_id,
+                    staleness=tau_cos,
+                    delta_norm=p_delta_norm,
+                    rejected=True,
+                    count_strike=is_strike,
+                )
+                self._record_swarm_event(
+                    "sync_rejected",
+                    master_step=master_step,
+                    worker_id=pending.worker_id,
+                    worker_label=w_rec.label if w_rec is not None else None,
+                    gpu_name=w_rec.gpu_name if w_rec is not None else None,
+                    gpu_count=w_rec.gpu_count if w_rec is not None else None,
+                    staleness=tau_cos,
+                    local_steps=pending.local_steps,
+                    delta_norm=p_delta_norm,
+                    effective_scale=0.0,
+                    rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
+                    reason="cosine_outlier",
+                )
+                if quarantined_now:
+                    self._coordinator.complete_sync(
+                        pending,
+                        merge_status="quarantined",
+                        master_version=self._master_version,
+                        master_step=master_step,
+                        effective_steps=eff_steps,
+                        phase="stopped",
+                        reply_state_payload=None,
+                    )
+                else:
+                    self._coordinator.complete_sync(
+                        pending,
+                        merge_status="rejected:cosine_outlier",
+                        master_version=self._master_version,
+                        master_step=master_step,
+                        effective_steps=eff_steps,
+                        reply_state_payload=snapshot_wire,
+                        strip_reply_optimizers=strip_reply_opt,
+                    )
+                continue
+
             if idx in trimmed_idx_set:
                 # Trimmed outlier: statistical batch trim, NOT a Byzantine guard strike.
                 # Do NOT feed into guard MAD baseline, clear strikes, or increment
@@ -767,6 +999,7 @@ class FederatedMasterExecution:
                 continue
 
             self._guard.record_accepted(c_norms, pending.local_steps, worker_id=pending.worker_id)
+            self._record_accepted_sync_arrival(pending.enqueued_at)
             tau_i = (
                 int(outcome.staleness_values[merged_pos])
                 if merged_pos < len(outcome.staleness_values)
@@ -810,20 +1043,31 @@ class FederatedMasterExecution:
         cfg = self._federated_config
         self._coordinator.sweep_expired_workers()
 
+        live_active = sum(1 for r in self._coordinator.workers.values() if r.active)
         is_quorum_rule = isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
         if is_quorum_rule:
-            live_active = sum(1 for r in self._coordinator.workers.values() if r.active)
             quorum_size = min(self._configured_quorum, max(1, live_active))
             self._merge_rule.quorum = quorum_size
-            grace_seconds = float(cfg.quorum_grace_seconds)
+            grace_seconds = self._effective_quorum_grace_seconds()
         else:
             quorum_size = 1
             grace_seconds = 0.0
 
         now = time.monotonic()
+
+        def _flush_grace_for(pending_list: list[PendingSync]) -> float:
+            if (
+                cfg.quorum_aggregator == "trimmed_mean"
+                and len(pending_list) < cfg.quorum_min_trimmed
+                and any(self._is_unproven_worker(p.worker_id) for p in pending_list)
+                and self._other_live_workers_count(pending_list) > 0
+            ):
+                return 2.0 * grace_seconds
+            return grace_seconds
+
         buffered_ready = is_quorum_rule and bool(self._quorum_pending_syncs) and (
             len(self._quorum_pending_syncs) >= quorum_size
-            or (now - self._quorum_pending_syncs[0].enqueued_at) >= grace_seconds
+            or (now - self._quorum_pending_syncs[0].enqueued_at) >= _flush_grace_for(self._quorum_pending_syncs)
         )
         needed = 1 if (not is_quorum_rule or buffered_ready) else max(1, quorum_size - len(self._quorum_pending_syncs))
         drained = self._coordinator.drain_pending(quorum=needed, grace_seconds=grace_seconds)
@@ -831,13 +1075,19 @@ class FederatedMasterExecution:
         if not drained and not buffered_ready:
             return
 
-        master_state = self._extract_master_snapshot(
-            for_join=(cfg.sync_optimizer_state == "local")
-        )
+        # Lazy GPU->CPU snapshot extraction: do NOT extract until a submission actually
+        # passes Stage-1/Stage-2 guards and requires a merge!
+        master_state: TrainableState | None = None
         master_wire: dict[str, Any] | None = None
         spec = self._island.state_spec
         master_batch_size = int((self._info or {}).get("batch_size") or 0) or None
         master_precision = str((self._info or {}).get("precision") or "") or None
+
+        def _ensure_master_state() -> TrainableState:
+            nonlocal master_state
+            if master_state is None:
+                master_state = self._extract_master_snapshot(for_join=False)
+            return master_state
 
         for pending in drained:
             if pending.abandoned:
@@ -878,7 +1128,12 @@ class FederatedMasterExecution:
                 )
                 continue
 
-            comp_norms = compute_component_delta_norms(payload_obj, spec, master_state=master_state)
+            if isinstance(payload_obj, TrainableState):
+                comp_norms = compute_component_delta_norms(
+                    payload_obj, spec, master_state=_ensure_master_state()
+                )
+            else:
+                comp_norms = compute_component_delta_norms(payload_obj, spec)
             raw_delta_norm = math.sqrt(sum(v * v for v in comp_norms.values()))
             norm_decision = self._guard.check_delta_norms(
                 pending.worker_id,
@@ -917,6 +1172,28 @@ class FederatedMasterExecution:
                 ):
                     force_moments_only = True
 
+            trust_w = self._guard.trust_weight(pending.worker_id)
+            soft_clip = float(norm_decision.clip_scale)
+            # If quorum_size == 1 under trimmed_mean with quorum_min_trimmed > 1 and unproven worker,
+            # apply the same under-trimmed grace protection immediately.
+            if (
+                is_quorum_rule
+                and cfg.quorum_aggregator == "trimmed_mean"
+                and quorum_size < cfg.quorum_min_trimmed
+                and len(self._quorum_pending_syncs) + 1 >= quorum_size
+                and self._is_unproven_worker(pending.worker_id)
+            ):
+                trust_w = min(trust_w, 0.25)
+                tight_sigma = min(float(cfg.outlier_soft_sigma), 2.5) if float(cfg.outlier_soft_sigma) > 0.0 else 2.5
+                tight_dec = self._guard.check_delta_norms(
+                    pending.worker_id,
+                    comp_norms,
+                    pending.local_steps,
+                    soft_sigma_override=tight_sigma,
+                )
+                if tight_dec.accepted and float(tight_dec.clip_scale) < soft_clip:
+                    soft_clip = float(tight_dec.clip_scale)
+
             submission = WorkerSubmission(
                 worker_id=pending.worker_id,
                 base_version=pending.base_version,
@@ -927,29 +1204,59 @@ class FederatedMasterExecution:
                 base_master_step=pending.base_master_step if pending.base_master_step > 0 else None,
                 batch_size=w_batch,
                 master_batch_size=master_batch_size,
-                trust_weight=self._guard.trust_weight(pending.worker_id),
+                trust_weight=trust_w,
                 force_moments_only=force_moments_only,
                 round_metrics=dict(rm) if rm else None,
-                soft_clip_scale=float(norm_decision.clip_scale),
+                soft_clip_scale=soft_clip,
+                active_workers=max(1, live_active),
             )
-            outcome = self._merge_rule.merge(
-                master_state,
-                submission,
-                spec=spec,
-                master_version=self._master_version,
-                master_step=master_step,
+            will_only_buffer = (
+                is_quorum_rule
+                and isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
+                and (self._merge_rule.pending_count + 1) < self._merge_rule.quorum
             )
+            if will_only_buffer:
+                outcome = self._merge_rule.merge(
+                    None,
+                    submission,
+                    spec=spec,
+                    master_version=self._master_version,
+                    master_step=master_step,
+                )
+            else:
+                if is_quorum_rule and self._quorum_pending_syncs and (len(self._quorum_pending_syncs) + 1) < cfg.quorum_min_trimmed:
+                    self._harden_under_trimmed_quorum_batch(self._quorum_pending_syncs, self._quorum_pending_norms)
+                outcome = self._merge_rule.merge(
+                    _ensure_master_state(),
+                    submission,
+                    spec=spec,
+                    master_version=self._master_version,
+                    master_step=master_step,
+                )
 
             if not outcome.accepted:
                 reason = outcome.reason if outcome.reason.startswith("rejected") else f"rejected:{outcome.reason}"
-                master_wire = self._handle_rejected_sync(
-                    pending,
-                    reason,
-                    master_step=master_step,
-                    master_state=master_state,
-                    master_wire=master_wire,
-                    delta_norm=raw_delta_norm,
-                )
+                if is_quorum_rule and self._quorum_pending_syncs and outcome.cosine_rejected_indices:
+                    batch_rej = [*self._quorum_pending_syncs, pending]
+                    self._quorum_pending_syncs.clear()
+                    self._quorum_pending_norms.clear()
+                    for p_rej in batch_rej:
+                        master_wire = self._handle_rejected_sync(
+                            p_rej,
+                            reason,
+                            master_step=master_step,
+                            master_state=master_state,
+                            master_wire=master_wire,
+                        )
+                else:
+                    master_wire = self._handle_rejected_sync(
+                        pending,
+                        reason,
+                        master_step=master_step,
+                        master_state=master_state,
+                        master_wire=master_wire,
+                        delta_norm=raw_delta_norm,
+                    )
                 continue
 
             if outcome.new_state is None:
@@ -970,19 +1277,30 @@ class FederatedMasterExecution:
 
         if is_quorum_rule and self._quorum_pending_syncs:
             oldest_wait = time.monotonic() - self._quorum_pending_syncs[0].enqueued_at
-            if len(self._quorum_pending_syncs) >= quorum_size or oldest_wait >= grace_seconds:
+            eff_flush_grace = _flush_grace_for(self._quorum_pending_syncs)
+            if len(self._quorum_pending_syncs) >= quorum_size or oldest_wait >= eff_flush_grace:
                 assert isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
+                batch = list(self._quorum_pending_syncs)
+                batch_norms = {id(p): self._quorum_pending_norms.pop(id(p), None) for p in batch}
+                self._harden_under_trimmed_quorum_batch(batch, batch_norms)
                 outcome = self._merge_rule.flush(
-                    master_state,
+                    _ensure_master_state(),
                     spec,
                     master_version=self._master_version,
                     master_step=master_step,
                 )
-                batch = list(self._quorum_pending_syncs)
-                batch_norms = {id(p): self._quorum_pending_norms.pop(id(p), None) for p in batch}
                 self._quorum_pending_syncs.clear()
                 if outcome.accepted and outcome.new_state is not None:
                     self._commit_merge_outcome(outcome, batch, master_step, batch_norms=batch_norms)
+                elif not outcome.accepted and outcome.cosine_rejected_indices:
+                    for p_rej in batch:
+                        master_wire = self._handle_rejected_sync(
+                            p_rej,
+                            outcome.reason,
+                            master_step=master_step,
+                            master_state=master_state,
+                            master_wire=master_wire,
+                        )
 
     def start(self) -> Any:
         exec_info = self._island.start()
@@ -1051,6 +1369,7 @@ class FederatedMasterExecution:
 
         if self._phase == "active":
             v0 = self._extract_master_snapshot(for_join=True)
+            self._record_version_ring(self._master_version, v0)
             self._coordinator.publish_active(
                 self._master_version,
                 master_step,
@@ -1150,6 +1469,7 @@ class FederatedMasterExecution:
                             self._coordinator.set_phase("cooldown")
                 else:
                     v0 = self._extract_master_snapshot(for_join=True)
+                    self._record_version_ring(self._master_version, v0)
                     self._phase = "active"
                     if self._coordinator is not None:
                         self._coordinator.publish_active(
@@ -1164,8 +1484,11 @@ class FederatedMasterExecution:
             effective_steps = master_step + self._federated_merged_steps
             if self._coordinator is not None:
                 self._coordinator.set_step_progress(master_step, effective_steps)
-                if self._coordinator.consume_snapshot_refresh_request():
+                need_lag = self._coordinator.consume_snapshot_refresh_request()
+                need_join = self._coordinator.consume_join_snapshot_request()
+                if need_lag or need_join:
                     fresh_snap = self._extract_master_snapshot(for_join=True)
+                    self._record_version_ring(self._master_version, fresh_snap)
                     self._coordinator.update_snapshot(
                         self._master_version,
                         master_step,
@@ -1213,6 +1536,7 @@ class FederatedMasterExecution:
         coord_stats = self._coordinator.status_snapshot() if self._coordinator is not None else {}
         roster = self._coordinator.roster_snapshot() if self._coordinator is not None else []
         _, active_swarm_gpus, _, _, mean_rtt_ms = self._compute_swarm_topology_stats(roster)
+        mean_gpu_util_pct, mean_sync_stall_ms = self._compute_worker_efficiency_stats(roster)
         _, effective_sps, speedup_ratio = self._compute_throughput()
         guard_snap = self._guard.snapshot()
         median_norm_val = guard_snap.get("median_norm")
@@ -1239,6 +1563,8 @@ class FederatedMasterExecution:
                 "federated/workers_dropped": int(coord_stats.get("dropped_workers", 0)),
                 "federated/workers_quarantined": int(coord_stats.get("quarantined_workers", 0)),
                 "federated/mean_worker_rtt_ms": float(mean_rtt_ms),
+                "federated/mean_worker_gpu_util_pct": float(0.0 if mean_gpu_util_pct is None else mean_gpu_util_pct),
+                "federated/mean_sync_stall_ms": float(0.0 if mean_sync_stall_ms is None else mean_sync_stall_ms),
             }
         )
         validate_update_scalars(merged_metrics, len(self.config["objectives"]))
@@ -1296,6 +1622,7 @@ class FederatedMasterExecution:
         master_gpu_count, active_swarm_gpus, active_islands, gpu_inventory, mean_rtt_ms = (
             self._compute_swarm_topology_stats(roster)
         )
+        mean_gpu_util_pct, mean_sync_stall_ms = self._compute_worker_efficiency_stats(roster)
         master_sps, effective_sps, speedup_ratio = self._compute_throughput()
         master_step = self._current_step()
         uri = None
@@ -1336,6 +1663,8 @@ class FederatedMasterExecution:
             "last_staleness": float(self._last_staleness),
             "last_delta_norm": float(self._last_delta_norm),
             "mean_worker_rtt_ms": float(mean_rtt_ms),
+            "mean_worker_gpu_util_pct": mean_gpu_util_pct,
+            "mean_sync_stall_ms": mean_sync_stall_ms,
             "bytes_in": int(coord_stats.get("bytes_in", 0)),
             "bytes_out": int(coord_stats.get("bytes_out", 0)),
             "trainable_bytes": int((self._info or {}).get("trainable_bytes", 0)),

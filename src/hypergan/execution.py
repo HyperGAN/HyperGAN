@@ -713,12 +713,24 @@ def _resolve_federated_options(config, profile, federated, saved_federated=None)
         if base is None:
             base = dict(prof_table)
         else:
+            if (
+                prof_table.get('transport') in ('quic', 'dual')
+                and 'tls' not in prof_table
+                and base.get('tls') == 'off'
+            ):
+                base.pop('tls', None)
             base.update(prof_table)
     if cfg_table is not None:
         if base is None:
             base = dict(cfg_table)
         else:
             defaults = FederatedConfig().to_dict()
+            if (
+                cfg_table.get('transport') in ('quic', 'dual')
+                and 'tls' not in cfg_table
+                and base.get('tls') == 'off'
+            ):
+                base.pop('tls', None)
             for key, value in cfg_table.items():
                 if key not in base:
                     base[key] = value

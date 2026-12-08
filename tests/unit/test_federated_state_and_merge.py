@@ -2274,6 +2274,275 @@ def test_quorum_diloco_default_outer_momentum_and_trimmed_mean_raw_step_norm_ran
     assert out_het.merged_workers == (7, 8)
 
 
+def test_pinned_host_buffer_pool_extract_equivalence_and_immutability() -> None:
+    """PinnedHostBufferPool produces exact snapshots that cannot be mutated by subsequent extractions."""
+    from hypergan.federated.state import PinnedHostBufferPool
+
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4, batch_size=4, seed=41)
+    trainer = ReferenceTrainer(cfg)
+    trainer.update()
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    pool = PinnedHostBufferPool()
+    ref_state = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=True)
+    pooled_state = extract_trainable_state(
+        trainer, spec, include_optimizer=False, include_ema=True, pinned_pool=pool
+    )
+    for key in spec.canonical_trainable_param_keys:
+        assert torch.equal(ref_state.params[key], pooled_state.params[key])
+    for key in spec.canonical_mutable_buffer_keys:
+        assert torch.equal(ref_state.buffers[key], pooled_state.buffers[key])
+    assert ref_state.ema_params is not None and pooled_state.ema_params is not None
+    for key in ref_state.ema_params:
+        assert torch.equal(ref_state.ema_params[key], pooled_state.ema_params[key])
+
+    # Snapshot immutability: stepping and extracting again MUST NOT overwrite pooled_state!
+    saved_before = {k: v.clone() for k, v in pooled_state.params.items()}
+    trainer.update()
+    pooled_state_2 = extract_trainable_state(
+        trainer, spec, include_optimizer=False, include_ema=True, pinned_pool=pool
+    )
+    for key in spec.canonical_trainable_param_keys:
+        assert torch.equal(pooled_state.params[key], saved_before[key])
+    assert any(
+        not torch.equal(pooled_state_2.params[k], saved_before[k])
+        for k in spec.canonical_trainable_param_keys
+    )
+    pool.clear()
+
+
+def test_apply_delta_to_state_roundtrip_dense_and_sparse_prior_rows() -> None:
+    """apply_delta_to_state is the exact inverse of compute_delta for dense, sparse, and bf16 wire deltas."""
+    from hypergan.federated.state import apply_delta_to_state
+
+    spec, base, _, _, _, _, _ = _build_prior_participation_fixture()
+    target = base.clone()
+    # Modify regular params and only 3 out of 64 prior particle rows (<50% => sparse encoding!).
+    for k in target.params:
+        if k == "prior.z":
+            target.params[k][[2, 11, 29]] += 0.25
+        else:
+            target.params[k] = target.params[k] + 0.125
+    for bk in target.buffers:
+        if target.buffers[bk].is_floating_point():
+            target.buffers[bk] = target.buffers[bk] + 0.5
+    if target.ema_params is not None:
+        for ek in target.ema_params:
+            target.ema_params[ek] = target.ema_params[ek] + 0.05
+
+    # 1. float32 sparse round-trip: exact reconstruction + untouched particle rows bit-for-bit equal!
+    delta_fp32 = compute_delta(target, base, spec, wire_dtype="float32")
+    assert "prior.z" in delta_fp32.sparse_delta_params
+    reconstructed = apply_delta_to_state(base, delta_fp32, spec)
+    for k in spec.canonical_trainable_param_keys:
+        assert torch.allclose(reconstructed.params[k], target.params[k], atol=1e-6)
+    untouched = torch.tensor([i for i in range(base.params["prior.z"].shape[0]) if i not in (2, 11, 29)], dtype=torch.int64)
+    assert torch.equal(reconstructed.params["prior.z"][untouched], base.params["prior.z"][untouched])
+    for bk in target.buffers:
+        assert torch.equal(reconstructed.buffers[bk], target.buffers[bk])
+
+    # 2. Dense (>50% particle rows modified) + bfloat16 wire upcast round-trip.
+    target_dense = base.clone()
+    target_dense.params["prior.z"][:40] += 0.125
+    for k in target_dense.params:
+        if k != "prior.z":
+            target_dense.params[k] = target_dense.params[k] - 0.25
+    delta_bf16 = compute_delta(target_dense, base, spec, wire_dtype="bfloat16")
+    assert "prior.z" in delta_bf16.delta_params
+    reconstructed_bf16 = apply_delta_to_state(base, delta_bf16, spec)
+    for k in spec.canonical_trainable_param_keys:
+        assert reconstructed_bf16.params[k].dtype == base.params[k].dtype
+        assert torch.allclose(reconstructed_bf16.params[k], target_dense.params[k], atol=2e-2)
+    untouched_dense = torch.arange(40, base.params["prior.z"].shape[0], dtype=torch.int64)
+    assert torch.equal(reconstructed_bf16.params["prior.z"][untouched_dense], base.params["prior.z"][untouched_dense])
+
+
+def test_reverse_merge_exact_math_prior_masking_and_nan_safety() -> None:
+    """Verify reverse-merge alpha=1.0/0.5/0.0, untouched prior rows bit-exactness, NaN safety, and island apply."""
+    from hypergan.federated.island import SingleDeviceIsland
+    from hypergan.federated.state import compute_reverse_merge_tensors
+
+    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4, batch_size=4, seed=53)
+    trainer = ReferenceTrainer(cfg)
+    trainer.update()
+    spec = FederatedStateSpec.from_trainer(trainer)
+
+    snap = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=True)
+    master = snap.clone()
+    cur = snap.clone()
+
+    # Master moved everywhere by +1.0; overlap (cur - snap) moved regular params by +0.4
+    # and ONLY particle rows [5, 17] by +0.6!
+    for k in spec.canonical_trainable_param_keys:
+        master.params[k] = snap.params[k] + 1.0
+        if k == "prior.z":
+            cur.params[k][[5, 17]] = snap.params[k][[5, 17]] + 0.6
+        else:
+            cur.params[k] = snap.params[k] + 0.4
+
+    untouched = torch.tensor([i for i in range(64) if i not in (5, 17)], dtype=torch.int64)
+
+    # alpha = 1.0: exact carry-over + bit-exact master on untouched particle rows
+    merged_10 = compute_reverse_merge_tensors(cur.params, snap.params, master.params, spec, alpha=1.0)
+    for k in spec.canonical_trainable_param_keys:
+        if k == "prior.z":
+            assert torch.equal(merged_10[k][untouched], master.params[k][untouched])
+            assert torch.allclose(merged_10[k][[5, 17]], master.params[k][[5, 17]] + 0.6, atol=1e-6)
+        else:
+            assert torch.allclose(merged_10[k], master.params[k] + 0.4, atol=1e-6)
+
+    # alpha = 0.5: half carry-over + bit-exact master on untouched particle rows
+    merged_05 = compute_reverse_merge_tensors(cur.params, snap.params, master.params, spec, alpha=0.5)
+    for k in spec.canonical_trainable_param_keys:
+        if k == "prior.z":
+            assert torch.equal(merged_05[k][untouched], master.params[k][untouched])
+            assert torch.allclose(merged_05[k][[5, 17]], master.params[k][[5, 17]] + 0.3, atol=1e-6)
+        else:
+            assert torch.allclose(merged_05[k], master.params[k] + 0.2, atol=1e-6)
+
+    # alpha = 0.0: exact copy of master everywhere
+    merged_00 = compute_reverse_merge_tensors(cur.params, snap.params, master.params, spec, alpha=0.0)
+    for k in spec.canonical_trainable_param_keys:
+        assert torch.equal(merged_00[k], master.params[k])
+
+    # NaN safety: corrupted overlap tensor falls back cleanly to master_p without poisoning other keys
+    cur_nan = cur.clone()
+    first_reg = next(k for k in spec.canonical_trainable_param_keys if k != "prior.z")
+    cur_nan.params[first_reg].view(-1)[0] = float("nan")
+    cur_nan.params["prior.z"][5, 0] = float("inf")
+    merged_safe = compute_reverse_merge_tensors(cur_nan.params, snap.params, master.params, spec, alpha=1.0)
+    assert torch.equal(merged_safe[first_reg], master.params[first_reg])
+    assert torch.equal(merged_safe["prior.z"], master.params["prior.z"])
+    assert all(bool(torch.isfinite(t).all()) for t in merged_safe.values())
+
+    # SingleDeviceIsland.apply_reverse_merge computes directly on trainer device and preserves param identities!
+    island = SingleDeviceIsland(trainer)
+    apply_trainable_state(trainer, spec, cur, sync_optimizer_mode="local", apply_ema=False)
+    param_ids_before = {k: id(p) for k, p in trainer.graph.named_parameters()}
+    island.apply_reverse_merge(master, snap, alpha=0.5, sync_optimizer_mode="local", apply_ema=True)
+    param_ids_after = {k: id(p) for k, p in trainer.graph.named_parameters()}
+    assert param_ids_before == param_ids_after
+    after = island.extract_trainable_state(include_optimizer=False, include_ema=False)
+    for k in spec.canonical_trainable_param_keys:
+        assert torch.allclose(after.params[k], merged_05[k], atol=1e-6)
+    assert torch.equal(after.params["prior.z"][untouched], master.params["prior.z"][untouched])
+
+
+def test_quorum_diloco_cosine_byzantine_guard_and_zero_norm_safety() -> None:
+    """Cosine guard rejects anti-aligned sign-flip attackers (even scaled 10x) without harming honest workers."""
+    spec, base, master, _, _, _, _ = _build_prior_participation_fixture()
+
+    def _dir_delta(sign: float, scale: float) -> TrainableDelta:
+        w = base.clone()
+        for k in base.params:
+            if k == "prior.z":
+                w.params[k][[0, 1]] = base.params[k][[0, 1]] + sign * scale
+            else:
+                w.params[k] = base.params[k] + sign * scale
+        return compute_delta(w, base, spec)
+
+    # 1. K=3 with 2 honest (+0.2, +0.25) and 1 scaled sign-flip attacker (-2.0 = -10x):
+    # Attacker has cos = -1.0 -> cosine_rejected AND cosine_strike (< -0.5); BOTH honest workers survive!
+    rule = QuorumDiLoCoMergeRule(
+        quorum=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        quorum_aggregator="trimmed_mean",
+        quorum_cosine_min=-0.25,
+    )
+    assert rule.merge(master, WorkerSubmission(1, 0, 10, "delta", _dir_delta(+1.0, 0.20)), spec, master_version=0).new_state is None
+    assert rule.merge(master, WorkerSubmission(2, 0, 10, "delta", _dir_delta(+1.0, 0.25)), spec, master_version=0).new_state is None
+    out = rule.merge(master, WorkerSubmission(3, 0, 10, "delta", _dir_delta(-1.0, 2.00)), spec, master_version=0)
+    assert out.accepted and out.new_state is not None
+    assert out.cosine_rejected_indices == (2,)
+    assert out.cosine_rejected_workers == (3,)
+    assert out.cosine_strike_indices == (2,)
+    assert out.cosine_strike_workers == (3,)
+    assert out.trimmed_indices == ()
+    assert out.merged_workers == (1, 2)
+    # Merged parameter moved positively (average of +0.20 and +0.25 = +0.225)!
+    first_reg = next(k for k in base.params if k != "prior.z")
+    assert torch.allclose(out.new_state.params[first_reg], master.params[first_reg] + 0.225, atol=1e-5)
+
+    # 2. Zero-norm delta (<1e-12) must never trigger cosine rejection!
+    zero_delta = compute_delta(base.clone(), base, spec)
+    rule_z = QuorumDiLoCoMergeRule(
+        quorum=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        quorum_aggregator="trimmed_mean",
+        quorum_cosine_min=-0.25,
+    )
+    assert rule_z.merge(master, WorkerSubmission(1, 0, 10, "delta", _dir_delta(+1.0, 0.2)), spec, master_version=0).new_state is None
+    assert rule_z.merge(master, WorkerSubmission(2, 0, 10, "delta", _dir_delta(+1.0, 0.2)), spec, master_version=0).new_state is None
+    out_z = rule_z.merge(master, WorkerSubmission(3, 0, 10, "delta", zero_delta), spec, master_version=0)
+    assert out_z.accepted and out_z.cosine_rejected_indices == ()
+
+    # 3. quorum_cosine_min <= -1.0 disables cosine guard cleanly.
+    rule_off = QuorumDiLoCoMergeRule(
+        quorum=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        quorum_aggregator="trimmed_mean",
+        quorum_cosine_min=-1.0,
+    )
+    assert rule_off.merge(master, WorkerSubmission(1, 0, 10, "delta", _dir_delta(+1.0, 0.2)), spec, master_version=0).new_state is None
+    assert rule_off.merge(master, WorkerSubmission(2, 0, 10, "delta", _dir_delta(+1.0, 0.25)), spec, master_version=0).new_state is None
+    out_off = rule_off.merge(master, WorkerSubmission(3, 0, 10, "delta", _dir_delta(-1.0, 0.22)), spec, master_version=0)
+    assert out_off.accepted and out_off.cosine_rejected_indices == ()
+
+
+def test_outer_momentum_scale_down_velocity_damping_and_fractional_consistency() -> None:
+    """Dropping effective workers >50% proportionally damps outer velocity u in DelayedNesterov & QuorumDiLoCo."""
+    import math
+
+    spec, base, master, _, _, _, _ = _build_prior_participation_fixture()
+    w = base.clone()
+    first_reg = next(k for k in base.params if k != "prior.z")
+    w.params[first_reg] = base.params[first_reg] + 1.0
+    delta = compute_delta(w, base, spec)
+
+    # 1. DelayedNesterovMergeRule: active_workers 8 -> 2 (ratio=0.25 < 0.5) scales velocity u by 0.25 before update!
+    dn = DelayedNesterovMergeRule(outer_lr=1.0, outer_momentum=0.8, staleness_decay="constant", step_scale_deltas=False)
+    o1 = dn.merge(master, WorkerSubmission(1, 0, 10, "delta", delta, active_workers=8), spec, master_version=0)
+    assert o1.accepted and o1.new_state is not None
+    # After step 1: u1 = 1.0 everywhere on first_reg
+    assert torch.allclose(dn.velocity[first_reg], torch.ones_like(master.params[first_reg]))
+
+    # Step 2 with active_workers=2 (ratio = 2/8 = 0.25 < 0.5): u_damped = 0.25 * u1 = 0.25, then u2 = 0.8 * 0.25 + 1.0 = 1.2!
+    o2 = dn.merge(o1.new_state, WorkerSubmission(1, 1, 10, "delta", delta, active_workers=2), spec, master_version=1)
+    assert o2.accepted and o2.new_state is not None
+    assert torch.allclose(dn.velocity[first_reg], torch.full_like(master.params[first_reg], 1.2), atol=1e-5)
+
+    # state_dict / load_state_dict preserves prev_effective_workers.
+    sd = dn.state_dict()
+    assert sd["prev_effective_workers"] == 2.0
+    dn_restored = DelayedNesterovMergeRule()
+    dn_restored.load_state_dict(sd)
+    assert dn_restored._prev_effective_workers == 2.0
+
+    # 2. QuorumDiLoCoMergeRule: scale-down damping + _effective_momentum consistency when max_round_seconds > 0.
+    qd = QuorumDiLoCoMergeRule(
+        quorum=1,
+        outer_lr=1.0,
+        outer_momentum=0.81,
+        staleness_decay="constant",
+        sync_every_steps=10,
+        max_round_seconds=5.0,
+        step_scale_mode="sqrt",
+    )
+    q1 = qd.merge(master, WorkerSubmission(1, 0, 10, "delta", delta, active_workers=10), spec, master_version=0)
+    assert q1.accepted and q1.new_state is not None
+    assert torch.allclose(qd.velocity[first_reg], torch.ones_like(master.params[first_reg]))
+
+    # Now active_workers drops 10 -> 2 (ratio = 0.2 < 0.5), AND local_steps=5 (half round -> mu_eff = 0.81**0.5 = 0.9, step_f = sqrt(0.5))!
+    q2 = qd.merge(q1.new_state, WorkerSubmission(1, 1, 5, "delta", delta, active_workers=2), spec, master_version=1)
+    assert q2.accepted and q2.new_state is not None
+    expected_u2 = (0.81 ** 0.5) * (0.2 * 1.0) + math.sqrt(0.5) * 1.0
+    assert torch.allclose(qd.velocity[first_reg], torch.full_like(master.params[first_reg], expected_u2), atol=1e-5)
+
+
+
 
 
 

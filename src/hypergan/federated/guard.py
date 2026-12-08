@@ -501,6 +501,8 @@ class SwarmSubmissionGuard:
         worker_id: int,
         component_norms: Mapping[str, float],
         local_steps: int,
+        *,
+        soft_sigma_override: float | None = None,
     ) -> GuardDecision:
         """Stage-2 per-component step-normalized rolling MAD outlier check (pure / read-only)."""
         wid = int(worker_id)
@@ -520,6 +522,12 @@ class SwarmSubmissionGuard:
                 reason=err or "invalid_delta_norm",
                 clip_scale=0.0,
             )
+
+        eff_soft_sigma = (
+            self.outlier_soft_sigma
+            if soft_sigma_override is None
+            else max(0.0, float(soft_sigma_override))
+        )
 
         ordered = self._ordered_components(list(normed.keys()))
         evaluated_any = False
@@ -549,8 +557,8 @@ class SwarmSubmissionGuard:
             if self.outlier_mad_sigma > 0.0 and z > self.outlier_mad_sigma:
                 if worst_reject is None or z > worst_reject[0]:
                     worst_reject = (z, comp, r, med, sigma)
-            elif self.outlier_soft_sigma > 0.0 and z > self.outlier_soft_sigma:
-                target_r = math.exp(med + self.outlier_soft_sigma * sigma)
+            elif eff_soft_sigma > 0.0 and z > eff_soft_sigma:
+                target_r = math.exp(med + eff_soft_sigma * sigma)
                 scale = min(1.0, target_r / r)
                 if strictest_clip is None or scale < strictest_clip[0]:
                     strictest_clip = (scale, z, comp, r, med, sigma)
@@ -584,7 +592,7 @@ class SwarmSubmissionGuard:
                     "step_norm": r,
                     "median_norm": math.exp(med),
                     "mad_sigma": sigma,
-                    "soft_threshold": math.exp(med + self.outlier_soft_sigma * sigma),
+                    "soft_threshold": math.exp(med + eff_soft_sigma * sigma),
                     "z_scores": comp_z_scores,
                 },
             )

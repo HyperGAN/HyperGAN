@@ -41,6 +41,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
@@ -384,12 +385,14 @@ def _build_server_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext:
 
 
 def parse_bind_address(bind: str) -> tuple[str, int]:
-    """Parse ``host:port``, ``[ipv6]:port``, ``tcp://host:port``, or ``tls://host:port``."""
+    """Parse ``host:port``, ``[ipv6]:port``, ``tcp://host:port``, ``tls://host:port``, or ``quic://host:port``."""
     raw = str(bind).strip()
     if raw.startswith("tcp://"):
         raw = raw[6:]
     elif raw.startswith("tls://"):
         raw = raw[6:]
+    elif raw.startswith("quic://"):
+        raw = raw[7:]
     if not raw:
         raise ValueError("Bind address must not be empty")
     if raw.startswith("["):
@@ -415,10 +418,11 @@ def parse_bind_address(bind: str) -> tuple[str, int]:
 
 
 def parse_master_uri_full(uri: str) -> tuple[str, str, int, str | None]:
-    """Parse ``tcp://host:port`` or ``tls://host:port[?pin=sha256:<64hex>]``.
+    """Parse ``tcp://host:port``, ``tls://host:port[?pin=sha256:<64hex>]``, or ``quic://host:port[?pin=sha256:<64hex>]``.
 
-    Returns ``(scheme, host, port, pin)`` where ``scheme`` is ``"tcp"`` or
-    ``"tls"`` and ``pin`` is ``None`` or normalized lowercase ``"sha256:<64hex>"``.
+    Returns ``(scheme, host, port, pin)`` where ``scheme`` is ``"tcp"``,
+    ``"tls"``, or ``"quic"`` and ``pin`` is ``None`` or normalized lowercase
+    ``"sha256:<64hex>"``.
     """
     raw = str(uri).strip()
     if not raw:
@@ -433,25 +437,25 @@ def parse_master_uri_full(uri: str) -> tuple[str, str, int, str | None]:
             raise ValueError(f"tcp:// master URI must not contain query parameters: {uri!r}")
         pin: str | None = None
         addr_part = remainder
-    elif raw.startswith("tls://"):
-        scheme = "tls"
-        remainder = raw[6:]
+    elif raw.startswith("tls://") or raw.startswith("quic://"):
+        scheme = "quic" if raw.startswith("quic://") else "tls"
+        remainder = raw[len(scheme) + 3 :]
         if "#" in remainder:
             raise ValueError(f"Master URI must not contain fragment '#': {uri!r}")
         if "?" in remainder:
             addr_part, query = remainder.split("?", 1)
             if not query or "&" in query or "?" in query or "/" in query or "=" not in query:
-                raise ValueError(f"Invalid tls:// query string in master URI: {uri!r}")
+                raise ValueError(f"Invalid {scheme}:// query string in master URI: {uri!r}")
             key, val = query.split("=", 1)
             if key != "pin":
-                raise ValueError(f"Unsupported tls:// query parameter {key!r} in master URI")
+                raise ValueError(f"Unsupported {scheme}:// query parameter {key!r} in master URI")
             pin = _normalize_tls_pin(val)
         else:
             addr_part = remainder
             pin = None
     else:
         raise ValueError(
-            f"Master URI must start with 'tcp://' or 'tls://', got {uri!r}"
+            f"Master URI must start with 'tcp://', 'tls://', or 'quic://', got {uri!r}"
         )
 
     host, port = parse_bind_address(addr_part)
@@ -1059,6 +1063,9 @@ class WorkerRecord:
     bytes_out: int = 0
     disconnect_reason: str | None = None
     active_rpc_count: int = 0
+    gpu_util_pct: float | None = None
+    sync_stall_ms_ema: float | None = None
+    async_overlap_enabled: bool = False
 
 
 @dataclass
@@ -1434,6 +1441,8 @@ class FederatedCoordinatorServer:
         self._effective_steps: int = 0
         self._snapshot_step: int = 0
         self._snapshot_refresh_requested: bool = False
+        self._join_snapshot_requested: bool = False
+        self._expect_join_optimizers: bool = False
         self._config_sha256: str = str(config_sha256)
         self._frozen_sha256: str = str(frozen_sha256)
         self._model_contract_sha256: str = str(model_contract_sha256)
@@ -1835,6 +1844,9 @@ class FederatedCoordinatorServer:
                         "last_delta_norm": rec.last_delta_norm,
                         "bytes_in": rec.bytes_in,
                         "bytes_out": rec.bytes_out,
+                        "gpu_util_pct": rec.gpu_util_pct,
+                        "sync_stall_ms_ema": rec.sync_stall_ms_ema,
+                        "async_overlap_enabled": bool(rec.async_overlap_enabled),
                         "metadata": dict(rec.metadata),
                     }
                 )
@@ -1856,6 +1868,18 @@ class FederatedCoordinatorServer:
             requested = self._snapshot_refresh_requested
             self._snapshot_refresh_requested = False
             return requested
+
+    def consume_join_snapshot_request(self) -> bool:
+        """Return True (once) if a joining worker needs an optimizer-inclusive bootstrap snapshot."""
+        with self._cond:
+            requested = self._join_snapshot_requested
+            self._join_snapshot_requested = False
+            return requested
+
+    def latest_snapshot_payload(self) -> Any:
+        """Return the currently cached snapshot payload without triggering GPU extraction."""
+        with self._cond:
+            return self._latest_state_payload
 
     def _capture_latest_snapshot_locked(
         self,
@@ -1947,6 +1971,9 @@ class FederatedCoordinatorServer:
             self._effective_steps = int(effective_steps)
             self._snapshot_step = int(master_step)
             self._snapshot_refresh_requested = False
+            if isinstance(state_payload, Mapping) and state_payload.get("optimizers") is not None:
+                self._expect_join_optimizers = True
+                self._join_snapshot_requested = False
             self._snapshot_seq += 1
             self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
@@ -1981,6 +2008,9 @@ class FederatedCoordinatorServer:
             self._effective_steps = int(effective_steps)
             self._snapshot_step = int(master_step)
             self._snapshot_refresh_requested = False
+            if isinstance(state_payload, Mapping) and state_payload.get("optimizers") is not None:
+                self._expect_join_optimizers = True
+                self._join_snapshot_requested = False
             self._snapshot_seq += 1
             self._latest_state_version = int(master_version)
             self._latest_state_payload = state_payload
@@ -2687,18 +2717,35 @@ class FederatedCoordinatorServer:
                     worker_id = self._next_worker_id
                     self._next_worker_id += 1
 
-                # Request a fresher snapshot from Master if cached snapshot lags beyond max_snapshot_lag.
-                if (
+                # Request a fresher snapshot from Master if cached snapshot lags beyond max_snapshot_lag
+                # or lacks optimizer state needed to bootstrap a joining worker.
+                needs_lag_refresh = (
                     self._phase == "active"
                     and (self._master_step - self._snapshot_step) > self._max_snapshot_lag
-                ):
-                    self._snapshot_refresh_requested = True
+                )
+                needs_opt_bootstrap = (
+                    self._phase == "active"
+                    and self._expect_join_optimizers
+                    and (
+                        not isinstance(self._latest_state_payload, Mapping)
+                        or self._latest_state_payload.get("optimizers") is None
+                    )
+                )
+                if needs_lag_refresh or needs_opt_bootstrap:
+                    if needs_lag_refresh:
+                        self._snapshot_refresh_requested = True
+                    if needs_opt_bootstrap:
+                        self._join_snapshot_requested = True
                     if self._snapshot_refresh_timeout > 0:
                         refresh_deadline = time.monotonic() + self._snapshot_refresh_timeout
-                        while (
-                            self._phase == "active"
-                            and (self._master_step - self._snapshot_step) > self._max_snapshot_lag
-                        ):
+                        while self._phase == "active":
+                            still_lag = (self._master_step - self._snapshot_step) > self._max_snapshot_lag
+                            still_no_opt = self._expect_join_optimizers and (
+                                not isinstance(self._latest_state_payload, Mapping)
+                                or self._latest_state_payload.get("optimizers") is None
+                            )
+                            if not still_lag and not still_no_opt:
+                                break
                             remaining = refresh_deadline - time.monotonic()
                             if remaining <= 0:
                                 break
@@ -2909,6 +2956,15 @@ class FederatedCoordinatorServer:
                     if isinstance(rtt_ms, (int, float)) and not isinstance(rtt_ms, bool) and math.isfinite(float(rtt_ms)) and float(rtt_ms) >= 0.0:
                         rtt_val = float(rtt_ms)
                         rec.rtt_ms_ema = rtt_val if rec.rtt_ms_ema is None else (0.75 * rec.rtt_ms_ema + 0.25 * rtt_val)
+                    gpu_util = header.get("gpu_util_pct")
+                    if isinstance(gpu_util, (int, float)) and not isinstance(gpu_util, bool) and math.isfinite(float(gpu_util)):
+                        rec.gpu_util_pct = max(0.0, min(100.0, float(gpu_util)))
+                    stall_ms = header.get("sync_stall_ms_ema")
+                    if isinstance(stall_ms, (int, float)) and not isinstance(stall_ms, bool) and math.isfinite(float(stall_ms)) and float(stall_ms) >= 0.0:
+                        rec.sync_stall_ms_ema = float(stall_ms)
+                    async_ov = header.get("async_overlap_enabled")
+                    if type(async_ov) is bool:
+                        rec.async_overlap_enabled = async_ov
 
                     reply = {
                         "status": "ok",
@@ -3585,15 +3641,15 @@ class FederatedClient:
             raise ValueError("reconnect_max_backoff must be positive")
 
         norm_pin = _normalize_tls_pin(tls_pin) if tls_pin is not None else None
-        if norm_pin is not None and scheme != "tls":
-            raise ValueError("tls_pin can only be used with a tls:// master URI")
+        if norm_pin is not None and scheme not in ("tls", "quic"):
+            raise ValueError("tls_pin can only be used with a tls:// or quic:// master URI")
         if uri_pin is not None and norm_pin is not None and uri_pin != norm_pin:
             raise ValueError(
                 f"Conflicting TLS pins between master_uri ({uri_pin}) and tls_pin argument ({norm_pin})"
             )
 
         self._scheme = scheme
-        self._use_tls = scheme == "tls"
+        self._use_tls = scheme in ("tls", "quic")
         self._host = host
         self._port = port
         self._tls_pin: str | None = norm_pin or uri_pin
@@ -4000,9 +4056,12 @@ class FederatedClient:
         local_steps_per_second: float | None = None,
         state: str | None = None,
         rtt_ms: float | None = None,
+        gpu_util_pct: float | None = None,
+        sync_stall_ms_ema: float | None = None,
+        async_overlap_enabled: bool | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Renew worker lease and exchange lightweight progress/RTT telemetry."""
+        """Renew worker lease and exchange lightweight progress/RTT/efficiency telemetry."""
         sent_ts = time.monotonic()
         req: dict[str, Any] = {
             "op": "HEARTBEAT",
@@ -4024,6 +4083,12 @@ class FederatedClient:
         effective_rtt = rtt_ms if rtt_ms is not None else self._last_rtt_ms
         if effective_rtt is not None:
             req["rtt_ms"] = float(effective_rtt)
+        if gpu_util_pct is not None and math.isfinite(float(gpu_util_pct)):
+            req["gpu_util_pct"] = max(0.0, min(100.0, float(gpu_util_pct)))
+        if sync_stall_ms_ema is not None and math.isfinite(float(sync_stall_ms_ema)) and float(sync_stall_ms_ema) >= 0.0:
+            req["sync_stall_ms_ema"] = float(sync_stall_ms_ema)
+        if async_overlap_enabled is not None:
+            req["async_overlap_enabled"] = bool(async_overlap_enabled)
 
         io_timeout = float(timeout) if timeout is not None else min(self._connect_timeout, 10.0)
         resp_header, _, _, _ = self._rpc(

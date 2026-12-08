@@ -234,8 +234,10 @@ def test_federated_metrics_catalog_includes_all_18_scalars():
         "federated/workers_dropped": ("Federated dropped workers", "workers"),
         "federated/workers_quarantined": ("Federated quarantined workers", "workers"),
         "federated/mean_worker_rtt_ms": ("Federated mean worker RTT", "ms"),
+        "federated/mean_worker_gpu_util_pct": ("Federated mean worker GPU utilization", "%"),
+        "federated/mean_sync_stall_ms": ("Federated mean sync stall", "ms"),
     }
-    assert len(FEDERATED_METRICS) == 18
+    assert len(FEDERATED_METRICS) == 20
     for key, pair in expected_new.items():
         assert FEDERATED_METRICS[key] == pair
 

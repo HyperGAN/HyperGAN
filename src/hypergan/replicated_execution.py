@@ -13,10 +13,13 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import queue
+import shutil
 import tempfile
 import time
+import uuid
 import warnings
 
 from .bounded_observer import AsyncBoundedObserver, BoundedObserver, _create_callback
@@ -29,6 +32,24 @@ from .execution_profiles import experimental_features, load_execution_profile, v
 from .run_controller import ArtifactResult, CompletedUpdate, ExecutionInfo, FatalExecutionError, ObserverError, PreviewResult, Restored
 
 MAX_SAMPLE_COUNT = 1024
+_FED_SHM_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+
+def _select_shm_fed_ipc_dir(candidate: Path) -> Path | None:
+    shm_root = Path('/dev/shm')
+    try:
+        if not shm_root.is_dir() or shm_root.is_symlink():
+            return None
+        if not os.access(shm_root, os.W_OK | os.X_OK):
+            return None
+        if shutil.disk_usage(shm_root).free < _FED_SHM_MIN_FREE_BYTES:
+            return None
+        candidate.mkdir(mode=0o700, parents=False, exist_ok=True)
+        if candidate.is_symlink() or not candidate.is_dir():
+            return None
+        return candidate.resolve()
+    except OSError:
+        return None
 
 
 def _deliver_replicated_callback(state, operation, payload):
@@ -232,6 +253,7 @@ class ReplicatedExecution:
         self.observer = None
         self._observation_stop_requested = None
         self._previews = None
+        self._fed_ipc_dir = None
 
     def configure_attempt(self, context, *, preview_every, on_event):
         if self.context is not None:
@@ -247,10 +269,18 @@ class ReplicatedExecution:
             if isinstance(self.observer, AsyncBoundedObserver):
                 self.observer.start()
         self.context = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(context).items()}
+        self.context['fed_ipc_dir'] = str(Path('/dev/shm') / f'hypergan-fed-ipc-{os.getpid()}-{uuid.uuid4().hex[:10]}')
         return {'execution': self.profile['execution'], 'service_policy': self.policy}
+
+    def _cleanup_fed_ipc_dir(self):
+        ipc_dir = self._fed_ipc_dir
+        self._fed_ipc_dir = None
+        if ipc_dir is not None:
+            shutil.rmtree(ipc_dir, ignore_errors=True)
 
     def _fail(self, error):
         self._poisoned = True
+        self._cleanup_fed_ipc_dir()
         if self.service is not None:
             self.service._abort_preserving(error)
         if isinstance(error, (KeyboardInterrupt, SystemExit, FatalExecutionError)):
@@ -452,6 +482,18 @@ class ReplicatedExecution:
     def _fed_attempt_dir(self):
         if self.context is None:
             raise ValueError('Configure an immutable attempt before running federated operations')
+        raw_ipc = self.context.get('fed_ipc_dir')
+        if isinstance(raw_ipc, str) and raw_ipc:
+            if self._fed_ipc_dir is not None and self._fed_ipc_dir.is_dir() and not self._fed_ipc_dir.is_symlink():
+                try:
+                    if shutil.disk_usage(self._fed_ipc_dir).free >= _FED_SHM_MIN_FREE_BYTES:
+                        return self._fed_ipc_dir
+                except OSError:
+                    pass
+            selected = _select_shm_fed_ipc_dir(Path(raw_ipc))
+            if selected is not None:
+                self._fed_ipc_dir = selected
+                return selected
         attempt_dir = Path(self.context['attempt_dir']).resolve()
         attempt_dir.mkdir(parents=True, exist_ok=True)
         return attempt_dir
@@ -506,6 +548,48 @@ class ReplicatedExecution:
             results = self._results(
                 self._command('fed-apply', {
                     'path': str(in_path),
+                    'sync_step': None if sync_step is None else int(sync_step),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                }),
+                expected_step=expected_step,
+            )
+            try:
+                self.service.assert_healthy()
+                self.step = int(results[0]['step'])
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_reverse_apply(
+        self,
+        master_wire_dict,
+        snap_params,
+        *,
+        alpha=1.0,
+        sync_step=None,
+        sync_optimizer_mode='local',
+        apply_ema=True,
+    ):
+        """Compute GPU-direct reverse-merge on rank 0 and broadcast bit-identically across island ranks."""
+        from .federated.island import write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        expected_step = int(sync_step) if sync_step is not None else self.step
+        with tempfile.TemporaryDirectory(prefix='.fed-reverse-apply-', dir=attempt_dir) as tmp:
+            in_path = Path(tmp) / 'reverse_apply.hgfd'
+            write_payload_file(
+                in_path,
+                {
+                    'master': master_wire_dict,
+                    'snap_params': dict(snap_params),
+                    'alpha': float(alpha),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                },
+            )
+            results = self._results(
+                self._command('fed-reverse-apply', {
+                    'path': str(in_path),
+                    'alpha': float(alpha),
                     'sync_step': None if sync_step is None else int(sync_step),
                     'sync_optimizer_mode': str(sync_optimizer_mode),
                     'apply_ema': bool(apply_ema),
@@ -748,6 +832,7 @@ class ReplicatedExecution:
                 else:
                     self.service.close()
         finally:
+            self._cleanup_fed_ipc_dir()
             if self.authority is not None:
                 self.authority.close()
 

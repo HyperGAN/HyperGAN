@@ -112,6 +112,36 @@ def _positive_unit_float(value):
     return number
 
 
+def _unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0]")
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0]")
+    return number
+
+
+def _signed_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [-1.0, 1.0]")
+    if not math.isfinite(number) or not (-1.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [-1.0, 1.0]")
+    return number
+
+
+def _quic_streams_int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be an integer in [1, 16]")
+    if not (1 <= number <= 16):
+        raise argparse.ArgumentTypeError("must be an integer in [1, 16]")
+    return number
+
+
 _FEDERATED_GROUP_DESCRIPTION = (
     "Hierarchical asynchronous federated training over TCP (frozen backbones are never sent; "
     "run `hypergan schema --section federated --json` for full [federated] TOML schema). "
@@ -167,6 +197,17 @@ _FEDERATED_CLI_MAP = (
     ("fed_tls_cert", "tls_cert"),
     ("fed_tls_key", "tls_key"),
     ("fed_tls_pin", "tls_pin"),
+    ("fed_async_sync", "async_sync"),
+    ("fed_reverse_merge_alpha", "reverse_merge_alpha"),
+    ("fed_max_overlap_steps", "max_overlap_steps"),
+    ("fed_quorum_cosine_min", "quorum_cosine_min"),
+    ("fed_quorum_min_trimmed", "quorum_min_trimmed"),
+    ("fed_quorum_grace_adaptive", "quorum_grace_adaptive"),
+    ("fed_delta_reply_ring_size", "delta_reply_ring_size"),
+    ("fed_wire_compression", "wire_compression"),
+    ("fed_transport", "transport"),
+    ("fed_quic_streams", "quic_streams"),
+    ("fed_quic_fallback", "quic_fallback"),
 )
 
 
@@ -182,6 +223,8 @@ def _add_federated_options(parser):
         STEP_SCALE_MODES,
         STOP_ON_MODES,
         TLS_MODES,
+        TRANSPORTS,
+        WIRE_COMPRESSIONS,
         WIRE_DTYPES,
     )
 
@@ -195,8 +238,8 @@ def _add_federated_options(parser):
         help="TCP/TLS bind address for master/local coordinator (default: 0.0.0.0:29600 for master, 127.0.0.1:0 for local)",
     )
     group.add_argument(
-        "--fed-master", default=None, metavar="tcp://HOST:PORT or tls://HOST:PORT",
-        help="master URI required for --federated worker (tcp://HOST:PORT or tls://HOST:PORT[?pin=sha256:<64hex>])",
+        "--fed-master", default=None, metavar="tcp://HOST:PORT | tls://HOST:PORT | quic://HOST:PORT",
+        help="master URI required for --federated worker (tcp://HOST:PORT, tls://HOST:PORT[?pin=...], or quic://HOST:PORT[?pin=...])",
     )
     group.add_argument(
         "--fed-token", default=None, metavar="TOKEN",
@@ -333,6 +376,50 @@ def _add_federated_options(parser):
     group.add_argument(
         "--fed-tls-pin", default=None, metavar="sha256:HEX",
         help="expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') for worker verification",
+    )
+    group.add_argument(
+        "--fed-async-sync", action=argparse.BooleanOptionalAction, default=None,
+        help="enable zero-stall async sync overlap with reverse-merge on workers (propagated in master swarm policy; default: off)",
+    )
+    group.add_argument(
+        "--fed-reverse-merge-alpha", type=_unit_float, default=None, metavar="ALPHA",
+        help="reverse-merge carry-over weight in [0.0, 1.0] for async overlap (default: 1.0)",
+    )
+    group.add_argument(
+        "--fed-max-overlap-steps", type=_non_negative_int, default=None, metavar="STEPS",
+        help="max local GPU steps allowed while an async sync is in flight; 0 = round target (default: 0)",
+    )
+    group.add_argument(
+        "--fed-quorum-cosine-min", type=_signed_unit_float, default=None, metavar="COS",
+        help="minimum leave-one-out cosine similarity in [-1.0, 1.0] for quorum_diloco trimmed_mean; <= -1.0 disables (default: -0.25)",
+    )
+    group.add_argument(
+        "--fed-quorum-min-trimmed", type=_positive_int, default=None, metavar="K",
+        help="minimum batch size for full trimmed_mean protection before grace-bypass capping activates (default: 3)",
+    )
+    group.add_argument(
+        "--fed-quorum-grace-adaptive", action=argparse.BooleanOptionalAction, default=None,
+        help="adapt quorum_grace_seconds from rolling median inter-arrival sync times (default: off)",
+    )
+    group.add_argument(
+        "--fed-delta-reply-ring-size", type=_non_negative_int, default=None, metavar="N",
+        help="number of recent weights-only master snapshots retained for compact delta replies; 0 disables (default: 16)",
+    )
+    group.add_argument(
+        "--fed-wire-compression", choices=WIRE_COMPRESSIONS, default=None,
+        help="lossless wire payload compression codec: none (default), auto, zstd, or zlib",
+    )
+    group.add_argument(
+        "--fed-transport", choices=TRANSPORTS, default=None,
+        help="coordinator wire transport: tcp (default), quic (UDP/QUIC + TLS 1.3), or dual",
+    )
+    group.add_argument(
+        "--fed-quic-streams", type=_quic_streams_int, default=None, metavar="N",
+        help="number of parallel QUIC data streams per transfer in [1, 16] (default: 4)",
+    )
+    group.add_argument(
+        "--fed-quic-fallback", action=argparse.BooleanOptionalAction, default=None,
+        help="allow quic:// workers to fall back cleanly to tls:// TCP if UDP is blocked (default: on)",
     )
     group.add_argument(
         "--fed-fail-on-worker-error", action="store_true", default=None,
@@ -814,15 +901,16 @@ def _parser():
     _add_train_and_resume_arguments(resume, is_resume=True)
 
     from .config import VALID_TRAINING_PRECISIONS
+    from .federated.config import WIRE_COMPRESSIONS as _JOIN_WIRE_COMPRESSIONS
 
     join_cmd = commands.add_parser(
         "join",
-        help="Join a federated swarm as a worker by fetching the Master contract over TCP/TLS",
+        help="Join a federated swarm as a worker by fetching the Master contract over TCP/TLS/QUIC",
     )
     join_cmd.add_argument(
         "master_uri",
         metavar="MASTER_URI",
-        help="master coordinator URI: tcp://HOST:PORT or tls://HOST:PORT[?pin=sha256:<64hex>]",
+        help="master coordinator URI: tcp://HOST:PORT, tls://HOST:PORT[?pin=sha256:<64hex>], or quic://HOST:PORT[?pin=sha256:<64hex>]",
     )
     join_cmd.add_argument(
         "--run-dir", type=Path, default=None,
@@ -888,6 +976,30 @@ def _parser():
     join_cmd.add_argument(
         "--reconnect-max", type=_non_negative_float, default=None, metavar="SECONDS",
         help="maximum seconds to retry transient disconnects before exiting; 0 disables (default: 600.0)",
+    )
+    join_cmd.add_argument(
+        "--async-sync", action=argparse.BooleanOptionalAction, default=None,
+        help="enable or disable zero-stall async sync overlap with reverse-merge (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--reverse-merge-alpha", type=_unit_float, default=None, metavar="ALPHA",
+        help="reverse-merge carry-over weight in [0.0, 1.0] for async overlap (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--max-overlap-steps", type=_non_negative_int, default=None, metavar="STEPS",
+        help="max local GPU steps allowed while an async sync is in flight (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--wire-compression", choices=_JOIN_WIRE_COMPRESSIONS, default=None,
+        help="lossless wire payload compression codec (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--quic-streams", type=_quic_streams_int, default=None, metavar="N",
+        help="number of parallel QUIC data streams per transfer in [1, 16] (default: 4)",
+    )
+    join_cmd.add_argument(
+        "--quic-fallback", action=argparse.BooleanOptionalAction, default=None,
+        help="allow quic:// fallback to tls:// TCP if UDP is blocked (default: on)",
     )
     join_cmd.add_argument(
         "--max-seconds", type=_positive_seconds, default=None, metavar="SECONDS",
@@ -2826,6 +2938,18 @@ def _dispatch(args, *, output=None):
                 fed_ov["heartbeat_interval"] = args.heartbeat
             if args.reconnect_max is not None:
                 fed_ov["reconnect_max_seconds"] = args.reconnect_max
+            if getattr(args, "async_sync", None) is not None:
+                fed_ov["async_sync"] = args.async_sync
+            if getattr(args, "reverse_merge_alpha", None) is not None:
+                fed_ov["reverse_merge_alpha"] = args.reverse_merge_alpha
+            if getattr(args, "max_overlap_steps", None) is not None:
+                fed_ov["max_overlap_steps"] = args.max_overlap_steps
+            if getattr(args, "wire_compression", None) is not None:
+                fed_ov["wire_compression"] = args.wire_compression
+            if getattr(args, "quic_streams", None) is not None:
+                fed_ov["quic_streams"] = args.quic_streams
+            if getattr(args, "quic_fallback", None) is not None:
+                fed_ov["quic_fallback"] = args.quic_fallback
 
             from .federated.worker import join_federated_swarm
 

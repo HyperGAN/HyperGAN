@@ -1141,3 +1141,117 @@ def test_federated_2gpu_master_checkpoint_resume(tmp_path: Path) -> None:
     assert worker2_receipt["sync_count"] >= 1
     _assert_zero_frozen_wire_traffic(fed_doc_2, manifest_2["federated"], worker2_receipt)
     _assert_all_losses_finite(master_dir)
+
+
+def test_federated_2gpu_replicated_island_shm_ipc_and_reverse_apply_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 2-GPU NCCL ReplicatedIsland uses /dev/shm IPC, executes GPU-direct fed-reverse-apply with exact math & untouched prior rows under local-SGD parameter_average, and cleans up /dev/shm."""
+    from hypergan.config import load_config
+    from hypergan.federated.island import ReplicatedIsland
+    from hypergan.federated.state import compute_reverse_merge_tensors
+    from hypergan.run_controller import AttemptContext
+
+    monkeypatch.setenv("NCCL_P2P_DISABLE", os.environ.get("NCCL_P2P_DISABLE", "1"))
+    monkeypatch.setenv("NCCL_IB_DISABLE", os.environ.get("NCCL_IB_DISABLE", "1"))
+
+    model_toml = _write_synthetic_v18_toml(
+        tmp_path / "model_replicated_reverse.toml",
+        steps=10,
+        batch_size=8,
+        num_particles=64,
+        seed=71,
+        export_bundle="never",
+    )
+    cfg = load_config(model_toml)
+    profile = {
+        "schema_version": 1,
+        "execution": {
+            "name": "cuda-replicated-nccl",
+            "world_size": 2,
+            "nodes": 1,
+            "node_rank": 0,
+            "ranks_per_node": 2,
+            "accumulation_steps": 1,
+        },
+        "aggregation": {
+            "strategy": "parameter_average",
+            "sync_every_steps": 4,
+        },
+    }
+    run_dir = tmp_path / "rep-reverse-run"
+    attempt_dir = run_dir / "attempts" / "0001-rev"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+
+    island = ReplicatedIsland.from_config(cfg, profile)
+    ctx = AttemptContext(
+        run_id="run-rep-rev",
+        attempt_id="0001-rev",
+        attempt_index=1,
+        run_dir=run_dir,
+        attempt_dir=attempt_dir,
+    )
+    island.execution.configure_attempt(ctx, preview_every=0, on_event=None)
+    ipc_dir_created: Path | None = None
+    try:
+        island.start()
+        spec = island.state_spec
+        ipc_dir_created = island.execution._fed_ipc_dir
+        if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK | os.X_OK):
+            assert ipc_dir_created is not None
+            assert str(ipc_dir_created).startswith("/dev/shm/hypergan-fed-ipc-")
+            assert ipc_dir_created.is_dir()
+
+        # Run 2 steps, capture snap_state, then run 3 more overlap steps (mid-local-SGD round, step 5 % 4 != 0!).
+        island.update()
+        island.update()
+        snap_state = island.extract_trainable_state(include_optimizer=False, include_ema=True)
+        for _ in range(3):
+            island.update()
+        # Capture post-synchronize_replicas current state as ground truth for reverse-merge math.
+        cur_state = island.extract_trainable_state(include_optimizer=False, include_ema=True)
+
+        # Build synthetic master_state shifted cleanly from snap_state.
+        master_state = snap_state.clone()
+        for k in spec.canonical_trainable_param_keys:
+            master_state.params[k] = snap_state.params[k] + 0.05
+
+        expected = compute_reverse_merge_tensors(
+            cur_state.params,
+            snap_state.params,
+            master_state.params,
+            spec,
+            alpha=0.5,
+        )
+
+        # GPU-direct fed-reverse-apply across 2 NCCL ranks (must pass _assert_replicas internally!).
+        island.apply_reverse_merge(
+            master_state,
+            snap_state,
+            alpha=0.5,
+            sync_step=5,
+            sync_optimizer_mode="local",
+            apply_ema=True,
+        )
+        applied = island.extract_trainable_state(include_optimizer=False, include_ema=False)
+
+        for k in spec.canonical_trainable_param_keys:
+            assert torch.allclose(applied.params[k], expected[k], atol=1e-5), f"Mismatch in {k}"
+
+        # Untouched particle prior rows MUST equal master_state bit-for-bit!
+        if "prior.z" in spec.prior_particle_keys:
+            changed = (cur_state.params["prior.z"] != snap_state.params["prior.z"]).any(dim=-1)
+            untouched = torch.nonzero(~changed, as_tuple=False).reshape(-1)
+            if untouched.numel() > 0:
+                assert torch.equal(
+                    applied.params["prior.z"][untouched],
+                    master_state.params["prior.z"][untouched],
+                )
+
+        # Training continues cleanly after GPU-direct reverse-merge with zero replica divergence!
+        cu = island.update()
+        assert cu.step == 6
+    finally:
+        island.shutdown()
+
+    if ipc_dir_created is not None:
+        assert not ipc_dir_created.exists(), f"/dev/shm IPC dir was not cleaned up: {ipc_dir_created}"
+

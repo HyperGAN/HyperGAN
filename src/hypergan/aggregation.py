@@ -125,8 +125,7 @@ class GradientAllreduceStrategy:
         for p in parameters:
             if p.grad is not None:
                 grad = p.grad.detach().contiguous()
-                dist.all_reduce(grad, op=dist.ReduceOp.SUM)
-                p.grad = grad / world_size
+                p.grad = _allreduce_mean_bitwise(grad, world_size)
 
     def on_step_complete(self, step: int, models: Any = None, optimizers: Any = None) -> None:
         self.step_count = step
@@ -189,6 +188,27 @@ def _resolve_comm_device(trainer: Any = None, optimizers: Any = None) -> torch.d
 def _resolve_torch_dtype(dtype_name: str) -> torch.dtype:
     name = dtype_name.split(".")[-1]
     return getattr(torch, name)
+
+
+def _allreduce_sum_bitwise(tensor: torch.Tensor) -> torch.Tensor:
+    """All-reduce SUM then broadcast rank 0's result for exact bitwise parity across NCCL ranks.
+
+    NCCL ring/tree floating-point reductions across 4+ CUDA GPUs are non-associative
+    and can differ by 1 ULP across ranks, breaking strict bitwise replica digest checks.
+    """
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    if tensor.is_floating_point():
+        dist.broadcast(tensor, src=0)
+    return tensor
+
+
+def _allreduce_mean_bitwise(tensor: torch.Tensor, denom: float | int) -> torch.Tensor:
+    """All-reduce SUM, divide by ``denom``, and broadcast rank 0's result bit-identically."""
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    mean = (tensor / denom).contiguous()
+    if mean.is_floating_point():
+        dist.broadcast(mean, src=0)
+    return mean
 
 
 def _synchronize_optimizer_moments(
@@ -274,8 +294,7 @@ def _synchronize_optimizer_moments(
                             data = param_state[key].data.contiguous().clone()
                         else:
                             data = torch.zeros(shape, dtype=dtype, device=comm_device)
-                        dist.all_reduce(data, op=dist.ReduceOp.SUM)
-                        synced = data / denom
+                        synced = _allreduce_mean_bitwise(data, denom)
                     else:
                         if rank == src:
                             buf = param_state[key].data.contiguous().clone()
@@ -290,8 +309,7 @@ def _synchronize_optimizer_moments(
                 elif kind == "float":
                     local_val = float(param_state[key]) if has_local else 0.0
                     buf = torch.tensor([local_val], dtype=torch.float64, device=comm_device)
-                    dist.all_reduce(buf, op=dist.ReduceOp.SUM)
-                    synced_val = float((buf / denom).item())
+                    synced_val = float(_allreduce_mean_bitwise(buf, denom).item())
                     if key == "peak_rms_val":
                         synced_val = max(0.0, synced_val)
                     param_state[key] = synced_val
@@ -317,10 +335,12 @@ def _sync_unit_sketch(opt: Any, attr: str, comm_device: torch.device, world_size
     if len(init_ranks) == world_size and all(row == sk_rows[0] for row in sk_rows):
         orig_dev = sk.device
         sk_buf = sk.detach().to(device=comm_device, dtype=torch.float32).contiguous()
-        dist.all_reduce(sk_buf, op=dist.ReduceOp.SUM)
+        _allreduce_sum_bitwise(sk_buf)
         sk_nrm = sk_buf.norm()
         if bool(torch.isfinite(sk_nrm)) and float(sk_nrm.item()) > 1e-30:
-            setattr(opt, attr, (sk_buf / sk_nrm).to(device=orig_dev))
+            unit = (sk_buf / sk_nrm).contiguous()
+            dist.broadcast(unit, src=0)
+            setattr(opt, attr, unit.to(device=orig_dev))
         else:
             setattr(opt, attr, None)
     elif init_ranks:
@@ -370,13 +390,13 @@ def _sync_ka2_record(rec: Any, comm_device: torch.device, world_size: int) -> No
         dtype=torch.float64,
         device=comm_device,
     )
-    dist.all_reduce(sur_buf, op=dist.ReduceOp.SUM)
+    _allreduce_sum_bitwise(sur_buf)
     sur_cnt = int(round(sur_buf[0].item()))
     rec.last_sur = None if sur_cnt <= 0 else float((sur_buf[1] / sur_cnt).item())
 
     alpha_buf = torch.tensor([float(rec.alpha)], dtype=torch.float64, device=comm_device)
-    dist.all_reduce(alpha_buf, op=dist.ReduceOp.SUM)
-    rec.alpha = max(0.0, float((alpha_buf[0] / world_size).item()))
+    alpha_buf = _allreduce_mean_bitwise(alpha_buf, world_size)
+    rec.alpha = max(0.0, float(alpha_buf[0].item()))
 
     if hasattr(rec, "alpha_raw"):
         has_raw = rec.alpha_raw is not None
@@ -385,7 +405,7 @@ def _sync_ka2_record(rec: Any, comm_device: torch.device, world_size: int) -> No
             dtype=torch.float64,
             device=comm_device,
         )
-        dist.all_reduce(raw_buf, op=dist.ReduceOp.SUM)
+        _allreduce_sum_bitwise(raw_buf)
         raw_cnt = int(round(raw_buf[0].item()))
         rec.alpha_raw = None if raw_cnt <= 0 else max(0.0, float((raw_buf[1] / raw_cnt).item()))
 
@@ -455,8 +475,7 @@ def _synchronize_optimizer_regularizers(
                 and hist.device == comm_device
             ):
                 data = hist.data.contiguous()
-                dist.all_reduce(data, op=dist.ReduceOp.SUM)
-                hist.data.copy_(data / world_size)
+                hist.data.copy_(_allreduce_mean_bitwise(data, world_size))
 
         # 1a. Synchronize K3P / KA2 regularizer objects (LatentRowDamping, DirectParticleResponse, CriticSpikeGuard)
         ld = getattr(opt, "latent_damping", None)
@@ -483,8 +502,8 @@ def _synchronize_optimizer_regularizers(
             dr.step_count = max(0, int(dr_t[1].item()))
             if hasattr(dr, "last_gain"):
                 lg_dr = torch.tensor([float(dr.last_gain)], dtype=torch.float64, device=comm_device)
-                dist.all_reduce(lg_dr, op=dist.ReduceOp.SUM)
-                dr.last_gain = float((lg_dr[0] / world_size).item())
+                lg_dr = _allreduce_mean_bitwise(lg_dr, world_size)
+                dr.last_gain = float(lg_dr[0].item())
 
         guard = getattr(opt, "guard", None)
         if guard is not None and hasattr(guard, "_clipped"):
@@ -498,26 +517,22 @@ def _synchronize_optimizer_regularizers(
             flush_scalars()
         if hasattr(opt, "_ema_func_gain"):
             fg = torch.tensor([float(opt._ema_func_gain)], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(fg, op=dist.ReduceOp.SUM)
-            opt._ema_func_gain = max(1e-6, min(1.0, float((fg / world_size).item())))
+            opt._ema_func_gain = max(1e-6, min(1.0, float(_allreduce_mean_bitwise(fg, world_size).item())))
         elif hasattr(opt, "ema_func_gain"):
             fg = torch.tensor([float(opt.ema_func_gain)], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(fg, op=dist.ReduceOp.SUM)
-            opt.ema_func_gain = max(1e-6, min(1.0, float((fg / world_size).item())))
+            opt.ema_func_gain = max(1e-6, min(1.0, float(_allreduce_mean_bitwise(fg, world_size).item())))
         if hasattr(opt, "last_step_gain"):
             lg = torch.tensor([float(opt.last_step_gain)], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(lg, op=dist.ReduceOp.SUM)
-            opt.last_step_gain = max(1e-6, float((lg / world_size).item()))
+            opt.last_step_gain = max(1e-6, float(_allreduce_mean_bitwise(lg, world_size).item()))
         if hasattr(opt, "_ema_flip_cos"):
             fc = torch.tensor([float(opt._ema_flip_cos)], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(fc, op=dist.ReduceOp.SUM)
-            opt._ema_flip_cos = max(-1.0, min(1.0, float((fc / world_size).item())))
+            opt._ema_flip_cos = max(-1.0, min(1.0, float(_allreduce_mean_bitwise(fc, world_size).item())))
         if hasattr(opt, "_g_peak_ref") or getattr(opt, "_g_peak_ref_t", None) is not None:
             gpr_t = getattr(opt, "_g_peak_ref_t", None)
             gpr_val = float(gpr_t.item()) if isinstance(gpr_t, torch.Tensor) else float(getattr(opt, "_g_peak_ref", 0.0))
             gpr_buf = torch.tensor([gpr_val], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(gpr_buf, op=dist.ReduceOp.SUM)
-            opt._g_peak_ref = max(0.0, float((gpr_buf[0] / world_size).item()))
+            gpr_buf = _allreduce_mean_bitwise(gpr_buf, world_size)
+            opt._g_peak_ref = max(0.0, float(gpr_buf[0].item()))
             if hasattr(opt, "_g_peak_ref_t"):
                 opt._g_peak_ref_t = None
         if hasattr(opt, "_prev_flip_sketch"):
@@ -533,8 +548,7 @@ def _synchronize_optimizer_regularizers(
                 dtype=torch.float64,
                 device=comm_device,
             )
-            dist.all_reduce(v16_ds, op=dist.ReduceOp.SUM)
-            v16_ds /= world_size
+            v16_ds = _allreduce_mean_bitwise(v16_ds, world_size)
             v16_vals = v16_ds.tolist()
             opt._ema_ref_data_scale = max(0.0, float(v16_vals[0]))
             opt._prev_data_scale = max(0.0, float(v16_vals[1]))
@@ -550,8 +564,7 @@ def _synchronize_optimizer_regularizers(
                 dtype=torch.float64,
                 device=comm_device,
             )
-            dist.all_reduce(ax_sc, op=dist.ReduceOp.SUM)
-            ax_sc /= world_size
+            ax_sc = _allreduce_mean_bitwise(ax_sc, world_size)
             ax_vals = ax_sc.tolist()
             opt.ema_step_cos = max(-1.0, min(1.0, float(ax_vals[0])))
             if hasattr(opt, "log2_damp"):
@@ -595,13 +608,13 @@ def _synchronize_optimizer_regularizers(
             )
             dist.all_reduce(db_ints, op=dist.ReduceOp.MAX)
             db_sum = torch.tensor([float(db_stats["retained_norm_ratio_sum"])], dtype=torch.float64, device=comm_device)
-            dist.all_reduce(db_sum, op=dist.ReduceOp.SUM)
+            db_sum = _allreduce_mean_bitwise(db_sum, world_size)
             db_max = torch.tensor([float(db_stats["max_retained_norm_ratio"])], dtype=torch.float64, device=comm_device)
             dist.all_reduce(db_max, op=dist.ReduceOp.MAX)
             db_stats["conflict_steps"] = max(0, int(db_ints[0].item()))
             db_stats["blended_steps"] = max(0, int(db_ints[1].item()))
             db_stats["pareto_stalls"] = max(0, int(db_ints[2].item()))
-            db_stats["retained_norm_ratio_sum"] = max(0.0, float((db_sum[0] / world_size).item()))
+            db_stats["retained_norm_ratio_sum"] = max(0.0, float(db_sum[0].item()))
             db_stats["max_retained_norm_ratio"] = max(0.0, float(db_max[0].item()))
 
         # 2. Synchronize critic step record scalar records (opt_d.record)
@@ -621,8 +634,7 @@ def _synchronize_optimizer_regularizers(
                 # Synchronize last_sur (scalar surrogate loss)
                 if getattr(rec, "last_sur", None) is not None:
                     sur = torch.tensor([float(rec.last_sur)], dtype=torch.float64, device=comm_device)
-                    dist.all_reduce(sur, op=dist.ReduceOp.SUM)
-                    rec.last_sur = float((sur / world_size).item())
+                    rec.last_sur = float(_allreduce_mean_bitwise(sur, world_size).item())
 
                 # Synchronize ema_residual and ema_data_scale
                 if hasattr(rec, "ema_residual") and hasattr(rec, "ema_data_scale"):
@@ -631,14 +643,14 @@ def _synchronize_optimizer_regularizers(
                         dtype=torch.float64,
                         device=comm_device,
                     )
-                    dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-                    rec.ema_residual = float((stats[0] / world_size).item())
-                    rec.ema_data_scale = float((stats[1] / world_size).item())
+                    stats = _allreduce_mean_bitwise(stats, world_size)
+                    rec.ema_residual = float(stats[0].item())
+                    rec.ema_data_scale = float(stats[1].item())
 
                 if hasattr(rec, "_thermal_scale") and not hasattr(rec, "rhbi_ell_initialized"):
                     therm = torch.tensor([float(rec._thermal_scale)], dtype=torch.float64, device=comm_device)
-                    dist.all_reduce(therm, op=dist.ReduceOp.SUM)
-                    rec._thermal_scale = float((therm[0] / world_size).item())
+                    therm = _allreduce_mean_bitwise(therm, world_size)
+                    rec._thermal_scale = float(therm[0].item())
                 _sync_critic_step_record_base(rec, comm_device)
 
             # Synchronize RHBI transport horizon, Weyl chord phase, and thermal settling state
@@ -660,8 +672,7 @@ def _synchronize_optimizer_regularizers(
                     dtype=torch.float64,
                     device=comm_device,
                 )
-                dist.all_reduce(rhbi_floats, op=dist.ReduceOp.SUM)
-                rhbi_floats /= world_size
+                rhbi_floats = _allreduce_mean_bitwise(rhbi_floats, world_size)
                 vals = rhbi_floats.tolist()
                 rec.rhbi_ell_ema = float(vals[0])
                 rec.rhbi_chord_phase = float(vals[1]) % 1.0
@@ -727,8 +738,7 @@ def sync_empf_record(rec: Any, comm_device: torch.device, world_size: int) -> No
         dtype=torch.float64,
         device=comm_device,
     )
-    dist.all_reduce(scalars, op=dist.ReduceOp.SUM)
-    scalars /= world_size
+    scalars = _allreduce_mean_bitwise(scalars, world_size)
     s_vals = scalars.tolist()
     rec.ema_residual = max(0.0, float(s_vals[0]))
     rec.ema_data_scale = max(0.0, float(s_vals[1]))
@@ -775,10 +785,8 @@ def sync_empf_record(rec: Any, comm_device: torch.device, world_size: int) -> No
             orig_dev = rec.proto_sum.device
             p_sum = rec.proto_sum.detach().to(device=comm_device, dtype=torch.float32).contiguous()
             p_cnt = rec.proto_count.detach().to(device=comm_device, dtype=torch.float32).contiguous()
-            dist.all_reduce(p_sum, op=dist.ReduceOp.SUM)
-            dist.all_reduce(p_cnt, op=dist.ReduceOp.SUM)
-            p_sum /= world_size
-            p_cnt = (p_cnt / world_size).clamp_min(1e-8)
+            p_sum = _allreduce_mean_bitwise(p_sum, world_size)
+            p_cnt = _allreduce_mean_bitwise(p_cnt, world_size).clamp_min(1e-8)
             rec.proto_sum = p_sum.to(device=orig_dev)
             rec.proto_count = p_cnt.to(device=orig_dev)
             rec.proto_initialized = True
@@ -864,8 +872,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         dtype=torch.float64,
         device=comm_device,
     )
-    dist.all_reduce(scalars, op=dist.ReduceOp.SUM)
-    scalars /= world_size
+    scalars = _allreduce_mean_bitwise(scalars, world_size)
     s_vals = scalars.tolist()
     rec.t1c_ell_ema = max(0.0, float(s_vals[0]))
     rec.t1c_ema_ed = float(s_vals[1])
@@ -941,14 +948,10 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
                 c_cnt = rec.chart_count.detach().to(device=comm_device, dtype=torch.float32).contiguous()
                 c_sq = rec.chart_sq_dev.detach().to(device=comm_device, dtype=torch.float32).contiguous()
                 c_fm = rec.chart_fake_mass.detach().to(device=comm_device, dtype=torch.float32).contiguous()
-                dist.all_reduce(c_sum, op=dist.ReduceOp.SUM)
-                dist.all_reduce(c_cnt, op=dist.ReduceOp.SUM)
-                dist.all_reduce(c_sq, op=dist.ReduceOp.SUM)
-                dist.all_reduce(c_fm, op=dist.ReduceOp.SUM)
-                c_sum /= world_size
-                c_cnt = (c_cnt / world_size).clamp_min(1e-8)
-                c_sq = (c_sq / world_size).clamp_min(1e-8)
-                c_fm = (c_fm / world_size).clamp_min(0.0)
+                c_sum = _allreduce_mean_bitwise(c_sum, world_size)
+                c_cnt = _allreduce_mean_bitwise(c_cnt, world_size).clamp_min(1e-8)
+                c_sq = _allreduce_mean_bitwise(c_sq, world_size).clamp_min(1e-8)
+                c_fm = _allreduce_mean_bitwise(c_fm, world_size).clamp_min(0.0)
             else:
                 is_src = dist.get_rank() == src
                 c_sum = rec.chart_sum.detach().to(device=comm_device, dtype=torch.float32).contiguous() if is_src else torch.empty((k_n, d_n), dtype=torch.float32, device=comm_device)
@@ -1046,7 +1049,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
                 dtype=torch.float64,
                 device=comm_device,
             )
-            dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+            _allreduce_sum_bitwise(buf)
             cnt = int(round(buf[0].item()))
             if cnt > 0:
                 setattr(rec, prefix, max(0.0, float((buf[1] / cnt).item())))
@@ -1122,8 +1125,7 @@ def sync_axiom_record(rec: Any, comm_device: torch.device, world_size: int) -> N
         dtype=torch.float64,
         device=comm_device,
     )
-    dist.all_reduce(scalars, op=dist.ReduceOp.SUM)
-    scalars /= world_size
+    scalars = _allreduce_mean_bitwise(scalars, world_size)
     s_vals = scalars.tolist()
     rec.ema_grad_sq = max(0.0, float(s_vals[0]))
     rec.ema_margin = max(-60.0, min(60.0, float(s_vals[1])))
@@ -1238,15 +1240,48 @@ def _average_modules(modules: List[torch.nn.Module], world_size: int, *, paramet
         if parameters:
             for p in module.parameters():
                 data = p.data.contiguous()
-                dist.all_reduce(data, op=dist.ReduceOp.SUM)
-                p.data.copy_(data / world_size)
+                p.data.copy_(_allreduce_mean_bitwise(data, world_size))
         for buf in module.buffers():
             if buf.is_floating_point():
                 data = buf.data.contiguous()
-                dist.all_reduce(data, op=dist.ReduceOp.SUM)
-                buf.data.copy_(data / world_size)
+                buf.data.copy_(_allreduce_mean_bitwise(data, world_size))
             else:
                 dist.broadcast(buf.data, src=0)
+
+
+def _move_payload_to_device(obj: Any, device: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device)
+    if isinstance(obj, dict):
+        return {k: _move_payload_to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_move_payload_to_device(v, device) for v in obj)
+    return obj
+
+
+def _synchronize_prior_regularizer(trainer: Any, world_size: int, comm_device: torch.device) -> None:
+    """Synchronize stateful prior regularizer (``trainer.spread``) across ranks from rank 0."""
+    if trainer is None or world_size <= 1:
+        return
+    recipe = getattr(trainer, "recipe", None)
+    spread = getattr(trainer, "spread", None)
+    if (
+        recipe is None
+        or spread is None
+        or not callable(getattr(recipe, "prior_regularizer_checkpoint", None))
+        or not callable(getattr(recipe, "restore_prior_regularizer", None))
+    ):
+        return
+    ckpt = recipe.prior_regularizer_checkpoint(spread)
+    has_pr = bool(isinstance(ckpt, dict) and ckpt.get("prior_regularizer") is not None)
+    flag = torch.tensor([int(has_pr)], dtype=torch.int32, device=comm_device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    if int(flag.item()) == 0:
+        return
+    pkt = [_payload_to_cpu(ckpt["prior_regularizer"]) if (dist.get_rank() == 0 and has_pr) else None]
+    dist.broadcast_object_list(pkt, src=0)
+    if dist.get_rank() != 0 and pkt[0] is not None:
+        recipe.restore_prior_regularizer(spread, _move_payload_to_device(pkt[0], comm_device))
 
 
 def _strategy_optimizers(trainer: Any = None, optimizers: Any = None) -> List[Any]:
@@ -1262,8 +1297,10 @@ def _strategy_optimizers(trainer: Any = None, optimizers: Any = None) -> List[An
 def _synchronize_optimizers(trainer: Any, optimizers: Any, world_size: int) -> None:
     """Average optimizer moments and ParticleGAN regularizer state across ranks."""
     opts = _strategy_optimizers(trainer, optimizers)
-    _synchronize_optimizer_moments(opts, world_size, _resolve_comm_device(trainer, opts))
+    comm_device = _resolve_comm_device(trainer, opts)
+    _synchronize_optimizer_moments(opts, world_size, comm_device)
     _synchronize_optimizer_regularizers(trainer, opts)
+    _synchronize_prior_regularizer(trainer, world_size, comm_device)
 
 
 class _LocalSGDStrategy:
@@ -1498,8 +1535,7 @@ class PseudoGradientStrategy(_LocalSGDStrategy):
 
             if is_dist and world_size > 1:
                 delta_contig = delta.contiguous()
-                dist.all_reduce(delta_contig, op=dist.ReduceOp.SUM)
-                delta = delta_contig / world_size
+                delta = _allreduce_mean_bitwise(delta_contig, world_size)
 
             v_prev = self.momentum_buffer[k].to(device=p.device, dtype=p.dtype)
             v_new = self.outer_momentum * v_prev + delta

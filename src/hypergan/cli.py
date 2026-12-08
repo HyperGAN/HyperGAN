@@ -244,7 +244,7 @@ def _add_federated_options(parser):
     )
     group.add_argument(
         "--fed-outer-momentum", type=_half_open_unit_float, default=None, metavar="M",
-        help="outer Nesterov momentum in [0.0, 1.0) for delayed_nesterov/quorum_diloco (default: 0.9)",
+        help="outer Nesterov momentum in [0.0, 1.0) (default: 0.0 for quorum_diloco, 0.9 for delayed_nesterov)",
     )
     group.add_argument(
         "--fed-mix-alpha", type=_positive_unit_float, default=None, metavar="ALPHA",

@@ -348,6 +348,12 @@ def handle_command(state, operation, payload):
             src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
             return TrainableState.from_wire_dict(read_payload_file(src))
 
+        # If replicas diverged during an interrupted local-SGD round (e.g. reconnect
+        # before sync_every_steps), synchronize local optimizer/EMA/regularizer state
+        # first so opt_sync="local" / apply_ema=False still passes strict replica checks.
+        if sync_optimizer_mode == 'local' or not apply_ema:
+            trainer.synchronize_replicas()
+
         trainer.checkpoint_ready = False
         try:
             loaded_state = trainer._phase('federated apply load', load_rank0, force=True)

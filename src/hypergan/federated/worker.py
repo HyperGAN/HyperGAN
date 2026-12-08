@@ -861,7 +861,7 @@ class FederatedWorkerRunner:
                         cfg.master,
                         token=cfg.token,
                         tls_pin=cfg.tls_pin,
-                        connect_timeout=min(1.0, max(0.05, remaining)),
+                        connect_timeout=min(float(cfg.connect_timeout), max(0.05, remaining)),
                         sync_timeout=cfg.sync_timeout,
                         max_payload_bytes=cfg.max_payload_bytes,
                         reconnect_max_backoff=cfg.reconnect_max_backoff,

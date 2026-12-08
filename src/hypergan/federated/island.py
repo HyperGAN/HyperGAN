@@ -968,6 +968,10 @@ class ReplicatedIsland:
         apply_ema: bool = False,
     ) -> None:
         if self._direct_trainer is not None:
+            if sync_optimizer_mode == "local" or not apply_ema:
+                sync_fn = getattr(self._direct_trainer, "synchronize_replicas", None)
+                if callable(sync_fn):
+                    sync_fn()
             rank = int(getattr(self._direct_trainer, "rank", 0))
             apply_replicated_broadcast_state(
                 self._direct_trainer,

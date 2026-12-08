@@ -808,10 +808,14 @@ class FederatedMergeRule:
 
     name: str = ""
     payload_kind: str = "delta"
+    default_outer_momentum: float = 0.9
 
     def __init__(self, *, config: Any = None, **kwargs: Any) -> None:
         self.outer_lr = float(_extract_rule_option(config, kwargs, "outer_lr", 0.5))
-        self.outer_momentum = float(_extract_rule_option(config, kwargs, "outer_momentum", 0.9))
+        raw_outer_momentum = _extract_rule_option(config, kwargs, "outer_momentum", self.default_outer_momentum)
+        self.outer_momentum = float(
+            self.default_outer_momentum if raw_outer_momentum is None else raw_outer_momentum
+        )
         self.mix_alpha = float(_extract_rule_option(config, kwargs, "mix_alpha", 0.25))
         self.staleness_decay = str(_extract_rule_option(config, kwargs, "staleness_decay", "polynomial"))
         self.staleness_exponent = float(_extract_rule_option(config, kwargs, "staleness_exponent", 0.5))
@@ -1555,6 +1559,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
 
     name: str = "quorum_diloco"
     payload_kind: str = "delta"
+    default_outer_momentum: float = 0.0
 
     def __init__(self, *, config: Any = None, **kwargs: Any) -> None:
         super().__init__(config=config, **kwargs)
@@ -1637,11 +1642,14 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
         trimmed_indices: tuple[int, ...] = ()
         trimmed_workers: tuple[int, ...] = ()
         if self.quorum_aggregator == "trimmed_mean" and len(raw_batch) >= 3:
+            # Rank by raw pre-soft-clip, step-normalized L2 norm (matching SwarmSubmissionGuard)
+            # so a soft-clipped outlier never ranks below a smaller honest delta.
             sub_norms: list[float] = []
             for sub in raw_batch:
                 c_norms = compute_component_delta_norms(sub.payload, spec)
-                g_norm = math.sqrt(sum(v * v for v in c_norms.values())) * float(sub.soft_clip_scale)
-                sub_norms.append(g_norm)
+                raw_norm = math.sqrt(sum(v * v for v in c_norms.values()))
+                step_denom = math.sqrt(float(max(1, int(sub.local_steps))))
+                sub_norms.append(raw_norm / step_denom)
             drop_idx = max(range(len(raw_batch)), key=lambda idx: sub_norms[idx])
             trimmed_indices = (drop_idx,)
             trimmed_workers = (int(raw_batch[drop_idx].worker_id),)

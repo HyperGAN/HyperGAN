@@ -70,6 +70,17 @@ def registered_federated_merge_rule_names() -> frozenset[str]:
     return frozenset(_REGISTERED_MERGE_RULES)
 
 
+def default_outer_momentum(merge_rule: str) -> float:
+    """Return the default outer momentum for ``merge_rule``.
+
+    ``quorum_diloco`` defaults to ``0.0`` (Quorum Delta-SGD) so adversarial GAN
+    minimax saddle points do not overshoot when workers come and go; callers can
+    still opt into Nesterov momentum explicitly via ``outer_momentum``.
+    ``delayed_nesterov`` and other rules default to ``0.9``.
+    """
+    return 0.0 if merge_rule == "quorum_diloco" else 0.9
+
+
 @dataclass(frozen=True)
 class FederatedConfig:
     """Resolved configuration for hierarchical asynchronous federated training."""
@@ -87,7 +98,7 @@ class FederatedConfig:
     stop_on: str = "effective_steps"
     merge_rule: str = "delta_sgd"
     outer_lr: float = 0.5
-    outer_momentum: float = 0.9
+    outer_momentum: float | None = None
     mix_alpha: float = 0.25
     staleness_decay: str = "polynomial"
     staleness_exponent: float = 0.5
@@ -131,6 +142,10 @@ class FederatedConfig:
     tls_cert: str | None = None
     tls_key: str | None = None
     tls_pin: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.outer_momentum is None:
+            object.__setattr__(self, "outer_momentum", default_outer_momentum(self.merge_rule))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict representation of all fields."""
@@ -524,8 +539,12 @@ def validate_federated_table(raw: dict) -> dict:
     outer_lr = _check_float(
         raw.get("outer_lr", _DEFAULT.outer_lr), "federated.outer_lr", min_value=0.0, min_inclusive=False
     )
+    default_mu = default_outer_momentum(merge_rule)
+    raw_outer_momentum = raw.get("outer_momentum", default_mu)
+    if raw_outer_momentum is None:
+        raw_outer_momentum = default_mu
     outer_momentum = _check_float(
-        raw.get("outer_momentum", _DEFAULT.outer_momentum),
+        raw_outer_momentum,
         "federated.outer_momentum",
         min_value=0.0,
         min_inclusive=True,
@@ -830,7 +849,16 @@ def resolve_federated_config(
             f"federated configuration must be a dict, FederatedConfig, or None, got {type(raw).__name__}"
         )
 
+    prev_merge_rule = merged.get("merge_rule")
     merged.update(effective_overrides)
+    if (
+        "merge_rule" in effective_overrides
+        and "outer_momentum" not in effective_overrides
+        and prev_merge_rule is not None
+        and effective_overrides["merge_rule"] != prev_merge_rule
+        and merged.get("outer_momentum") == default_outer_momentum(str(prev_merge_rule))
+    ):
+        merged.pop("outer_momentum", None)
     validated = validate_federated_table(merged)
 
     role = validated["role"]
@@ -937,6 +965,7 @@ __all__ = [
     "DEFAULT_LOCAL_BIND",
     "DEFAULT_TOKEN_ENV",
     "FederatedConfig",
+    "default_outer_momentum",
     "validate_federated_table",
     "resolve_federated_config",
     "sanitize_saved_federated_config",

@@ -136,6 +136,40 @@ def test_federated_config_defaults_frozen_and_dict_views():
     assert numerical["sync_every_steps"] == 100
 
 
+def test_quorum_diloco_outer_momentum_defaults_zero_and_respects_override():
+    # Direct dataclass defaults
+    assert FederatedConfig(merge_rule="quorum_diloco").outer_momentum == 0.0
+    assert FederatedConfig(merge_rule="delayed_nesterov").outer_momentum == 0.9
+    assert FederatedConfig(merge_rule="delta_sgd").outer_momentum == 0.9
+    assert FederatedConfig(merge_rule="quorum_diloco", outer_momentum=0.9).outer_momentum == 0.9
+    assert FederatedConfig(merge_rule="quorum_diloco", outer_momentum=0.3).outer_momentum == 0.3
+
+    # validate_federated_table / resolve_federated_config defaults
+    assert validate_federated_table({"merge_rule": "quorum_diloco"})["outer_momentum"] == 0.0
+    assert validate_federated_table({"merge_rule": "delayed_nesterov"})["outer_momentum"] == 0.9
+    assert validate_federated_table({"merge_rule": "quorum_diloco", "outer_momentum": 0.9})["outer_momentum"] == 0.9
+
+    cfg_qd = resolve_federated_config({"role": "master", "merge_rule": "quorum_diloco"})
+    assert cfg_qd is not None and cfg_qd.outer_momentum == 0.0
+
+    cfg_qd_opt = resolve_federated_config({"role": "master", "merge_rule": "quorum_diloco", "outer_momentum": 0.9})
+    assert cfg_qd_opt is not None and cfg_qd_opt.outer_momentum == 0.9
+
+    cfg_dn = resolve_federated_config({"role": "master", "merge_rule": "delayed_nesterov"})
+    assert cfg_dn is not None and cfg_dn.outer_momentum == 0.9
+
+    # Switching from saved delta_sgd (default outer_momentum=0.9) to quorum_diloco on resume re-defaults to 0.0
+    saved_delta_sgd = {"role": "master", "merge_rule": "delta_sgd", "outer_momentum": 0.9}
+    switched = resolve_federated_config(saved_delta_sgd, cli_overrides={"merge_rule": "quorum_diloco"})
+    assert switched is not None and switched.outer_momentum == 0.0
+
+    # Explicit CLI override still wins when switching merge rules
+    switched_explicit = resolve_federated_config(
+        saved_delta_sgd, cli_overrides={"merge_rule": "quorum_diloco", "outer_momentum": 0.9}
+    )
+    assert switched_explicit is not None and switched_explicit.outer_momentum == 0.9
+
+
 # ==============================================================================
 # validate_federated_table
 # ==============================================================================

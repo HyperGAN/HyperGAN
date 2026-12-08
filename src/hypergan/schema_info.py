@@ -658,7 +658,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "outer_momentum": {
                     "type": "number",
-                    "description": "Outer momentum factor in [0.0, 1.0) for delayed_nesterov / quorum_diloco merges.",
+                    "description": "Outer momentum factor in [0.0, 1.0) for delayed_nesterov (default: 0.9) and quorum_diloco (default: 0.0 for GAN minimax saddle-point stability; set explicitly to enable Nesterov momentum).",
                     "default": _FED_DEFAULTS.outer_momentum,
                 },
                 "mix_alpha": {

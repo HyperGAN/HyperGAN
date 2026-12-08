@@ -2210,5 +2210,70 @@ def test_preemption_fast_flush_omits_optimizers_and_merges_cleanly() -> None:
             probe.update()
 
 
+def test_quorum_diloco_default_outer_momentum_and_trimmed_mean_raw_step_norm_ranking() -> None:
+    """Verify quorum_diloco defaults to outer_momentum=0.0 and trimmed_mean ranks by raw pre-clip step-normalized norm."""
+    # 1. Default outer_momentum: 0.0 for quorum_diloco (GAN minimax safety), 0.9 for delayed_nesterov.
+    assert QuorumDiLoCoMergeRule().outer_momentum == 0.0
+    assert create_federated_merge_rule("quorum_diloco").outer_momentum == 0.0
+    assert QuorumDiLoCoMergeRule(outer_momentum=0.9).outer_momentum == 0.9
+    assert DelayedNesterovMergeRule().outer_momentum == 0.9
+    assert create_federated_merge_rule("delayed_nesterov").outer_momentum == 0.9
+
+    # 2. Seam #6a (soft-clipped poisoner vs unclipped honest island, equal local_steps):
+    # Poisoner has raw delta magnitude 0.72 and soft_clip_scale=0.5 (post-clip 0.36 < honest 0.61).
+    # trimmed_mean MUST rank by raw pre-clip step-normalized norm and drop the poisoner (worker 3)!
+    spec, base, master, _, _, _, _ = _build_prior_participation_fixture()
+
+    def _scaled_delta(scale: float) -> TrainableDelta:
+        w = base.clone()
+        for k in base.params:
+            if k != "prior.z":
+                w.params[k] = base.params[k] + scale
+        return compute_delta(w, base, spec)
+
+    d_small = _scaled_delta(0.15)
+    d_honest_big = _scaled_delta(0.61)
+    d_poison = _scaled_delta(0.72)
+
+    rule = QuorumDiLoCoMergeRule(
+        quorum=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        quorum_aggregator="trimmed_mean",
+    )
+    assert rule.outer_momentum == 0.0
+    assert rule.merge(master, WorkerSubmission(1, 0, 10, "delta", d_small, soft_clip_scale=1.0), spec, master_version=0).new_state is None
+    assert rule.merge(master, WorkerSubmission(2, 0, 10, "delta", d_honest_big, soft_clip_scale=1.0), spec, master_version=0).new_state is None
+    out = rule.merge(master, WorkerSubmission(3, 0, 10, "delta", d_poison, soft_clip_scale=0.5), spec, master_version=0)
+    assert out.accepted and out.new_state is not None
+    assert out.trimmed_indices == (2,)
+    assert out.trimmed_workers == (3,)
+    assert out.merged_workers == (1, 2)
+
+    # 3. Seam #6a (heterogeneous local_steps):
+    # Fast 4-GPU honest island ran 100 steps (raw=0.61 -> step_norm=0.061),
+    # medium honest island ran 25 steps (raw=0.30 -> step_norm=0.060),
+    # short-round soft-clipped poisoner ran 10 steps (raw=0.55, soft_clip=0.3 -> step_norm=0.174).
+    # trimmed_mean MUST drop the short-round poisoner (worker 9), NOT the honest 100-step island!
+    d_fast_honest = _scaled_delta(0.61)
+    d_med_honest = _scaled_delta(0.30)
+    d_short_poison = _scaled_delta(0.55)
+
+    rule_het = QuorumDiLoCoMergeRule(
+        quorum=3,
+        outer_lr=1.0,
+        staleness_decay="constant",
+        quorum_aggregator="trimmed_mean",
+    )
+    assert rule_het.merge(master, WorkerSubmission(7, 0, 100, "delta", d_fast_honest, soft_clip_scale=1.0), spec, master_version=0).new_state is None
+    assert rule_het.merge(master, WorkerSubmission(8, 0, 25, "delta", d_med_honest, soft_clip_scale=1.0), spec, master_version=0).new_state is None
+    out_het = rule_het.merge(master, WorkerSubmission(9, 0, 10, "delta", d_short_poison, soft_clip_scale=0.3), spec, master_version=0)
+    assert out_het.accepted and out_het.new_state is not None
+    assert out_het.trimmed_indices == (2,)
+    assert out_het.trimmed_workers == (9,)
+    assert out_het.merged_workers == (7, 8)
+
+
+
 
 

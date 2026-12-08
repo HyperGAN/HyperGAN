@@ -729,8 +729,9 @@ class FederatedMasterExecution:
                 p_delta_norm = float(outcome.delta_norm)
             w_rec = workers_map.get(pending.worker_id)
             if idx in trimmed_idx_set:
-                # Trimmed outlier: do NOT feed into guard MAD baseline or clear strikes,
-                # and do NOT consume an entry from outcome.staleness_values.
+                # Trimmed outlier: statistical batch trim, NOT a Byzantine guard strike.
+                # Do NOT feed into guard MAD baseline, clear strikes, or increment
+                # consecutive_rejections, and do NOT consume an entry from outcome.staleness_values.
                 tau_trimmed = max(0, (self._master_version - 1) - int(pending.base_version))
                 self._syncs_rejected += 1
                 self._coordinator.record_worker_sync_metrics(
@@ -738,6 +739,7 @@ class FederatedMasterExecution:
                     staleness=tau_trimmed,
                     delta_norm=p_delta_norm,
                     rejected=True,
+                    count_strike=False,
                 )
                 self._record_swarm_event(
                     "sync_rejected",

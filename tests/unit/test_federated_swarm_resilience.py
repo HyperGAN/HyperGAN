@@ -2173,3 +2173,143 @@ def test_join_federated_swarm_replicated_cpu_gloo_parameter_average(tmp_path: Pa
     finally:
         master.shutdown()
 
+
+def test_register_once_honors_cfg_connect_timeout_above_one_second(tmp_path: Path, monkeypatch) -> None:
+    """Seam #3: _register_once must pass cfg.connect_timeout (bounded by remaining budget),
+    never clamping probe_client's TLS handshake timeout to a hardcoded 1.0s."""
+    import hypergan.federated.worker as worker_mod
+
+    cfg = _make_fast_mlp_config(steps=200, batch_size=8, seed=131)
+    master_dir = tmp_path / "master-reg-timeout"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="reg-timeout-tok",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    seen_timeouts: list[float] = []
+    real_client_cls = worker_mod.FederatedClient
+
+    def _recording_client(*args, **kwargs):
+        if "connect_timeout" in kwargs:
+            seen_timeouts.append(float(kwargs["connect_timeout"]))
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "FederatedClient", _recording_client)
+    try:
+        master.start()
+        assert master.coordinator is not None
+        runner = FederatedWorkerRunner(
+            cfg,
+            tmp_path / "worker-reg-timeout",
+            federated_config={
+                "role": "worker",
+                "master": master.coordinator.uri,
+                "token": "reg-timeout-tok",
+                "connect_timeout": 12.5,
+                "sync_every_steps": 2,
+            },
+            stop_after_steps=2,
+            quiet=True,
+        )
+        done = threading.Event()
+        receipts: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
+
+        def _run_w() -> None:
+            try:
+                receipts.append(runner.run())
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        wt = threading.Thread(target=_run_w, daemon=True)
+        wt.start()
+        deadline = time.monotonic() + 15.0
+        while not done.is_set() and time.monotonic() < deadline:
+            master.update()
+            time.sleep(0.01)
+        wt.join(timeout=5.0)
+        assert done.is_set() and not errors, f"Worker failed: {errors!r}"
+        assert receipts[0]["sync_count"] >= 1
+        # Both initial FederatedClient and _register_once probe_client must honor connect_timeout=12.5 (> 1.0s)!
+        assert len(seen_timeouts) >= 2
+        assert all(t > 5.0 and t <= 12.5 for t in seen_timeouts), f"Unexpected connect_timeouts: {seen_timeouts!r}"
+    finally:
+        master.shutdown()
+
+
+def test_join_federated_swarm_replicated_cpu_gloo_parameter_average_local_opt_sync(tmp_path: Path) -> None:
+    """Seam #4: 2-rank CPU Gloo parameter_average + opt_sync='local' stays bitwise-consistent
+    across multiple rounds even when sync_every_steps (3) does not divide island_sync_every (2)."""
+    cfg = _make_fast_mlp_config(steps=2000, batch_size=8, seed=137)
+    master_dir = tmp_path / "master-join-pa-local-opt"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="pa-local-opt-tok",
+        warmup_steps=0,
+        sync_every_steps=3,
+        cooldown_steps=0,
+        sync_optimizer_state="local",
+        heartbeat_interval=0.2,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        join_done = threading.Event()
+        join_receipts: list[dict[str, Any]] = []
+        join_errors: list[BaseException] = []
+
+        def _run_gloo_join() -> None:
+            try:
+                join_receipts.append(
+                    join_federated_swarm(
+                        master.coordinator.uri,
+                        tmp_path / "worker-join-gloo-pa-local",
+                        token="pa-local-opt-tok",
+                        devices="cpu,cpu",
+                        strategy="parameter_average",
+                        island_sync_every=2,
+                        batch_size=8,
+                        label="gloo-pa-local-opt",
+                        stop_after_steps=6,
+                        quiet=True,
+                    )
+                )
+            except BaseException as exc:
+                join_errors.append(exc)
+            finally:
+                join_done.set()
+
+        jt = threading.Thread(target=_run_gloo_join, daemon=True)
+        jt.start()
+
+        deadline = time.monotonic() + 60.0
+        while not join_done.is_set() and time.monotonic() < deadline:
+            if master.coordinator.queue_depth > 0 or master.coordinator.consume_snapshot_refresh_request():
+                master.update()
+            else:
+                time.sleep(0.02)
+        jt.join(timeout=5.0)
+
+        assert join_done.is_set()
+        assert not join_errors, f"join_federated_swarm (parameter_average + opt_sync=local) failed: {join_errors[0]!r}"
+        receipt = join_receipts[0]
+        assert receipt["exit_reason"] == "stop_after_steps"
+        assert receipt["total_local_steps"] == 6
+        assert receipt["sync_count"] >= 2
+        assert master._master_version >= 2
+    finally:
+        master.shutdown()
+
+

@@ -2126,6 +2126,7 @@ class FederatedCoordinatorServer:
         staleness: int | float | None = None,
         delta_norm: float | None = None,
         rejected: bool = False,
+        count_strike: bool = True,
         local_steps_per_second: float | None = None,
     ) -> None:
         """Record per-worker staleness, delta norm, rejection, or throughput telemetry."""
@@ -2142,7 +2143,8 @@ class FederatedCoordinatorServer:
                 rec.local_steps_per_second = float(local_steps_per_second)
             if rejected:
                 rec.syncs_rejected += 1
-                rec.consecutive_rejections += 1
+                if count_strike:
+                    rec.consecutive_rejections += 1
             else:
                 rec.consecutive_rejections = 0
 

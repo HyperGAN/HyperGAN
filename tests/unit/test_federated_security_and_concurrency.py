@@ -27,7 +27,11 @@ from hypergan.config import config_values, load_config, resolve_config
 from hypergan.federated.config import FederatedConfig
 from hypergan.federated.guard import SwarmSubmissionGuard
 from hypergan.federated.master import FederatedMasterExecution
-from hypergan.federated.merge import QuorumDiLoCoMergeRule, WorkerSubmission
+from hypergan.federated.merge import (
+    QuorumDiLoCoMergeRule,
+    WorkerSubmission,
+    compute_component_delta_norms,
+)
 from hypergan.federated.state import (
     _CONTROLLER_MASTER_ONLY_KEYS,
     TrainableDelta,
@@ -597,6 +601,7 @@ def test_trimmed_mean_preserves_guard_baseline_strikes_and_staleness_attribution
         assert master.coordinator.workers[w3.worker_id].last_staleness == 0
         assert master.coordinator.workers[w1.worker_id].total_local_steps == 0
         assert master.coordinator.workers[w1.worker_id].syncs_rejected == 1
+        assert master.coordinator.workers[w1.worker_id].consecutive_rejections == 0
         assert master.coordinator.workers[w2.worker_id].total_local_steps == 2
         assert master.coordinator.workers[w2.worker_id].syncs_rejected == 0
         assert master.coordinator.workers[w3.worker_id].total_local_steps == 2
@@ -757,3 +762,124 @@ def test_moments_only_preserves_unified_v17_equil_controller_state() -> None:
     assert merged["unified_v17_equil"]["ema_func_gain"] == 0.42
     assert merged["unified_v17_equil"]["thermal_scale"] == 1.25
     assert torch.equal(merged["unified_v17_equil"]["state_tensor"], torch.tensor([3.0]))
+
+
+def test_trimmed_mean_does_not_increment_honest_worker_strikes_and_blocks_soft_clip_bypass(tmp_path: Path) -> None:
+    """Seam #6a + #7: trimmed_mean never increments consecutive_rejections on honest workers,
+    and still trims a soft-clipped poisoner rather than a smaller unclipped honest delta."""
+    cfg = _base_mlp_config(steps=100, batch_size=8, seed=29)
+    master_dir = tmp_path / "master-trimmed-strikes"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        merge_rule="quorum_diloco",
+        quorum=3,
+        quorum_aggregator="trimmed_mean",
+        quorum_grace_seconds=5.0,
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        outlier_mad_sigma=10.0,  # high hard threshold so attacker is soft-clipped, not stage-2 rejected
+        outlier_soft_sigma=2.0,  # soft-clip attacker before quorum_diloco
+        worker_strike_limit=2,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+        client = FederatedClient(master.coordinator.uri, connect_timeout=5.0, sync_timeout=10.0)
+        workers = [
+            client.register(
+                master._info["config_sha256"],
+                master._info["frozen_sha256"],
+                model_contract_sha256=master._info["model_contract_sha256"],
+                data_contract_sha256=master._info["data_contract_sha256"],
+            )
+            for _ in range(3)
+        ]
+        w_honest1, w_honest2, w_attacker = workers
+
+        # Seed guard rolling baseline around raw_norm ~ 1.0 (local_steps=2 -> step_norm ~ 0.707)
+        # with realistic spread so honest2 (raw=1.6) is unclipped while attacker (raw=3.5) is soft-clipped.
+        for val in (0.85, 0.95, 1.0, 1.05, 1.15, 0.90, 1.10, 1.0):
+            master.guard.record_accepted({"generator": val * 0.7, "critic": val * 0.7}, local_steps=2, worker_id=w_honest1.worker_id)
+
+        state_snap = master.island.extract_trainable_state(include_optimizer=False)
+        total_elems = sum(int(t.numel()) for t in state_snap.params.values())
+
+        def _make_uniform_delta(magnitude: float) -> dict[str, Any]:
+            val = float(magnitude) / (total_elems ** 0.5)
+            d = TrainableDelta(
+                delta_params={k: torch.full_like(v, val) for k, v in state_snap.params.items()},
+            )
+            return d.to_wire_dict()
+
+        # Round 1: Verify attacker (local_steps=2, raw=3.5 -> soft-clipped to ~1.63 < honest2's 2.1!)
+        # is STILL trimmed instead of honest2 (local_steps=4, raw=2.1, unclipped)!
+        def _run_batch(specs: tuple[tuple[float, int], ...], tag: str) -> dict[int, Any]:
+            replies: dict[int, Any] = {}
+            errors: list[BaseException] = []
+
+            def _submit(reg_obj, mag: float, lsteps: int, sid: str) -> None:
+                try:
+                    replies[reg_obj.worker_id] = client.sync(
+                        reg_obj.worker_id,
+                        base_version=master._master_version,
+                        local_steps=lsteps,
+                        payload_kind="delta",
+                        payload=_make_uniform_delta(mag),
+                        sync_id=sid,
+                        session_id=reg_obj.session_id,
+                        coordinator_epoch=reg_obj.coordinator_epoch,
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_submit, args=(w, m, ls, f"{tag}-{i}"), daemon=True)
+                for i, (w, (m, ls)) in enumerate(zip(workers, specs))
+            ]
+            for t in threads:
+                t.start()
+                time.sleep(0.02)
+            deadline = time.monotonic() + 10.0
+            while any(t.is_alive() for t in threads) and time.monotonic() < deadline:
+                master.update()
+                time.sleep(0.01)
+            for t in threads:
+                t.join(timeout=3.0)
+            assert not errors, f"Sync errors: {errors!r}"
+            return replies
+
+        # Check guard actually soft-clips attacker (3.5, L=2) below honest2 (2.1, L=4) while leaving honest2 unclipped:
+        snap_specs = master.island.state_spec
+        c_att = compute_component_delta_norms(TrainableDelta.from_wire_dict(_make_uniform_delta(3.5)), snap_specs)
+        c_hon = compute_component_delta_norms(TrainableDelta.from_wire_dict(_make_uniform_delta(2.1)), snap_specs)
+        dec_att = master.guard.check_delta_norms(w_attacker.worker_id, c_att, local_steps=2)
+        dec_hon = master.guard.check_delta_norms(w_honest2.worker_id, c_hon, local_steps=4)
+        assert dec_att.action == "clip" and 3.5 * dec_att.clip_scale < 2.1
+        assert dec_hon.action == "accept" and dec_hon.clip_scale == 1.0
+
+        r1 = _run_batch(((1.0, 2), (2.1, 4), (3.5, 2)), "r1")
+        assert r1[w_attacker.worker_id].merge_status == "rejected:trimmed_mean"
+        assert r1[w_honest1.worker_id].merge_status == "merged"
+        assert r1[w_honest2.worker_id].merge_status == "merged"
+
+        # Seam #7: Even if an honest worker is trimmed across 3 consecutive batches (> worker_strike_limit=2),
+        # syncs_rejected increments for telemetry, but consecutive_rejections stays 0 and worker is NOT quarantined!
+        for rnd in range(3):
+            rr = _run_batch(((0.9, 2), (1.4, 2), (1.0, 2)), f"honest-trim-{rnd}")
+            assert rr[w_honest2.worker_id].merge_status == "rejected:trimmed_mean"
+
+        w2_rec = master.coordinator.workers[w_honest2.worker_id]
+        assert w2_rec.syncs_rejected == 3
+        assert w2_rec.consecutive_rejections == 0
+        assert w2_rec.active is True
+        assert w2_rec.state != "quarantined"
+        assert w2_rec.disconnect_reason is None
+        assert master.guard.worker_state(w_honest2.worker_id)["consecutive_rejections"] == 0
+        assert master.guard.is_quarantined(w_honest2.worker_id) is False
+    finally:
+        master.shutdown()
+

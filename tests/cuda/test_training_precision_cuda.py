@@ -569,9 +569,9 @@ def test_bf16_detached_real_score_preserves_axiom_transport_capture():
     assert len(transport_32) == 2, f"expected 2 32x32 AxiomTransportLoss calls, got {len(transport_32)}"
 
 
-@pytest.mark.parametrize("preset", ["particlegan:unified_v17", "particlegan:unified_v18"])
+@pytest.mark.parametrize("preset", ["particlegan:unified_v17", "particlegan:unified_v18", "particlegan:unified_v19"])
 def test_unified_v17_bf16_attention_uses_exact_fwad_fp32_readout_and_scalar_geometries(preset):
-    """Verify HyperGAN wires unified_v17/v18 scalar geometries, FP32 readout guard, ETC, and exact fwAD on SpatialAttention."""
+    """Verify HyperGAN wires unified_v17/v18/v19 scalar geometries, FP32 readout guard, ETC, Law 5, and exact fwAD on SpatialAttention."""
     import importlib
 
     suffix = preset.split(":", 1)[1]
@@ -669,12 +669,24 @@ out = linear(h, 1, name="d_score")
 
     reg._eval_fwad_debiased_sq = _spy_fwad
     reg._eval_secant_debiased_sq = _spy_secant
+    bw_calls = 0
+    if suffix == "unified_v19":
+        orig_bw = trainer.opt_g.backward_with_protected
+
+        def _spy_bw(loss_gan, aux_loss=None):
+            nonlocal bw_calls
+            bw_calls += 1
+            return orig_bw(loss_gan, aux_loss)
+
+        trainer.opt_g.backward_with_protected = _spy_bw
     phase_before = float(getattr(trainer.opt_d.record, "etc_phase", 0.0))
     for _ in range(3):
         row, _ = trainer.update()
         assert all(math.isfinite(row[k]) for k in ("d_loss", "g_loss", "gradient_penalty"))
     assert fwad_calls > 0 and secant_calls == 0
     assert not getattr(reg, "_fwad_unsupported", set())
-    if suffix == "unified_v18":
+    if suffix in ("unified_v18", "unified_v19"):
         assert float(trainer.opt_d.record.etc_phase) != phase_before
         assert trainer.opt_d.record._etc_active is False
+    if suffix == "unified_v19":
+        assert bw_calls == 3

@@ -320,7 +320,10 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
     if phase_name == "critic":
         candidate_rec = getattr(term.gan, "record", None)
         if candidate_rec is None:
-            candidate_rec = getattr(term.module, "_unified_v18_record", None)
+            candidate_rec = (
+                getattr(term.module, "_unified_v19_record", None)
+                or getattr(term.module, "_unified_v18_record", None)
+            )
         if candidate_rec is not None and hasattr(candidate_rec, "prepare_step_etc"):
             rec_etc = candidate_rec
             rec_etc.prepare_step_etc(real)
@@ -420,7 +423,7 @@ def _uses_simplicial_manifold_loss(recipe, real, *, prior, is_discrete_prior, co
         if explicit_cap is not None and per_sample > int(explicit_cap):
             return False
         formulation = getattr(recipe, "effective_critic_formulation", None)
-        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "axiom") and per_sample > 1024:
+        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "unified_v19", "axiom") and per_sample > 1024:
             return False
         if (
             formulation in ("unified", "unified_v4", "r4_autograd_critic", "cond_fiber")
@@ -640,7 +643,7 @@ class _PullbackTrainerAdapter:
 
 
 def _select_pullback_kind(trainer, program, real, latent, ids):
-    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
+    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
     if len(program.adversarial_terms) != 1 or program.objectives:
         return None
     term = program.adversarial_terms[0]
@@ -663,12 +666,21 @@ def _select_pullback_kind(trainer, program, real, latent, ids):
     if float(getattr(recipe, "t1_pullback_weight", 0.0) or 0.0) <= 0.0:
         return None
     reg_kind = getattr(recipe, "prior_regularizer", None)
-    if reg_kind not in ("axiom", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
+    if reg_kind not in ("axiom", "unified_v19", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
         return None
     adapter = _PullbackTrainerAdapter(trainer, term)
     if reg_kind == "axiom":
         from particlegan._axiom.prior import should_use_axiom_pullback
         return "axiom" if should_use_axiom_pullback(adapter, real) else None
+    if reg_kind == "unified_v19":
+        from particlegan._unified_v19 import should_use_unified_v19_pullback
+        from particlegan._unified_v19.obs_metric import extract_masked_observation
+        return (
+            "unified_v19"
+            if should_use_unified_v19_pullback(adapter, real, latent, ids)
+            and extract_masked_observation(real)[0] is None
+            else None
+        )
     if reg_kind == "unified_v18":
         from particlegan._unified_v18 import should_use_unified_v18_pullback
         from particlegan._unified_v18.obs_metric import extract_masked_observation
@@ -732,6 +744,9 @@ def _run_pullback_generator_step(
         if rec_d is not None and hasattr(rec_d, "_simplicial_step"):
             rec_d._simplicial_step = False
         step_fn = axiom_pullback_step
+    elif kind == "unified_v19":
+        from particlegan._unified_v19 import unified_v19_pullback_step
+        step_fn = unified_v19_pullback_step
     elif kind == "unified_v18":
         from particlegan._unified_v18 import unified_v18_pullback_step
         step_fn = unified_v18_pullback_step
@@ -788,6 +803,35 @@ def _generator_tail(trainer, program, context, ids, fake):
             raise ValueError("Each objective must return one scalar tensor")
         objective_losses.append(objective.weight * value)
     return prior_loss, objective_losses
+
+
+def _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, simplex_loss, objective_losses):
+    """Run Law 5 single-backward ``backward_with_protected`` when eligible, else ``constraint_geometry_backward``."""
+    from particlegan.optim.constraint_geometry import constraint_geometry_backward
+
+    recipe = getattr(trainer, "recipe", None)
+    use_single_bw = (
+        getattr(recipe, "optimizer_family", None) in ("axiom", "axiom_v7", "wfr_core", "unified_v19_equil")
+        and getattr(recipe, "constraint_geometry_mode", None) == "direction_blend"
+        and callable(getattr(trainer.opt_g, "backward_with_protected", None))
+        and not objective_losses
+        and not bool(getattr(trainer.prior, "has_regularization", False))
+        and not float(getattr(recipe, "kinetic_transport_weight", 0.0) or 0.0)
+        and not float(getattr(recipe, "kinetic_transport_local_weight", 0.0) or 0.0)
+        and isinstance(g_adversarial_weighted, torch.Tensor)
+        and g_adversarial_weighted.ndim == 0
+        and g_adversarial_weighted.requires_grad
+    )
+    if use_single_bw:
+        aux_terms = [
+            term_loss
+            for term_loss in (prior_loss, simplex_loss)
+            if isinstance(term_loss, torch.Tensor) and term_loss.ndim == 0 and term_loss.requires_grad
+        ]
+        aux_loss = _sum_tensors(aux_terms) if aux_terms else None
+        trainer.opt_g.backward_with_protected(g_adversarial_weighted, aux_loss)
+        return
+    constraint_geometry_backward(g_loss, trainer.opt_g, (g_adversarial_weighted,))
 
 
 def run_native_program(trainer, batch, latent_draw, generator_batch, generator_latent_draw):
@@ -1028,11 +1072,10 @@ def run_native_program(trainer, batch, latent_draw, generator_batch, generator_l
                 g_loss = g_adversarial_weighted + prior_loss + sum(objective_losses)
                 if simplex_loss is not None:
                     g_loss = g_loss + simplex_loss
-                from particlegan.optim.constraint_geometry import constraint_geometry_backward
                 set_rows = getattr(trainer.opt_g, 'set_sampled_rows', None)
                 if set_rows is not None and ids is not None and program.prior_parameters:
                     set_rows(trainer.prior.z, ids)
-                constraint_geometry_backward(g_loss, trainer.opt_g, (g_adversarial_weighted,))
+                _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, simplex_loss, objective_losses)
                 trainer._refuse_nonfinite(g_loss, "Nonfinite generator loss; run stopped",
                                           [("Nonfinite generator/auxiliary gradient; run stopped", gen_checked),
                                            ("Nonfinite prior gradient; run stopped", prior_checked)])

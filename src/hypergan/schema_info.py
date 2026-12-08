@@ -49,7 +49,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
         "defaults": {
             "type": "string",
             "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
-            "choices": ["particlegan", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
+            "choices": ["particlegan", "particlegan:unified_v19", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
             "default": "hypergan",
         },
         "extends": {
@@ -696,7 +696,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "sync_optimizer_state": {
                     "type": "string",
-                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v18 feedback controllers strictly Master-owned.",
+                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v19/unified_v18 feedback controllers strictly Master-owned.",
                     "choices": list(OPT_SYNC_MODES),
                     "default": _FED_DEFAULTS.sync_optimizer_state,
                 },

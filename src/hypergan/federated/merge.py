@@ -143,6 +143,10 @@ def _check_nested_finite(obj: Any, path: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _is_running_var_key(key: str) -> bool:
+    return key == "running_var" or key.endswith(".running_var")
+
+
 def validate_payload_finite(
     payload: TrainableDelta | TrainableState,
     spec: FederatedStateSpec | None = None,
@@ -181,6 +185,19 @@ def validate_payload_finite(
         ok, msg = _check_nested_finite(getattr(payload, attr, None), attr)
         if not ok:
             return False, msg
+
+    bufs = getattr(payload, "buffers", None)
+    if isinstance(bufs, Mapping):
+        for k, v in bufs.items():
+            if (
+                isinstance(k, str)
+                and _is_running_var_key(k)
+                and isinstance(v, torch.Tensor)
+                and v.is_floating_point()
+                and v.numel() > 0
+                and bool((v < 0).any())
+            ):
+                return False, f"negative running_var buffer at buffers.{k}"
     return True, ""
 
 
@@ -516,6 +533,8 @@ def _merge_buffers(
             continue
         work_dtype = torch.float64 if m_cpu.dtype == torch.float64 else torch.float32
         blended = (1.0 - alpha_f) * m_cpu.to(dtype=work_dtype) + alpha_f * w_cpu.to(dtype=work_dtype)
+        if _is_running_var_key(k):
+            blended.clamp_min_(0.0)
         out[k] = blended.to(dtype=m_cpu.dtype).contiguous()
     return out
 
@@ -2070,11 +2089,14 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
                 assert isinstance(sub.payload, TrainableDelta)
                 if k in sub.payload.buffers:
                     wb = sub.payload.buffers[k].detach().to(device="cpu")
-                    if wb.shape == m_cpu.shape and wb.dtype == m_cpu.dtype:
+                    if wb.shape == m_cpu.shape and wb.is_floating_point():
                         b_acc.add_(wb.to(dtype=work_dtype), alpha=float(w_norm))
                         b_w += float(w_norm)
             if b_w > 0.0:
-                batch_buffers[k] = (b_acc / b_w).to(dtype=m_cpu.dtype)
+                mean_buf = b_acc / b_w
+                if _is_running_var_key(k):
+                    mean_buf.clamp_min_(0.0)
+                batch_buffers[k] = mean_buf.to(dtype=m_cpu.dtype)
         new_buffers = _merge_buffers(master_state.buffers, batch_buffers, state_alpha)
 
         # Weighted mean EMA params across quorum batch (if ema_mode == "merge").

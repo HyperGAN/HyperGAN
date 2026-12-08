@@ -900,22 +900,37 @@ class FederatedMasterExecution:
         assert outcome.new_state is not None
         assert self._coordinator is not None
         cfg = self._federated_config
+        credited_steps = (
+            int(outcome.batch_normalized_steps)
+            if int(outcome.batch_normalized_steps) > 0
+            else int(outcome.merged_steps)
+        )
+        # In ema_mode="master", advance Master's ema_graph / ema_prior by the
+        # effective multi-step decay (ema ** credited_steps) and align their
+        # mutable BN buffers with the newly merged weights so ema_graph never
+        # lags behind or mismatches trainer.graph's BatchNorm statistics.
+        ema_update_decay: float | None = None
+        if cfg.ema_mode == "master" and credited_steps > 0:
+            raw_ema = (self.config.get("training") or {}).get("ema") if isinstance(self.config, Mapping) else None
+            if (
+                isinstance(raw_ema, (int, float))
+                and not isinstance(raw_ema, bool)
+                and math.isfinite(float(raw_ema))
+            ):
+                base_decay = max(0.0, min(1.0, float(raw_ema)))
+                ema_update_decay = float(base_decay ** credited_steps)
         self._island.apply_trainable_state(
             outcome.new_state,
             sync_step=None,
             sync_optimizer_mode=cfg.sync_optimizer_state,
             apply_ema=(cfg.ema_mode == "merge"),
+            ema_update_decay=ema_update_decay,
         )
         # Reset baseline anchor after applying a worker merge so Master's baseline diff
         # measures only Master's own local gradient steps.
         self._baseline_prev_params = None
 
         self._master_version += 1
-        credited_steps = (
-            int(outcome.batch_normalized_steps)
-            if int(outcome.batch_normalized_steps) > 0
-            else int(outcome.merged_steps)
-        )
         trimmed_idx_set = set(outcome.trimmed_indices)
         cosine_rej_set = set(outcome.cosine_rejected_indices)
         cosine_strike_set = set(outcome.cosine_strike_indices)

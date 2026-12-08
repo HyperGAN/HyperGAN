@@ -180,6 +180,7 @@ def serialize_state_spec(spec: FederatedStateSpec) -> dict[str, Any]:
         "optimizer_prior_param_ids": {str(k): sorted(v) for k, v in spec.optimizer_prior_param_ids.items()},
         "param_shapes": {k: list(v) for k, v in spec.param_shapes.items()},
         "param_dtypes": {k: str(v).removeprefix("torch.") for k, v in spec.param_dtypes.items()},
+        "norm_param_keys": sorted(spec.norm_param_keys),
     }
 
 
@@ -217,6 +218,7 @@ def deserialize_state_spec(data: Mapping[str, Any]) -> FederatedStateSpec:
             for k, shape in (data.get("param_shapes") or {}).items()
         },
         param_dtypes=param_dtypes,
+        norm_param_keys={str(k) for k in data.get("norm_param_keys") or ()},
     )
 
 
@@ -592,6 +594,7 @@ def apply_replicated_broadcast_state(
     sync_step: int | None = None,
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
+    ema_update_decay: float | None = None,
 ) -> None:
     """Apply ``loaded_state`` (optionally reverse-merged against ``snap_state``) on rank 0 and broadcast bit-identically across all island ranks."""
     import torch.distributed as dist
@@ -623,6 +626,7 @@ def apply_replicated_broadcast_state(
                     sync_step=sync_step,
                     sync_optimizer_mode=sync_optimizer_mode,
                     apply_ema=apply_ema,
+                    ema_update_decay=ema_update_decay,
                 )
 
     # Validate & apply on rank 0 inside a fenced phase BEFORE entering collectives so
@@ -648,7 +652,7 @@ def apply_replicated_broadcast_state(
             buf = root_buffers[root][key]
             _broadcast_tensor_inplace(buf, rank=rank, src=0)
 
-        if apply_ema:
+        if apply_ema or ema_update_decay is not None:
             ema_roots = {
                 "graph": getattr(trainer, "ema_graph", None),
                 "prior": getattr(trainer, "ema_prior", None),
@@ -742,6 +746,7 @@ class IslandBackend(Protocol):
         sync_step: int | None = None,
         sync_optimizer_mode: str = "merge",
         apply_ema: bool = False,
+        ema_update_decay: float | None = None,
     ) -> None: ...
 
     def apply_reverse_merge(
@@ -862,6 +867,7 @@ class SingleDeviceIsland:
         sync_step: int | None = None,
         sync_optimizer_mode: str = "merge",
         apply_ema: bool = False,
+        ema_update_decay: float | None = None,
     ) -> None:
         _apply_trainable_state(
             self.trainer,
@@ -870,6 +876,7 @@ class SingleDeviceIsland:
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
+            ema_update_decay=ema_update_decay,
         )
 
     def apply_reverse_merge(
@@ -1020,6 +1027,7 @@ class ReplicatedIsland:
         sync_step: int | None = None,
         sync_optimizer_mode: str = "merge",
         apply_ema: bool = False,
+        ema_update_decay: float | None = None,
     ) -> None:
         if self._direct_trainer is not None:
             if sync_optimizer_mode == "local" or not apply_ema:
@@ -1034,6 +1042,7 @@ class ReplicatedIsland:
                 sync_step=sync_step,
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
+                ema_update_decay=ema_update_decay,
             )
             return
         assert self._execution is not None
@@ -1042,6 +1051,7 @@ class ReplicatedIsland:
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
+            ema_update_decay=ema_update_decay,
         )
 
     def apply_reverse_merge(
@@ -1075,6 +1085,7 @@ class ReplicatedIsland:
         self._execution.fed_reverse_apply(
             master_state.to_wire_dict(),
             snap_state.params,
+            snap_buffers=snap_state.buffers,
             alpha=float(alpha),
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,

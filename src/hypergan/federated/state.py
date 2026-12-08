@@ -98,10 +98,13 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "log2_init",
 })
 
-# ParticleGAN unified_v18 scalar feedback controllers, step-record subtrees,
-# and distributional weights kept strictly Master-owned in ``moments_only`` mode
-# while Adam/preconditioner moment tensors and masked prior rows still blend.
+# ParticleGAN unified_v19 / unified_v18 scalar feedback controllers, prototype
+# quantizer atlases, step-record subtrees, and distributional weights kept
+# strictly Master-owned in ``moments_only`` mode while Adam/preconditioner
+# moment tensors and masked prior rows still blend.
 _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "unified_v19_equil",
+    "unified_v19",
     "unified_v18_equil",
     "unified_v18",
     "unified_v17_equil",
@@ -111,6 +114,8 @@ _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "_ema_func_gain",
     "g_func_gain",
     "_g_func_gain",
+    "critic_flip_gain",
+    "_critic_flip_gain",
     "last_step_gain",
     "ema_margin",
     "p_mem",
@@ -131,7 +136,14 @@ _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "_ema_flip_cos",
     "prev_flip_sketch",
     "constraint_geometry",
+    "proto_c",
+    "proto_var",
+    "proto_cov",
+    "push_cov",
     "proto_w",
+    "proto_hits",
+    "v_push",
+    "psi",
     "w_fake_ema",
     "chart_state",
     "atlas",
@@ -147,10 +159,12 @@ _FLOAT_RANGE_CLAMPS: dict[str, tuple[float, float]] = {
     "_ema_func_gain": (1e-6, 1.0),
     "g_func_gain": (1e-6, 1.0),
     "_g_func_gain": (1e-6, 1.0),
+    "critic_flip_gain": (1e-6, 1.0),
+    "_critic_flip_gain": (1e-6, 1.0),
     "step_scale": (1e-6, 1.0),
     "_step_scale": (1e-6, 1.0),
-    "ds_drop": (0.0, 1.0),
-    "_ds_drop": (0.0, 1.0),
+    "ds_drop": (1e-6, 1.0),
+    "_ds_drop": (1e-6, 1.0),
     "p_mem": (0.0, 1.0),
     "ema_flip_cos": (-1.0, 1.0),
     "_ema_flip_cos": (-1.0, 1.0),
@@ -220,6 +234,23 @@ _SIMPLEX_TENSOR_KEYS: frozenset[str] = frozenset({
     "proto_w",
     "w_fake_ema",
 })
+
+_SPD_COV_TENSOR_KEYS: frozenset[str] = frozenset({
+    "proto_cov",
+    "push_cov",
+})
+
+_NORM_MODULE_TYPES: tuple[type[nn.Module], ...] = tuple(
+    cls
+    for cls in (
+        nn.modules.batchnorm._BatchNorm,
+        nn.LayerNorm,
+        nn.GroupNorm,
+        nn.modules.instancenorm._InstanceNorm,
+        getattr(nn, "RMSNorm", None),
+    )
+    if isinstance(cls, type)
+)
 
 _QUANTIZER_KEYS: tuple[str, ...] = (
     "proto_c",
@@ -455,7 +486,93 @@ def _is_frozen_particle_prior(prior: nn.Module | None) -> bool:
 
 
 _WIRE_OPT_CAST_MIN_NUMEL: int = 64
-_PRESERVE_FP32_WIRE_KEYS: frozenset[str] = _POSITIVE_TENSOR_KEYS | _SIMPLEX_TENSOR_KEYS
+_PRESERVE_FP32_WIRE_KEYS: frozenset[str] = (
+    _POSITIVE_TENSOR_KEYS | _SIMPLEX_TENSOR_KEYS | _SPD_COV_TENSOR_KEYS
+)
+_FP32_WIRE_NORM_NAME_TOKENS: frozenset[str] = frozenset({
+    "bn",
+    "ln",
+    "gn",
+    "norm",
+    "batchnorm",
+    "layernorm",
+    "groupnorm",
+    "instancenorm",
+    "rmsnorm",
+})
+_FP32_WIRE_NORM_PREFIXES: tuple[str, ...] = ("bn", "ln", "gn", "norm")
+
+
+def _is_norm_param_key_name(key: str) -> bool:
+    parts = key.split(".")
+    if len(parts) < 2 or parts[-1] not in ("weight", "bias"):
+        return False
+    parent = parts[-2].lower()
+    if parent in _FP32_WIRE_NORM_NAME_TOKENS or parent == "in":
+        return True
+    for tok in parent.split("_"):
+        if not tok:
+            continue
+        if tok in _FP32_WIRE_NORM_NAME_TOKENS:
+            return True
+        for prefix in _FP32_WIRE_NORM_PREFIXES:
+            if tok.startswith(prefix) and tok[len(prefix) :].isdigit():
+                return True
+    return False
+
+
+def _collect_fp32_wire_param_keys(
+    params: Mapping[str, Any] | None,
+    buffers: Mapping[str, Any] | None,
+    *,
+    stats: Mapping[str, Any] | None = None,
+    spec: "FederatedStateSpec | None" = None,
+) -> set[str]:
+    """Identify normalization affine parameters (BN/LN/GN/IN/RMSNorm) to preserve in FP32 on the wire."""
+    keys: set[str] = set()
+    if spec is not None and spec.norm_param_keys:
+        keys.update(spec.norm_param_keys)
+    if isinstance(stats, Mapping):
+        raw_norm_keys = stats.get("norm_param_keys")
+        if isinstance(raw_norm_keys, (list, tuple, set, frozenset)):
+            keys.update(str(k) for k in raw_norm_keys)
+    if isinstance(buffers, Mapping):
+        for buf_k in buffers.keys():
+            if not isinstance(buf_k, str):
+                continue
+            if buf_k.endswith(".running_mean") or buf_k.endswith(".running_var"):
+                prefix = buf_k.rsplit(".", 1)[0]
+                keys.add(f"{prefix}.weight")
+                keys.add(f"{prefix}.bias")
+    if isinstance(params, Mapping):
+        for k, v in params.items():
+            if (
+                isinstance(k, str)
+                and isinstance(v, torch.Tensor)
+                and v.is_floating_point()
+                and v.ndim == 1
+                and int(v.numel()) <= 1024
+                and _is_norm_param_key_name(k)
+            ):
+                keys.add(k)
+    return keys
+
+
+def _should_preserve_param_fp32(key: str, tensor: torch.Tensor, fp32_keys: set[str]) -> bool:
+    if not tensor.is_floating_point() or tensor.ndim != 1:
+        return False
+    return key in fp32_keys or (int(tensor.numel()) <= 1024 and _is_norm_param_key_name(key))
+
+
+def _cast_param_for_wire(
+    key: str,
+    tensor: torch.Tensor,
+    target_dtype: torch.dtype,
+    fp32_keys: set[str],
+) -> torch.Tensor:
+    if target_dtype == torch.float32 or _should_preserve_param_fp32(key, tensor, fp32_keys):
+        return tensor.detach().to(device="cpu").contiguous()
+    return _cast_tensor_for_wire(tensor, target_dtype)
 
 
 def _cast_tensor_for_wire(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
@@ -584,9 +701,13 @@ def _flush_optimizer_caches(optimizer: Any) -> None:
     if callable(flush_scalars):
         flush_scalars()
     record = getattr(optimizer, "record", None)
-    flush_ema = getattr(record, "_flush_ema", None) if record is not None else None
-    if callable(flush_ema):
-        flush_ema()
+    if record is not None:
+        flush_ema = getattr(record, "_flush_ema", None)
+        if callable(flush_ema):
+            flush_ema()
+        flush_ema_scalars = getattr(record, "_flush_ema_scalars", None)
+        if callable(flush_ema_scalars):
+            flush_ema_scalars()
 
 
 def _extract_prior_regularizer(trainer: Any) -> dict[str, Any] | None:
@@ -594,6 +715,9 @@ def _extract_prior_regularizer(trainer: Any) -> dict[str, Any] | None:
     spread = getattr(trainer, "spread", None)
     if recipe is None or not callable(getattr(recipe, "prior_regularizer_checkpoint", None)):
         return None
+    flush_spread = getattr(spread, "_flush_ema_scalars", None) if spread is not None else None
+    if callable(flush_spread):
+        flush_spread()
     ckpt = recipe.prior_regularizer_checkpoint(spread)
     if not ckpt:
         return None
@@ -617,6 +741,7 @@ class FederatedStateSpec:
     optimizer_prior_param_ids: dict[int, set[int]] = field(default_factory=dict)
     param_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     param_dtypes: dict[str, torch.dtype] = field(default_factory=dict)
+    norm_param_keys: set[str] = field(default_factory=set)
 
     @property
     def canonical_trainable_param_keys(self) -> tuple[str, ...]:
@@ -648,6 +773,7 @@ class FederatedStateSpec:
         prior_num_particles: int | None = None
         param_shapes: dict[str, tuple[int, ...]] = {}
         param_dtypes: dict[str, torch.dtype] = {}
+        norm_param_keys: set[str] = set()
 
         prior_mod = getattr(trainer, "prior", None)
         prior_is_frozen_cloud = _is_frozen_particle_prior(prior_mod) if isinstance(prior_mod, nn.Module) else False
@@ -658,12 +784,21 @@ class FederatedStateSpec:
             if not isinstance(mod, nn.Module):
                 continue
 
+            norm_prefixes: set[str] = {
+                prefix
+                for prefix, sub in mod.named_modules()
+                if isinstance(sub, _NORM_MODULE_TYPES)
+            }
+
             for key, param in mod.named_parameters():
                 canon = f"{root}.{key}"
                 param_shapes[canon] = tuple(param.shape)
                 param_dtypes[canon] = param.dtype
                 if param.requires_grad is True:
                     trainable_params.append((root, key))
+                    parent_prefix = key.rsplit(".", 1)[0] if "." in key else ""
+                    if parent_prefix in norm_prefixes and param.is_floating_point() and param.ndim == 1:
+                        norm_param_keys.add(canon)
                     if root == "prior" and param.ndim == 2 and param.shape[0] > 0:
                         is_z_name = key == "z" or key.endswith(".z")
                         is_particle_z = (
@@ -742,6 +877,7 @@ class FederatedStateSpec:
             optimizer_prior_param_ids=optimizer_prior_param_ids,
             param_shapes=param_shapes,
             param_dtypes=param_dtypes,
+            norm_param_keys=norm_param_keys,
         )
 
 
@@ -830,15 +966,16 @@ class TrainableState:
             opts_wire = self.optimizers
             pr_wire = self.prior_regularizer
         else:
+            fp32_keys = _collect_fp32_wire_param_keys(self.params, self.buffers, stats=self.stats)
             params_wire = {
-                k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                k: _cast_param_for_wire(k, v, target_dtype, fp32_keys) if isinstance(v, torch.Tensor) else v
                 for k, v in self.params.items()
             }
             ema_wire = (
                 None
                 if self.ema_params is None
                 else {
-                    k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                    k: _cast_param_for_wire(k, v, target_dtype, fp32_keys) if isinstance(v, torch.Tensor) else v
                     for k, v in self.ema_params.items()
                 }
             )
@@ -913,11 +1050,12 @@ class TrainableDelta:
             opts_wire = self.optimizers
             pr_wire = self.prior_regularizer
         else:
+            fp32_keys = _collect_fp32_wire_param_keys(self.ema_params, self.buffers, stats=self.stats)
             ema_wire = (
                 None
                 if self.ema_params is None
                 else {
-                    k: _cast_tensor_for_wire(v, target_dtype) if isinstance(v, torch.Tensor) else v
+                    k: _cast_param_for_wire(k, v, target_dtype, fp32_keys) if isinstance(v, torch.Tensor) else v
                     for k, v in self.ema_params.items()
                 }
             )
@@ -1124,12 +1262,14 @@ def extract_trainable_state(
 
         prior_regularizer = _extract_prior_regularizer(trainer)
 
-    stats = {
+    stats: dict[str, Any] = {
         "trainable_param_count": trainable_param_count,
         "frozen_param_count": frozen_param_count,
         "trainable_bytes": trainable_bytes,
         "excluded_frozen_bytes": excluded_frozen_bytes,
     }
+    if spec.norm_param_keys:
+        stats["norm_param_keys"] = sorted(spec.norm_param_keys)
     return TrainableState(
         params=params,
         buffers=buffers,
@@ -1151,6 +1291,16 @@ def compute_delta(
     """Compute wire delta from ``base`` to ``current`` with sparse particle deltas and changed buffers."""
     wire_dtype_name, target_dtype = _resolve_wire_dtype(wire_dtype)
     prior_touched_rows = compute_touched_prior_rows(current.params, base.params, spec)
+    fp32_keys = (
+        _collect_fp32_wire_param_keys(
+            current.params,
+            base.buffers or current.buffers,
+            stats=current.stats or base.stats,
+            spec=spec,
+        )
+        if target_dtype != torch.float32
+        else set()
+    )
 
     delta_params: dict[str, torch.Tensor] = {}
     sparse_delta_params: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -1191,8 +1341,9 @@ def compute_delta(
         else:
             diff = cur_t - base_t
             if diff.is_floating_point():
-                diff = diff.to(dtype=target_dtype)
-            diff = diff.contiguous()
+                diff = _cast_param_for_wire(canon, diff, target_dtype, fp32_keys)
+            else:
+                diff = diff.contiguous()
             delta_params[canon] = diff
             wire_bytes += _tensor_nbytes(diff)
 
@@ -1214,7 +1365,7 @@ def compute_delta(
             }
         else:
             ema_out = {
-                k: _cast_tensor_for_wire(v, target_dtype).clone()
+                k: _cast_param_for_wire(k, v, target_dtype, fp32_keys).clone()
                 for k, v in current.ema_params.items()
             }
         for t in ema_out.values():
@@ -1238,7 +1389,7 @@ def compute_delta(
             else pr_cloned
         )
 
-    stats = {
+    stats: dict[str, Any] = {
         "trainable_param_count": int(current.stats.get("trainable_param_count", 0)),
         "frozen_param_count": int(current.stats.get("frozen_param_count", 0)),
         "trainable_bytes": wire_bytes,
@@ -1247,6 +1398,8 @@ def compute_delta(
         "sparse_keys": sorted(sparse_delta_params.keys()),
         "changed_buffer_count": len(changed_buffers),
     }
+    if spec.norm_param_keys:
+        stats["norm_param_keys"] = sorted(spec.norm_param_keys)
     return TrainableDelta(
         delta_params=delta_params,
         sparse_delta_params=sparse_delta_params,
@@ -1507,6 +1660,113 @@ def compute_reverse_merge_tensors(
     return out
 
 
+def _is_running_var_buffer_key(key: str) -> bool:
+    return key == "running_var" or key.endswith(".running_var")
+
+
+def compute_reverse_merge_buffers(
+    cur_buffers: Mapping[str, torch.Tensor],
+    snap_buffers: Mapping[str, torch.Tensor] | None,
+    master_buffers: Mapping[str, torch.Tensor],
+    spec: FederatedStateSpec,
+    *,
+    alpha: float = 1.0,
+) -> dict[str, torch.Tensor]:
+    """Compute smoothly reverse-merged mutable buffers (e.g. BatchNorm stats) on CPU or GPU.
+
+    - Floating buffers (e.g. ``running_mean``, ``running_var``):
+      * ``alpha == 0.0``: exact copy of ``master_b``.
+      * When ``snap_buffers`` contains the buffer with matching shape & floating dtype:
+        ``master_b + alpha * (cur_b - snap_b)``.
+      * Otherwise: smooth interpolation ``(1 - alpha) * master_b + alpha * cur_b``.
+      * Any ``*.running_var`` buffer is clamped ``>= 0.0`` so negative overlap deltas
+        never produce negative running variances.
+      * Non-finite safety: falls back cleanly to ``master_b`` if overlap values or
+        merged results are non-finite.
+    - Non-floating integer buffers (e.g. ``int64`` ``num_batches_tracked``):
+      * ``alpha == 0.0``: exact copy of ``master_b``.
+      * Otherwise: monotonic ``torch.maximum(master_b, cur_b)`` with zero float math.
+    - Boolean / other non-numeric buffers: exact copy of ``master_b``.
+    """
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or not (0.0 <= alpha_f <= 1.0):
+        raise ValueError(f"reverse_merge alpha must be a finite number in [0.0, 1.0], got {alpha!r}")
+
+    int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+    out: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for root, key in spec.mutable_buffer_keys:
+            canon = f"{root}.{key}"
+            if canon not in master_buffers:
+                continue
+            if canon not in cur_buffers:
+                out[canon] = master_buffers[canon].detach().clone()
+                continue
+            cur_b = cur_buffers[canon].detach()
+            target_device = cur_b.device
+            target_dtype = cur_b.dtype
+            master_b = master_buffers[canon].detach()
+            if cur_b.shape != master_b.shape:
+                raise ValueError(
+                    f"Shape mismatch in reverse-merge buffer {canon!r}: "
+                    f"cur={tuple(cur_b.shape)}, master={tuple(master_b.shape)}"
+                )
+
+            m_target = master_b.to(device=target_device, dtype=target_dtype)
+            if alpha_f == 0.0:
+                out[canon] = m_target.clone()
+                continue
+
+            if not target_dtype.is_floating_point:
+                if target_dtype in int_dtypes:
+                    out[canon] = torch.maximum(m_target, cur_b)
+                else:
+                    out[canon] = m_target.clone()
+                continue
+
+            work_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
+            m_work = master_b.to(device=target_device, dtype=work_dtype)
+            c_work = cur_b.to(dtype=work_dtype)
+            snap_b = snap_buffers.get(canon) if isinstance(snap_buffers, Mapping) else None
+            if (
+                isinstance(snap_b, torch.Tensor)
+                and snap_b.shape == cur_b.shape
+                and snap_b.is_floating_point()
+            ):
+                s_work = snap_b.detach().to(device=target_device, dtype=work_dtype)
+                carry_diff = c_work - s_work
+                if not bool(torch.isfinite(carry_diff).all().item()):
+                    logger.warning(
+                        "reverse-merge detected non-finite overlap diff in buffer %s; falling back to master buffer",
+                        canon,
+                    )
+                    out[canon] = m_target.clone()
+                    continue
+                merged_work = m_work + alpha_f * carry_diff
+            else:
+                if not bool(torch.isfinite(c_work).all().item()):
+                    logger.warning(
+                        "reverse-merge detected non-finite current buffer %s; falling back to master buffer",
+                        canon,
+                    )
+                    out[canon] = m_target.clone()
+                    continue
+                merged_work = (1.0 - alpha_f) * m_work + alpha_f * c_work
+
+            if not bool(torch.isfinite(merged_work).all().item()):
+                logger.warning(
+                    "reverse-merge produced non-finite values in buffer %s; falling back to master buffer",
+                    canon,
+                )
+                out[canon] = m_target.clone()
+                continue
+
+            if _is_running_var_buffer_key(canon):
+                merged_work = merged_work.clamp_min(0.0)
+            out[canon] = merged_work.to(dtype=target_dtype)
+    return out
+
+
 def _clamp_scalar_float(key: str | None, value: float) -> float:
     if not math.isfinite(value):
         return value
@@ -1532,6 +1792,12 @@ def _postprocess_blended_tensor(key: str | None, tensor: torch.Tensor) -> torch.
         if math.isfinite(total) and total > 1e-30:
             return clamped / total
         return clamped
+    if key in _SPD_COV_TENSOR_KEYS:
+        if tensor.ndim >= 2 and tensor.shape[-1] == tensor.shape[-2]:
+            out = tensor.clone()
+            torch.diagonal(out, dim1=-2, dim2=-1).clamp_min_(1e-8)
+            return out
+        return tensor
     if key in _POSITIVE_TENSOR_KEYS:
         return tensor.clamp_min(1e-8)
     if key in _NONNEGATIVE_TENSOR_KEYS:
@@ -1620,6 +1886,8 @@ def _adopt_worker_leaf(
                 else:
                     out[idx] = w_cpu[idx]
             return out
+        if w_cpu.is_floating_point() and key in _SPD_COV_TENSOR_KEYS:
+            return _postprocess_blended_tensor(key, w_cpu)
         return w_cpu.clone()
     if isinstance(worker_val, dict):
         return {
@@ -1785,9 +2053,10 @@ def merge_nested_state(
     - Monotonic counters, phases, schemas, discrete ledgers, ``param_groups``,
       ``sampled_rows``, and ``row_valid`` remain Master's values.
     - When ``controller_master_only=True`` (used in ``moments_only`` mode), all
-      ParticleGAN ``unified_v18`` scalar feedback controllers and step-record
-      subtrees remain strictly Master-owned while Adam/preconditioner moment
-      tensors and masked ``prior_regularizer`` per-row tensors still blend.
+      ParticleGAN ``unified_v19`` / ``unified_v18`` scalar feedback controllers,
+      prototype quantizer atlases, and step-record subtrees remain strictly
+      Master-owned while Adam/preconditioner moment tensors and masked
+      ``prior_regularizer`` per-row tensors still blend.
     """
     alpha_f = max(0.0, min(1.0, float(alpha)))
     if master_obj is None:
@@ -2030,18 +2299,29 @@ def _apply_non_param_state(
     state: TrainableState,
     *,
     root_buffers: Mapping[str, Mapping[str, torch.Tensor]],
+    root_params: Mapping[str, Mapping[str, nn.Parameter]] | None = None,
+    buffers_override: Mapping[str, torch.Tensor] | None = None,
     sync_step: int | None = None,
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
+    ema_update_decay: float | None = None,
 ) -> None:
     """Apply mutable buffers, optional EMA, optimizers, prior_regularizer, and thermal sync."""
+    effective_buffers = state.buffers if buffers_override is None else buffers_override
+    if ema_update_decay is not None:
+        ema_decay_f = float(ema_update_decay)
+        if not math.isfinite(ema_decay_f) or not (0.0 <= ema_decay_f <= 1.0):
+            raise ValueError(f"ema_update_decay must be a finite float in [0.0, 1.0], got {ema_update_decay!r}")
+    else:
+        ema_decay_f = None
+
     with torch.no_grad():
         for root, key in spec.mutable_buffer_keys:
             canon = f"{root}.{key}"
-            if canon not in state.buffers:
+            if canon not in effective_buffers:
                 continue
             buf = root_buffers[root][key]
-            src = state.buffers[canon]
+            src = effective_buffers[canon]
             if src.shape != buf.shape:
                 raise ValueError(
                     f"Shape mismatch applying buffer {canon!r}: expected {tuple(buf.shape)}, got {tuple(src.shape)}"
@@ -2069,9 +2349,43 @@ def _apply_non_param_state(
                     if r != root:
                         continue
                     canon = f"{root}.{key}"
-                    if canon in state.buffers and key in ema_named_buffers:
+                    if canon in effective_buffers and key in ema_named_buffers:
                         eb = ema_named_buffers[key]
-                        eb.copy_(state.buffers[canon].to(device=eb.device, dtype=eb.dtype))
+                        eb.copy_(effective_buffers[canon].to(device=eb.device, dtype=eb.dtype))
+        elif ema_decay_f is not None:
+            ema_weight = 1.0 - ema_decay_f
+            ema_roots = {
+                "graph": getattr(trainer, "ema_graph", None),
+                "prior": getattr(trainer, "ema_prior", None),
+            }
+            for root, ema_mod in ema_roots.items():
+                if not isinstance(ema_mod, nn.Module):
+                    continue
+                ema_named_params = dict(ema_mod.named_parameters())
+                ema_named_buffers = dict(ema_mod.named_buffers())
+                if root_params is not None and root in root_params:
+                    src_named_params: Mapping[str, nn.Parameter] = root_params[root]
+                else:
+                    src_mod = getattr(trainer, root, None)
+                    src_named_params = dict(src_mod.named_parameters()) if isinstance(src_mod, nn.Module) else {}
+                src_named_buffers = root_buffers.get(root, {})
+                for r, key in spec.trainable_param_keys:
+                    if r != root or key not in ema_named_params or key not in src_named_params:
+                        continue
+                    ep = ema_named_params[key]
+                    sp = src_named_params[key]
+                    if not ep.is_floating_point() or not sp.is_floating_point():
+                        continue
+                    if ema_weight >= 1.0:
+                        ep.data.copy_(sp.data.to(device=ep.device, dtype=ep.dtype))
+                    elif ema_weight > 0.0:
+                        ep.data.lerp_(sp.data.to(device=ep.device, dtype=ep.dtype), ema_weight)
+                for r, key in spec.mutable_buffer_keys:
+                    if r != root or key not in ema_named_buffers or key not in src_named_buffers:
+                        continue
+                    eb = ema_named_buffers[key]
+                    sb = src_named_buffers[key]
+                    eb.copy_(sb.to(device=eb.device, dtype=eb.dtype))
 
     target_device = torch.device(getattr(trainer, "device", "cpu"))
 
@@ -2148,11 +2462,19 @@ def apply_trainable_state(
     sync_step: int | None = None,
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
+    ema_update_decay: float | None = None,
 ) -> None:
     """Apply a ``TrainableState`` onto ``trainer`` without ever mutating frozen state.
 
     - Copies trainable parameters and mutable buffers in-place (preserving
       ``requires_grad``, parameter identity, and ``channels_last`` memory format).
+    - When ``apply_ema=True`` and ``state.ema_params`` is present, copies EMA
+      trainable parameters and mutable buffers into ``ema_graph`` / ``ema_prior``.
+    - Otherwise, when ``ema_update_decay`` is provided (e.g. ``ema_mode="master"``
+      after committing merged worker steps), advances ``ema_graph`` / ``ema_prior``
+      trainable parameters toward the newly applied parameters with decay
+      ``ema_update_decay`` and aligns their mutable buffers without touching any
+      frozen parameters or frozen buffers.
     - Restores optimizer state when ``sync_optimizer_mode`` is ``"merge"``,
       ``"moments_only"``, or ``"master"`` (re-attaching stripped frozen EMA critic
       keys from the live critic, fixing ``fused``/``capturable`` step tensor devices,
@@ -2199,9 +2521,11 @@ def apply_trainable_state(
         spec,
         state,
         root_buffers=root_buffers,
+        root_params=root_params,
         sync_step=sync_step,
         sync_optimizer_mode=sync_optimizer_mode,
         apply_ema=apply_ema,
+        ema_update_decay=ema_update_decay,
     )
 
 
@@ -2220,7 +2544,9 @@ def apply_reverse_merge_state(
 
     Computes ``param.data = master + alpha * (param.data - snap)`` in-place on
     the trainer's device with exact ``prior_touched_rows`` masking for particle
-    tables, then applies mutable buffers, optional EMA, optimizer state (if not
+    tables, smoothly reverse-merges mutable floating buffers (e.g. BatchNorm
+    ``running_mean`` / ``running_var`` clamped ``>= 0.0``) while keeping integer
+    buffers monotonic, then applies optional EMA, optimizer state (if not
     ``"local"``), and ``thermal_coordinator.synchronize()``.
     """
     if sync_optimizer_mode not in _VALID_OPT_SYNC_MODES:
@@ -2244,10 +2570,22 @@ def apply_reverse_merge_state(
         canon = f"{root}.{key}"
         cur_params[canon] = root_params[root][key].data
 
+    cur_buffers: dict[str, torch.Tensor] = {}
+    for root, key in spec.mutable_buffer_keys:
+        canon = f"{root}.{key}"
+        cur_buffers[canon] = root_buffers[root][key]
+
     merged_params = compute_reverse_merge_tensors(
         cur_params,
         snap_state.params,
         master_state.params,
+        spec,
+        alpha=alpha,
+    )
+    merged_buffers = compute_reverse_merge_buffers(
+        cur_buffers,
+        snap_state.buffers if snap_state.buffers else None,
+        master_state.buffers,
         spec,
         alpha=alpha,
     )
@@ -2266,6 +2604,8 @@ def apply_reverse_merge_state(
         spec,
         master_state,
         root_buffers=root_buffers,
+        root_params=root_params,
+        buffers_override=merged_buffers,
         sync_step=sync_step,
         sync_optimizer_mode=sync_optimizer_mode,
         apply_ema=apply_ema,
@@ -2283,6 +2623,7 @@ __all__ = [
     "apply_trainable_state",
     "compute_delta",
     "compute_frozen_digest",
+    "compute_reverse_merge_buffers",
     "compute_reverse_merge_tensors",
     "compute_touched_prior_rows",
     "extract_trainable_state",

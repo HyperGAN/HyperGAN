@@ -1958,9 +1958,13 @@ class FederatedWorkerRunner:
                                     log_fn=self._log,
                                 )
 
+                            # Extract full mutable buffers (base_buffers=None) so async
+                            # reverse-merge has exact pre-overlap BN statistics for
+                            # master_buf + alpha * (cur_buf - snap_buf); compute_delta
+                            # still strips unchanged buffers before wire transmission.
                             t_snap0 = time.monotonic()
                             snap_state = island.extract_trainable_state(
-                                base_buffers=base_state.buffers,
+                                base_buffers=None,
                                 include_optimizer=include_opt,
                                 include_ema=include_ema,
                             )

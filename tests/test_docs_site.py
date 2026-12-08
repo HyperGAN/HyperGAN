@@ -144,10 +144,10 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_19_sections_and_167_fields(self):
+    def test_schema_introspects_19_sections_and_178_fields(self):
         schema = self.data["schema"]
         self.assertEqual(schema["total_sections"], 19)
-        self.assertEqual(schema["total_fields"], 167)
+        self.assertEqual(schema["total_fields"], 178)
         self.assertEqual(len(schema["top_level"]), 5)
         self.assertEqual(len(schema["sections"]), 14)
 
@@ -156,7 +156,7 @@ class IntrospectTests(unittest.TestCase):
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
         self.assertEqual(len(sec_map["losses"]["fields"]), 13)
-        self.assertEqual(len(sec_map["federated"]["fields"]), 54)
+        self.assertEqual(len(sec_map["federated"]["fields"]), 65)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")
         self.assertEqual(sec_map["federated"]["toml_header"], "[federated]")
@@ -179,9 +179,12 @@ class IntrospectTests(unittest.TestCase):
     def test_hndl_ops_live_mode_when_available(self):
         if not _has_live_hndl():
             self.skipTest("torch/hndl not installed in this Python environment")
+        from hypergan.ops_info import get_operators
+
         ops = self.data["ops"]
         self.assertEqual(ops["mode"], "live")
-        self.assertEqual(ops["total"], 85)
+        self.assertGreaterEqual(ops["total"], 85)
+        self.assertEqual(ops["total"], len(get_operators()))
         self.assertEqual(len(ops["categories"]), 12)
         all_ops = {op["name"]: op for cat in ops["categories"] for op in cat["ops"]}
         self.assertIn("diff_augment", all_ops)

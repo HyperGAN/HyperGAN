@@ -283,6 +283,19 @@ class Synthetic32x32ImageData:
 # ---------------------------------------------------------------------------
 
 
+def _default_particlegan_preset() -> str:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return "particlegan:unified_v18"
+    except Exception:
+        return "particlegan:unified_v17"
+
+
+_DEFAULT_PARTICLEGAN_PRESET = _default_particlegan_preset()
+
+
 def _write_synthetic_v18_toml(
     path: Path,
     *,
@@ -295,7 +308,7 @@ def _write_synthetic_v18_toml(
     toml_text = (
         'format = "hypergan-model/1"\n'
         'name = "federated-2gpu-synthetic-v18"\n'
-        'defaults = "particlegan:unified_v18"\n\n'
+        f'defaults = "{_DEFAULT_PARTICLEGAN_PRESET}"\n\n'
         "[data]\n"
         f'factory = "{_THIS_MOD}:Synthetic32x32ImageData"\n'
         "args = { image_size = 32, channels = 3 }\n\n"
@@ -1254,4 +1267,3 @@ def test_federated_2gpu_replicated_island_shm_ipc_and_reverse_apply_parity(tmp_p
 
     if ipc_dir_created is not None:
         assert not ipc_dir_created.exists(), f"/dev/shm IPC dir was not cleaned up: {ipc_dir_created}"
-

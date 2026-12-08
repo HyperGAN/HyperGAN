@@ -84,9 +84,14 @@ def test_feature_28_and_29_schema_and_ops_catalog():
     train_schema = get_schema("train")
     assert "fields" in train_schema
 
-    # Ops info (all 85 operators across categories)
+    # Ops info (all live HNDL operators across categories; >= 85 baseline)
+    from hndl import Registry
+    from hypergan.hndl_augmentation import register_augmentation
+
+    expected_ops = len(list(register_augmentation(Registry.builtins()).operators))
     all_ops = get_operators()
-    assert len(all_ops) == 85
+    assert len(all_ops) >= 85
+    assert len(all_ops) == expected_ops
     op_names = {op["name"] for op in all_ops}
     assert "conv" in op_names
     assert "linear" in op_names

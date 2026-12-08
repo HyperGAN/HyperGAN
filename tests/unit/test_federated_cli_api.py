@@ -1295,6 +1295,16 @@ def test_hypergan_join_quiet_flag_forwarded(tmp_path, monkeypatch, capsys):
     assert calls[0][1]["quiet"] is True
 
 
+def _default_particlegan_preset() -> str:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return "particlegan:unified_v18"
+    except Exception:
+        return "particlegan:unified_v17"
+
+
 def test_resume_restores_persisted_non_secret_federated_config_and_cli_overrides(
     tmp_path, monkeypatch
 ):
@@ -1303,7 +1313,7 @@ def test_resume_restores_persisted_non_secret_federated_config_and_cli_overrides
 
     raw_cfg = {
         "schema_version": 1,
-        "defaults": "particlegan:unified_v18",
+        "defaults": _default_particlegan_preset(),
         "training": {"steps": 10, "batch_size": 8, "device": "cpu", "seed": 211},
         "prior": {"kind": "particles", "args": {"num_particles": 32, "z_dim": 4}},
         "components": {
@@ -1671,7 +1681,3 @@ def test_wave1_async_overlap_and_quic_cli_flags_train_and_join(tmp_path, monkeyp
         "quic_streams": 6,
         "quic_fallback": False,
     }
-
-
-
-

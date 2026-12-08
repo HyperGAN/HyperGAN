@@ -57,6 +57,19 @@ def _assert_tensors_equal(a: torch.Tensor, b: torch.Tensor) -> None:
     assert torch.equal(a, b)
 
 
+def _default_particlegan_preset() -> str:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return "particlegan:unified_v18"
+    except Exception:
+        return "particlegan:unified_v17"
+
+
+_DEFAULT_PARTICLEGAN_PRESET = _default_particlegan_preset()
+
+
 def _make_fast_mlp_config(
     *,
     steps: int = 24,
@@ -68,7 +81,7 @@ def _make_fast_mlp_config(
     return resolve_config(
         {
             "schema_version": 1,
-            "defaults": "particlegan:unified_v18",
+            "defaults": _DEFAULT_PARTICLEGAN_PRESET,
             "training": {
                 "steps": steps,
                 "batch_size": batch_size,

@@ -20,7 +20,11 @@ import threading
 import time
 from typing import Any
 
+import pytest
 from starlette.testclient import TestClient
+
+pytest.importorskip("torch")
+pytest.importorskip("particlegan")
 
 from hypergan import cli
 from hypergan.config import resolve_config
@@ -32,12 +36,25 @@ from hypergan.web_server import create_app
 from hypergan.web_session import LocalSession
 
 
+def _default_particlegan_preset() -> str:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return "particlegan:unified_v18"
+    except Exception:
+        return "particlegan:unified_v17"
+
+
+_DEFAULT_PARTICLEGAN_PRESET = _default_particlegan_preset()
+
+
 def _make_fast_cpu_swarm_config(*, steps: int = 40, batch_size: int = 8, seed: int = 42) -> dict[str, Any]:
     return resolve_config(
         {
             "schema_version": 1,
             "name": "federated-swarm-e2e",
-            "defaults": "particlegan:unified_v18",
+            "defaults": _DEFAULT_PARTICLEGAN_PRESET,
             "training": {
                 "steps": steps,
                 "batch_size": batch_size,

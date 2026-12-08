@@ -957,4 +957,3 @@ def test_async_overlap_and_quic_config_validation_and_tls_promotion():
     assert cli_q.scheme == "quic"
     assert cli_q.use_tls is True
     assert cli_q.tls_pin == pin_upper.lower()
-

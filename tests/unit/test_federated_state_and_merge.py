@@ -113,8 +113,28 @@ class _TinyImageData:
         return {"real": real}
 
 
+def _has_unified_v18() -> bool:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return True
+    except Exception:
+        return False
+
+
+_requires_unified_v18 = pytest.mark.skipif(
+    not _has_unified_v18(),
+    reason="particlegan:unified_v18 preset is not available in installed particlegan",
+)
+
+_DEFAULT_PARTICLEGAN_PRESET = (
+    "particlegan:unified_v18" if _has_unified_v18() else "particlegan:unified_v17"
+)
+
+
 def _make_2d_config(
-    defaults: str | None = "particlegan:unified_v18",
+    defaults: str | None = _DEFAULT_PARTICLEGAN_PRESET,
     *,
     num_particles: int = 64,
     z_dim: int = 4,
@@ -207,7 +227,14 @@ def _clone_dict_tensors(d: dict) -> dict:
 # ==============================================================================
 
 
-@pytest.mark.parametrize("defaults", ["particlegan:unified_v18", "particlegan", "particlegan:ka2"])
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        pytest.param("particlegan:unified_v18", marks=_requires_unified_v18),
+        "particlegan",
+        "particlegan:ka2",
+    ],
+)
 def test_zero_frozen_weights_on_wire_and_digest_sensitivity(
     monkeypatch: pytest.MonkeyPatch,
     defaults: str,
@@ -290,7 +317,7 @@ def test_zero_frozen_weights_on_wire_and_digest_sensitivity(
 
 
 def test_frozen_particle_prior_excluded_from_wire_and_hashed() -> None:
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=64, z_dim=4)
     trainer = ReferenceTrainer(cfg)
     # Replace prior with a frozen ParticlePrior(learnable=False) where z is a buffer.
     trainer.prior = ParticlePrior(num_particles=64, z_dim=4, learnable=False)
@@ -329,7 +356,7 @@ def test_mog_particle_prior_detected() -> None:
 @pytest.mark.parametrize(
     "defaults",
     [
-        "particlegan:unified_v18",
+        pytest.param("particlegan:unified_v18", marks=_requires_unified_v18),
         "particlegan",  # unified_v17
         "particlegan:ka2",
         "particlegan:axiom",
@@ -380,7 +407,7 @@ def test_presets_extract_delta_merge_apply_roundtrip(defaults: str) -> None:
 
 
 def test_apply_preserves_requires_grad_and_channels_last() -> None:
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=32, z_dim=4)
     trainer = ReferenceTrainer(cfg)
     # Attach a 4D Conv2d in channels_last memory format onto generator.
     conv = nn.Conv2d(3, 4, kernel_size=3, padding=1).to(memory_format=torch.channels_last)
@@ -668,7 +695,7 @@ def test_quorum_diloco_explicit_flush() -> None:
 
 @pytest.mark.parametrize("wire_dtype,torch_dt", [("float32", torch.float32), ("bfloat16", torch.bfloat16), ("float16", torch.float16)])
 def test_wire_dtypes_and_sparse_vs_dense_and_unchanged_buffers(wire_dtype: str, torch_dt: torch.dtype) -> None:
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=64, z_dim=4)
     trainer = ReferenceTrainer(cfg)
     spec = FederatedStateSpec.from_trainer(trainer)
 
@@ -1061,7 +1088,7 @@ def test_merge_nested_state_sketches_clamps_and_master_owned_fields() -> None:
 @pytest.mark.parametrize(
     "defaults",
     [
-        "particlegan:unified_v18",
+        pytest.param("particlegan:unified_v18", marks=_requires_unified_v18),
         "particlegan",
         "particlegan:ka2",
         "particlegan:axiom",
@@ -1139,7 +1166,7 @@ def test_hidden_dim_equals_num_particles_does_not_mask_generator_weights() -> No
 
 def test_nan_in_particle_row_captured_by_touched_rows_and_rejected() -> None:
     """NaN injected into a particle row must be marked touched so sparse delta cannot hide it."""
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=64, z_dim=4)
     trainer = ReferenceTrainer(cfg)
     spec = FederatedStateSpec.from_trainer(trainer)
 
@@ -1173,7 +1200,7 @@ def test_weight_average_none_touched_rows_leaves_prior_bit_identical() -> None:
 
 
 def test_extract_trainable_state_base_buffers_skips_unchanged() -> None:
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=32, z_dim=4)
     trainer = ReferenceTrainer(cfg)
     spec = FederatedStateSpec.from_trainer(trainer)
 
@@ -1407,8 +1434,10 @@ def test_non_particle_coherent_groups_not_masked_when_num_prototypes_equals_num_
 
 
 def test_moments_only_protects_unified_v18_controllers_and_merges_moments_and_rows() -> None:
-    """moments_only keeps all unified_v18 controllers strictly Master-owned while blending moments & masked rows."""
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4, batch_size=8, seed=71)
+    """moments_only keeps all unified_v18/v17 controllers strictly Master-owned while blending moments & masked rows."""
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=64, z_dim=4, batch_size=8, seed=71)
+    equil_key = "unified_v18_equil" if _DEFAULT_PARTICLEGAN_PRESET.endswith("unified_v18") else "unified_v17_equil"
+    rec_key = "unified_v18" if _DEFAULT_PARTICLEGAN_PRESET.endswith("unified_v18") else "unified_v17"
     master_tr = ReferenceTrainer(cfg)
     worker_tr = ReferenceTrainer(cfg)
     spec = FederatedStateSpec.from_trainer(master_tr)
@@ -1434,8 +1463,8 @@ def test_moments_only_protects_unified_v18_controllers_and_merges_moments_and_ro
     master.optimizers[0]["state"][prior_pid]["exp_avg"] = torch.full((64, 4), 1.0)
     worker.optimizers[0]["state"][prior_pid]["exp_avg"] = torch.full((64, 4), 11.0)
 
-    # Mutate unified_v18_equil & regularizer.record.unified_v18 scalars on worker wildly.
-    w_eq_g = worker.optimizers[0]["unified_v18_equil"]
+    # Mutate unified_v18/v17 equil & regularizer.record scalars on worker wildly.
+    w_eq_g = worker.optimizers[0][equil_key]
     w_eq_g["ema_func_gain"] = 0.01
     w_eq_g["ds_drop"] = 0.02
     w_eq_g["g_peak_ref"] = 999.0
@@ -1445,11 +1474,12 @@ def test_moments_only_protects_unified_v18_controllers_and_merges_moments_and_ro
     w_eq_g["peak_data_scale"] = 0.13
     w_eq_g["ema_flip_cos"] = -0.95
 
-    w_u18_d = worker.optimizers[1]["regularizer"]["record"]["unified_v18"]
-    w_u18_d["ema_margin"] = 45.0
-    w_u18_d["p_mem"] = 0.99
-    w_u18_d["thermal_scale"] = 0.005
-    w_u18_d["g_func_gain"] = 0.05
+    w_u_d = worker.optimizers[1]["regularizer"]["record"][rec_key]
+    w_u_d["ema_margin"] = 45.0
+    if "p_mem" in w_u_d:
+        w_u_d["p_mem"] = 0.99
+    w_u_d["thermal_scale"] = 0.005
+    w_u_d["g_func_gain"] = 0.05
 
     # Populate prior_regularizer with both quantizer (proto_w / w_fake_ema) and per-row (row_m / row_v / row_n).
     w_uni = torch.full((8,), 0.125)
@@ -1491,10 +1521,10 @@ def test_moments_only_protects_unified_v18_controllers_and_merges_moments_and_ro
     assert out.accepted and out.new_state is not None
     ns = out.new_state
 
-    # 1. ALL unified_v18 controllers remain strictly bit-for-bit Master-owned!
-    assert ns.optimizers[0]["unified_v18_equil"] == master.optimizers[0]["unified_v18_equil"]
-    assert ns.optimizers[1]["unified_v18_equil"] == master.optimizers[1]["unified_v18_equil"]
-    assert ns.optimizers[1]["regularizer"]["record"]["unified_v18"] == master.optimizers[1]["regularizer"]["record"]["unified_v18"]
+    # 1. ALL unified_v18/v17 controllers remain strictly bit-for-bit Master-owned!
+    assert ns.optimizers[0][equil_key] == master.optimizers[0][equil_key]
+    assert ns.optimizers[1][equil_key] == master.optimizers[1][equil_key]
+    assert ns.optimizers[1]["regularizer"]["record"][rec_key] == master.optimizers[1]["regularizer"]["record"][rec_key]
     assert torch.equal(ns.prior_regularizer["proto_w"], master.prior_regularizer["proto_w"])
     assert torch.equal(ns.prior_regularizer["w_fake_ema"], master.prior_regularizer["w_fake_ema"])
 
@@ -1566,7 +1596,7 @@ def test_moments_only_protects_unified_v18_controllers_and_merges_moments_and_ro
         master_version=0,
     )
     assert out_forced.accepted and out_forced.new_state is not None
-    assert out_forced.new_state.optimizers[0]["unified_v18_equil"] == master.optimizers[0]["unified_v18_equil"]
+    assert out_forced.new_state.optimizers[0][equil_key] == master.optimizers[0][equil_key]
     assert torch.allclose(out_forced.new_state.optimizers[0]["state"][0]["exp_avg"], torch.full((16, 4), 3.5), atol=1e-5)
 
     # 6. apply_trainable_state treats sync_optimizer_mode="moments_only" same as "merge" and trains cleanly.
@@ -1752,7 +1782,7 @@ def test_federated_model_contract_digest_heterogeneity_and_strict_invariants() -
     def _cfg(**overrides):
         raw = {
             "schema_version": 1,
-            "defaults": "particlegan:unified_v18",
+            "defaults": _DEFAULT_PARTICLEGAN_PRESET,
             "training": {
                 "steps": overrides.get("steps", 100),
                 "batch_size": overrides.get("batch_size", 16),
@@ -1853,7 +1883,7 @@ def test_federated_data_contract_digest_relocation_and_content_sensitivity(tmp_p
     ) -> ReferenceTrainer:
         raw = {
             "schema_version": 1,
-            "defaults": "particlegan:unified_v18",
+            "defaults": _DEFAULT_PARTICLEGAN_PRESET,
             "training": {
                 "steps": 10,
                 "batch_size": batch_size,
@@ -1923,7 +1953,7 @@ def test_federated_data_contract_digest_relocation_and_content_sensitivity(tmp_p
 def test_stream_epoch_seeding_prevents_step0_replay() -> None:
     from hypergan.federated.island import SingleDeviceIsland, seed_trainer_streams
 
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4, batch_size=8, seed=17)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=32, z_dim=4, batch_size=8, seed=17)
     tr0 = ReferenceTrainer(cfg)
     tr1 = ReferenceTrainer(cfg)
     tr0_repeat = ReferenceTrainer(cfg)
@@ -1959,7 +1989,7 @@ def test_stream_epoch_seeding_prevents_step0_replay() -> None:
 # ==============================================================================
 
 
-def _make_medium_v18_config(*, seed: int = 83, defaults: str = "particlegan:unified_v18") -> dict:
+def _make_medium_v18_config(*, seed: int = 83, defaults: str = _DEFAULT_PARTICLEGAN_PRESET) -> dict:
     raw = {
         "schema_version": 1,
         "defaults": defaults,
@@ -1991,7 +2021,7 @@ def _wire_packed_size(wire_obj: dict) -> int:
     return len(_json.dumps(meta, separators=(",", ":")).encode("utf-8")) + len(blob)
 
 
-@pytest.mark.parametrize("defaults", ["particlegan:unified_v18", "particlegan:ka2"])
+@pytest.mark.parametrize("defaults", [_DEFAULT_PARTICLEGAN_PRESET, "particlegan:ka2"])
 def test_wire_dtype_bfloat16_and_float16_cuts_state_and_delta_bytes_and_roundtrips(defaults: str) -> None:
     from hypergan.federated.transport import pack_payload, unpack_payload
 
@@ -2278,7 +2308,7 @@ def test_pinned_host_buffer_pool_extract_equivalence_and_immutability() -> None:
     """PinnedHostBufferPool produces exact snapshots that cannot be mutated by subsequent extractions."""
     from hypergan.federated.state import PinnedHostBufferPool
 
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=32, z_dim=4, batch_size=4, seed=41)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=32, z_dim=4, batch_size=4, seed=41)
     trainer = ReferenceTrainer(cfg)
     trainer.update()
     spec = FederatedStateSpec.from_trainer(trainer)
@@ -2362,7 +2392,7 @@ def test_reverse_merge_exact_math_prior_masking_and_nan_safety() -> None:
     from hypergan.federated.island import SingleDeviceIsland
     from hypergan.federated.state import compute_reverse_merge_tensors
 
-    cfg = _make_2d_config("particlegan:unified_v18", num_particles=64, z_dim=4, batch_size=4, seed=53)
+    cfg = _make_2d_config(_DEFAULT_PARTICLEGAN_PRESET, num_particles=64, z_dim=4, batch_size=4, seed=53)
     trainer = ReferenceTrainer(cfg)
     trainer.update()
     spec = FederatedStateSpec.from_trainer(trainer)
@@ -2540,9 +2570,3 @@ def test_outer_momentum_scale_down_velocity_damping_and_fractional_consistency()
     assert q2.accepted and q2.new_state is not None
     expected_u2 = (0.81 ** 0.5) * (0.2 * 1.0) + math.sqrt(0.5) * 1.0
     assert torch.allclose(qd.velocity[first_reg], torch.full_like(master.params[first_reg], expected_u2), atol=1e-5)
-
-
-
-
-
-

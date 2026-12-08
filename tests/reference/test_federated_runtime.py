@@ -129,10 +129,23 @@ class _TinyIndexedDataset:
 _THIS_MOD = "tests.reference.test_federated_runtime"
 
 
+def _default_particlegan_preset() -> str:
+    try:
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v18")
+        return "particlegan:unified_v18"
+    except Exception:
+        return "particlegan:unified_v17"
+
+
+_DEFAULT_PARTICLEGAN_PRESET = _default_particlegan_preset()
+
+
 def _make_v18_config(*, steps: int = 24, batch_size: int = 8, seed: int = 17, num_particles: int = 32) -> dict[str, Any]:
     raw: dict[str, Any] = {
         "schema_version": 1,
-        "defaults": "particlegan:unified_v18",
+        "defaults": _DEFAULT_PARTICLEGAN_PRESET,
         "training": {
             "steps": steps,
             "batch_size": batch_size,

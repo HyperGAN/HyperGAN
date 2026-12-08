@@ -397,6 +397,10 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
       meanStaleness: finite(w.mean_staleness) ? w.mean_staleness : finite(w.last_staleness) ? w.last_staleness : null,
       lastStaleness: finite(w.last_staleness) ? w.last_staleness : null,
       rttMs: finite(w.rtt_ms_ema) ? w.rtt_ms_ema : null,
+      gpuUtilPct: finite(w.gpu_util_pct) ? w.gpu_util_pct : null,
+      syncStallMs: finite(w.sync_stall_ms_ema) ? w.sync_stall_ms_ema : null,
+      transportProto: w.transport_proto ? String(w.transport_proto) : null,
+      asyncOverlap: Boolean(w.async_overlap_enabled),
       color,
     });
   }
@@ -433,6 +437,11 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
           );
         }
         if (finite(item.rttMs)) lines.push(`RTT: ${item.rttMs.toFixed(1)} ms`);
+        if (finite(item.gpuUtilPct)) lines.push(`GPU util: ${item.gpuUtilPct.toFixed(1)}%`);
+        if (finite(item.syncStallMs)) lines.push(`Sync stall: ${item.syncStallMs.toFixed(1)} ms`);
+        if (item.transportProto) {
+          lines.push(`Transport: ${item.transportProto.toUpperCase()}${item.asyncOverlap ? " (async)" : ""}`);
+        }
         return lines.join("\n");
       },
     },
@@ -558,9 +567,10 @@ export function swarmPanel() {
 
     const metaBox = node("div", undefined, "swarm-toolbar-meta");
     const uriChip = node("code", "", "swarm-uri-chip");
+    const quicUriChip = node("code", "", "swarm-uri-chip");
     const tlsChip = node("span", "", "swarm-meta-pill");
     const footprintChip = node("span", "", "swarm-meta-pill");
-    metaBox.append(uriChip, tlsChip, footprintChip);
+    metaBox.append(uriChip, quicUriChip, tlsChip, footprintChip);
     toolbar.append(titleBox, metaBox);
 
     const kpiGrid = node("div", undefined, "swarm-kpi-grid");
@@ -661,6 +671,7 @@ export function swarmPanel() {
       rulePill,
       stopOnPill,
       uriChip,
+      quicUriChip,
       tlsChip,
       footprintChip,
       kpiGrid,
@@ -712,6 +723,11 @@ export function swarmPanel() {
     const uri = snapshot.uri || s.uri || "";
     refs.uriChip.textContent = uri;
     refs.uriChip.hidden = !uri;
+
+    const quicUri = snapshot.quic_uri || s.quic_uri || "";
+    const showQuicUri = Boolean(quicUri && quicUri !== uri);
+    refs.quicUriChip.textContent = showQuicUri ? quicUri : "";
+    refs.quicUriChip.hidden = !showQuicUri;
 
     const tlsPin = snapshot.tls_pin || s.tls_pin || "";
     refs.tlsChip.textContent = tlsPin ? `TLS · ${brief(tlsPin, 18)}` : "";
@@ -778,6 +794,8 @@ export function swarmPanel() {
       finite(s.last_staleness) ? `Last τ=${s.last_staleness}` : null,
       finite(s.last_delta_norm) ? `Δ=${fmtNorm(s.last_delta_norm)}` : null,
       finite(s.mean_worker_rtt_ms) ? `RTT ${s.mean_worker_rtt_ms.toFixed(0)}ms` : null,
+      finite(s.mean_worker_gpu_util_pct) ? `GPU ${s.mean_worker_gpu_util_pct.toFixed(0)}%` : null,
+      finite(s.mean_sync_stall_ms) ? `stall ${s.mean_sync_stall_ms.toFixed(0)}ms` : null,
     ]
       .filter(Boolean)
       .join(" · ") || "Merged / rejected worker rounds";
@@ -788,9 +806,17 @@ export function swarmPanel() {
       bytesIn !== null || bytesOut !== null
         ? `${fmtMegabytes(bytesIn ?? 0)} ↓ / ${fmtMegabytes(bytesOut ?? 0)} ↑`
         : "—";
-    const wireSub = finite(trainBytes)
-      ? `Payload ${fmtBytes(trainBytes)} / sync`
-      : "Coordinator traffic in / out";
+    const deltaReplies = finite(s.delta_replies_sent) ? Math.trunc(s.delta_replies_sent) : 0;
+    const savedDelta = finite(s.bytes_saved_delta) ? Math.max(0, s.bytes_saved_delta) : 0;
+    const savedComp = finite(s.bytes_saved_compression) ? Math.max(0, s.bytes_saved_compression) : 0;
+    const savedTotal = savedDelta + savedComp;
+    const wireSub = [
+      finite(trainBytes) ? `Payload ${fmtBytes(trainBytes)} / sync` : null,
+      deltaReplies > 0 ? `${fmtInt(deltaReplies)} delta` : null,
+      savedTotal > 0 ? `saved ${fmtBytes(savedTotal)}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "Coordinator traffic in / out";
 
     const activeWorkers = finite(s.active_workers) ? s.active_workers : (snapshot.workers || []).filter((w) => ACTIVE_WORKER_STATES.has(String(w?.state || ""))).length;
     const staleWorkers = finite(s.stale_workers) ? s.stale_workers : 0;
@@ -921,6 +947,9 @@ export function swarmPanel() {
       if (w.worker_id !== undefined && w.worker_id !== null && idBadge && idBadge !== displayName) {
         nameRow.append(node("code", idBadge, "swarm-id-code"));
       }
+      if (w.transport_proto) {
+        nameRow.append(node("code", String(w.transport_proto).toUpperCase(), "swarm-id-code"));
+      }
       tdId.append(nameRow);
       const hostBits = [
         w.hostname && w.hostname !== w.label ? brief(w.hostname, 32) : null,
@@ -964,8 +993,17 @@ export function swarmPanel() {
       }
       tr.append(tdState);
 
-      // 4. Local it/s
-      const tdSpeed = node("td", finite(w.local_steps_per_second) ? `${fmtRate(w.local_steps_per_second)}` : "—");
+      // 4. Local it/s + GPU util / sync stall / async overlap
+      const tdSpeed = node("td");
+      tdSpeed.append(node("span", finite(w.local_steps_per_second) ? `${fmtRate(w.local_steps_per_second)}` : "—"));
+      const speedEffBits = [
+        finite(w.gpu_util_pct) ? `GPU ${w.gpu_util_pct.toFixed(0)}%` : null,
+        finite(w.sync_stall_ms_ema) ? `stall ${w.sync_stall_ms_ema.toFixed(0)}ms` : null,
+        w.async_overlap_enabled ? "async" : null,
+      ].filter(Boolean);
+      if (speedEffBits.length) {
+        tdSpeed.append(node("small", speedEffBits.join(" · "), "swarm-cell-sub"));
+      }
       tr.append(tdSpeed);
 
       // 5. Heartbeat age + Lease bar

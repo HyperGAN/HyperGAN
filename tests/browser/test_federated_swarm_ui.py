@@ -186,12 +186,21 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
         "last_staleness": 1,
         "last_delta_norm": 0.85,
         "mean_worker_rtt_ms": 19.5,
+        "mean_worker_gpu_util_pct": 98.4,
+        "mean_sync_stall_ms": 14.2,
         "bytes_in": 120 * 1024 * 1024,
         "bytes_out": 150 * 1024 * 1024,
+        "delta_replies_sent": 8,
+        "full_replies_sent": 2,
+        "bytes_saved_delta": 180 * 1024 * 1024,
+        "bytes_saved_compression": 24 * 1024 * 1024,
         "trainable_bytes": 42 * 1024 * 1024,
         "excluded_frozen_bytes": 128 * 1024 * 1024,
         "coordinator_epoch": "epoch-1",
-        "uri": "hgfed://127.0.0.1:49100",
+        "uri": "tls://127.0.0.1:49100",
+        "quic_uri": "quic://127.0.0.1:49100",
+        "transport": "dual",
+        "wire_compression": "auto",
         "tls_pin": None,
     }
     fed_doc = {
@@ -199,6 +208,9 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
         "role": "master",
         "phase": "active",
         "uri": fed_summary["uri"],
+        "quic_uri": fed_summary["quic_uri"],
+        "transport": fed_summary["transport"],
+        "wire_compression": fed_summary["wire_compression"],
         "coordinator_epoch": "epoch-1",
         "merge_rule": "diloco",
         "stop_on": "effective_steps",
@@ -226,6 +238,10 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
                 "gpu_count": 1,
                 "batch_size": 128,
                 "precision": "bf16",
+                "transport_proto": "quic",
+                "gpu_util_pct": 99.1,
+                "sync_stall_ms_ema": 12.0,
+                "async_overlap_enabled": True,
                 "state": "training",
                 "local_steps_per_second": 2.4,
                 "round_progress_steps": 60,
@@ -435,6 +451,13 @@ def test_federated_swarm_section_roster_filter_markers_and_live_sse(tmp_path):
             assert page.locator("#jump-swarm").is_visible()
             assert page.locator("#preset-swarm").is_visible()
             assert page.locator("#swarm-markers-control").is_visible()
+            swarm_text = page.locator("#swarm").inner_text()
+            assert "quic://127.0.0.1:49100" in swarm_text
+            assert "QUIC" in swarm_text
+            assert "GPU 99%" in swarm_text
+            assert "stall 12ms" in swarm_text
+            assert "8 delta" in swarm_text
+            assert "saved 204.0 MB" in swarm_text
 
             # 3. Worker roster Active / All filter toggle
             assert page.locator(".swarm-roster-table tbody tr").count() == 2

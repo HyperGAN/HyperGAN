@@ -833,6 +833,19 @@ def _parser():
         help="GPU device(s) for single-device or replicated worker island (e.g. '0', '0,1', 'cpu')",
     )
     join_cmd.add_argument(
+        "--strategy",
+        choices=("gradient_allreduce", "parameter_average", "pseudo_gradient"),
+        default=None,
+        help="intra-island aggregation strategy for multi-GPU replicated worker islands (default: gradient_allreduce)",
+    )
+    join_cmd.add_argument(
+        "--island-sync-every",
+        type=_positive_int,
+        default=None,
+        metavar="K",
+        help="intra-island sync cadence in steps for local-SGD strategies (parameter_average/pseudo_gradient; default: 8)",
+    )
+    join_cmd.add_argument(
         "--device", default=None,
         help="explicit execution device override (e.g. cpu, cuda, cuda:0)",
     )
@@ -2832,6 +2845,15 @@ def _dispatch(args, *, output=None):
                 "max_seconds": args.max_seconds,
                 "stop_after_steps": args.stop_after_steps,
             }
+            if getattr(args, "strategy", None) is not None:
+                join_kwargs["strategy"] = args.strategy
+            if getattr(args, "island_sync_every", None) is not None:
+                if (args.strategy is None or args.strategy == "gradient_allreduce") and args.island_sync_every != 1:
+                    raise ValueError(
+                        "gradient_allreduce requires --island-sync-every 1; "
+                        "pass --strategy parameter_average or pseudo_gradient for intra-island local SGD"
+                    )
+                join_kwargs["island_sync_every"] = args.island_sync_every
             if getattr(args, "quiet", False):
                 join_kwargs["quiet"] = True
             receipt = join_federated_swarm(

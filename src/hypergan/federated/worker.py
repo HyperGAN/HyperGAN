@@ -1676,12 +1676,46 @@ class FederatedWorkerRunner:
         return receipt
 
 
+_JOIN_AGGREGATION_STRATEGIES: tuple[str, ...] = (
+    "gradient_allreduce",
+    "parameter_average",
+    "pseudo_gradient",
+)
+_DEFAULT_LOCAL_SGD_SYNC_EVERY: int = 8
+
+
+def _validate_join_aggregation(
+    strategy: str | None,
+    island_sync_every: int | None,
+) -> tuple[str | None, int | None]:
+    if strategy is not None:
+        if not isinstance(strategy, str) or strategy not in _JOIN_AGGREGATION_STRATEGIES:
+            raise ValueError(
+                f"strategy must be one of {_JOIN_AGGREGATION_STRATEGIES}, got {strategy!r}"
+            )
+    if island_sync_every is not None:
+        if type(island_sync_every) is not int or island_sync_every < 1:
+            raise ValueError(
+                f"island_sync_every must be a positive integer >= 1, got {island_sync_every!r}"
+            )
+        if (strategy is None or strategy == "gradient_allreduce") and island_sync_every != 1:
+            raise ValueError(
+                "gradient_allreduce requires island_sync_every = 1; "
+                "use strategy='parameter_average' or 'pseudo_gradient' for intra-island local SGD"
+            )
+    return strategy, island_sync_every
+
+
 def _parse_join_devices(
     devices: str | list[str] | None,
     device: str | None,
     contract_cfg: dict[str, Any],
+    *,
+    strategy: str | None = None,
+    island_sync_every: int | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve local worker device & optional replicated profile for ``join_federated_swarm``."""
+    eff_strategy_arg, eff_sync_arg = _validate_join_aggregation(strategy, island_sync_every)
     tokens: list[str] = []
     if devices is not None:
         if isinstance(devices, str):
@@ -1717,6 +1751,17 @@ def _parse_join_devices(
                 "accumulation_steps": 1,
             },
         }
+        if eff_strategy_arg is not None or eff_sync_arg is not None:
+            resolved_strategy = eff_strategy_arg or "gradient_allreduce"
+            resolved_sync = (
+                1
+                if resolved_strategy == "gradient_allreduce"
+                else (eff_sync_arg if eff_sync_arg is not None else _DEFAULT_LOCAL_SGD_SYNC_EVERY)
+            )
+            inner_profile["aggregation"] = {
+                "strategy": resolved_strategy,
+                "sync_every_steps": resolved_sync,
+            }
         return dev_str, inner_profile
 
     if len(tokens) == 1:
@@ -1748,6 +1793,8 @@ def join_federated_swarm(
     tls_pin: str | None = None,
     devices: str | list[str] | None = None,
     device: str | None = None,
+    strategy: str | None = None,
+    island_sync_every: int | None = None,
     batch_size: int | None = None,
     precision: str | None = None,
     data_root: str | Path | None = None,
@@ -1763,6 +1810,7 @@ def join_federated_swarm(
     quiet: bool = False,
 ) -> dict[str, Any]:
     """Fetch contract from Master, validate factory safety, apply local hardware overrides, and join."""
+    _validate_join_aggregation(strategy, island_sync_every)
     eff_token = token
     if eff_token is None:
         env_tok = os.environ.get(DEFAULT_TOKEN_ENV)
@@ -1790,7 +1838,13 @@ def join_federated_swarm(
     contract_cfg.pop("federated", None)
 
     training_tbl = contract_cfg.setdefault("training", {})
-    dev_str, inner_profile = _parse_join_devices(devices, device, contract_cfg)
+    dev_str, inner_profile = _parse_join_devices(
+        devices,
+        device,
+        contract_cfg,
+        strategy=strategy,
+        island_sync_every=island_sync_every,
+    )
     training_tbl["device"] = dev_str
     prior_args = (contract_cfg.get("prior") or {}).get("args")
     if isinstance(prior_args, dict) and "device" in prior_args:

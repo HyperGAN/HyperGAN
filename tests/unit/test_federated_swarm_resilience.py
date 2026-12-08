@@ -2100,3 +2100,76 @@ def test_round0_wall_clock_stagger_desynchronizes_time_capped_workers(tmp_path: 
     finally:
         master.shutdown()
 
+
+# ==============================================================================
+# 14. Multi-Device join_federated_swarm with Intra-Island Local-SGD Strategy
+# ==============================================================================
+
+
+def test_join_federated_swarm_replicated_cpu_gloo_parameter_average(tmp_path: Path) -> None:
+    cfg = _make_fast_mlp_config(steps=2000, batch_size=8, seed=117)
+    master_dir = tmp_path / "master-join-localsgd"
+    master_dir.mkdir()
+    fed_cfg = FederatedConfig(
+        role="master",
+        bind="127.0.0.1:0",
+        token="localsgd-tok",
+        warmup_steps=0,
+        sync_every_steps=2,
+        cooldown_steps=0,
+        heartbeat_interval=0.2,
+        worker_lease_seconds=30.0,
+    )
+    master = FederatedMasterExecution(cfg, federated_config=fed_cfg, run_dir=master_dir)
+    try:
+        master.start()
+        assert master.coordinator is not None
+
+        join_done = threading.Event()
+        join_receipts: list[dict[str, Any]] = []
+        join_errors: list[BaseException] = []
+
+        def _run_gloo_join() -> None:
+            try:
+                join_receipts.append(
+                    join_federated_swarm(
+                        master.coordinator.uri,
+                        tmp_path / "worker-join-gloo-pa",
+                        token="localsgd-tok",
+                        devices="cpu,cpu",
+                        strategy="parameter_average",
+                        island_sync_every=2,
+                        batch_size=8,
+                        label="gloo-pa-2rank",
+                        stop_after_steps=4,
+                        quiet=True,
+                    )
+                )
+            except BaseException as exc:
+                join_errors.append(exc)
+            finally:
+                join_done.set()
+
+        jt = threading.Thread(target=_run_gloo_join, daemon=True)
+        jt.start()
+
+        deadline = time.monotonic() + 60.0
+        while not join_done.is_set() and time.monotonic() < deadline:
+            if master.coordinator.queue_depth > 0 or master.coordinator.consume_snapshot_refresh_request():
+                master.update()
+            else:
+                time.sleep(0.02)
+        jt.join(timeout=5.0)
+
+        assert join_done.is_set()
+        assert not join_errors, f"join_federated_swarm with parameter_average failed: {join_errors[0]!r}"
+        receipt = join_receipts[0]
+        assert receipt["exit_reason"] == "stop_after_steps"
+        assert receipt["total_local_steps"] == 4
+        assert receipt["sync_count"] >= 2
+        assert master._master_version >= 2
+        roster = master.coordinator.roster_snapshot()
+        assert roster and roster[0]["label"] == "gloo-pa-2rank"
+    finally:
+        master.shutdown()
+

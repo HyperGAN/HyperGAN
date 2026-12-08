@@ -1453,3 +1453,145 @@ def test_resume_restores_persisted_non_secret_federated_config_and_cli_overrides
     assert cli_fc.token == "ENV_RESUMED_TOKEN"
 
 
+def test_hypergan_join_intra_island_strategy_cli_and_profile_parsing(tmp_path, monkeypatch, capsys):
+    from hypergan.config import resolve_config
+    from hypergan.execution_profiles import resolve_execution_profile
+    from hypergan.federated.worker import _parse_join_devices
+
+    calls: list[tuple[tuple, dict]] = []
+
+    def _fake_join(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"worker_id": 2, "exit_reason": "stop_after_steps", "local_steps": 16, "syncs": 2}
+
+    worker_mod = types.ModuleType("hypergan.federated.worker")
+    worker_mod.join_federated_swarm = _fake_join
+    monkeypatch.setitem(sys.modules, "hypergan.federated.worker", worker_mod)
+
+    # 1. CLI parses -d 0,1,2,3 --strategy parameter_average --island-sync-every 8 cleanly!
+    run_dir = tmp_path / "join-local-sgd"
+    rc = cli.main([
+        "join",
+        "tcp://127.0.0.1:29600",
+        "--run-dir", str(run_dir),
+        "-d", "0,1,2,3",
+        "--strategy", "parameter_average",
+        "--island-sync-every", "8",
+        "--json",
+    ])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["worker_id"] == 2
+    assert len(calls) == 1
+    assert calls[0][1]["devices"] == "0,1,2,3"
+    assert calls[0][1]["strategy"] == "parameter_average"
+    assert calls[0][1]["island_sync_every"] == 8
+
+    # 2. CLI parses --strategy pseudo_gradient without explicit --island-sync-every.
+    calls.clear()
+    rc2 = cli.main([
+        "join",
+        "tcp://127.0.0.1:29600",
+        "-d", "0,1",
+        "--strategy", "pseudo_gradient",
+        "--quiet",
+    ])
+    assert rc2 == 0
+    assert len(calls) == 1
+    assert calls[0][1]["strategy"] == "pseudo_gradient"
+    assert "island_sync_every" not in calls[0][1]
+
+    # 3. CLI rejects invalid --strategy, --island-sync-every <= 0, and gradient_allreduce with K != 1.
+    parser = cli._parser()
+    for bad_args in (
+        ["join", "tcp://127.0.0.1:29600", "--strategy", "unknown_strat"],
+        ["join", "tcp://127.0.0.1:29600", "--island-sync-every", "0"],
+        ["join", "tcp://127.0.0.1:29600", "--island-sync-every", "-4"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad_args)
+
+    calls.clear()
+    rc_bad_allreduce = cli.main([
+        "join",
+        "tcp://127.0.0.1:29600",
+        "-d", "0,1",
+        "--strategy", "gradient_allreduce",
+        "--island-sync-every", "8",
+    ])
+    assert rc_bad_allreduce == 1
+    assert "gradient_allreduce" in capsys.readouterr().err
+    assert calls == []
+
+    rc_bad_implicit = cli.main([
+        "join",
+        "tcp://127.0.0.1:29600",
+        "-d", "0,1",
+        "--island-sync-every", "8",
+    ])
+    assert rc_bad_implicit == 1
+    assert "gradient_allreduce" in capsys.readouterr().err
+    assert calls == []
+
+    # 4. _parse_join_devices builds exact execution_profiles.py aggregation schema for multi-GPU & CPU Gloo.
+    prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        dev4, prof4 = _parse_join_devices(
+            "0,1,2,3",
+            None,
+            {"training": {"device": "cuda"}},
+            strategy="parameter_average",
+            island_sync_every=8,
+        )
+        assert dev4 == "cuda"
+        assert prof4 is not None
+        assert prof4["execution"]["name"] == "cuda-replicated-nccl"
+        assert prof4["execution"]["world_size"] == 4
+        assert prof4["aggregation"] == {"strategy": "parameter_average", "sync_every_steps": 8}
+
+        # Verify resolved profile matches execution_profiles.resolve_execution_profile strictly!
+        cfg_cuda = resolve_config({"training": {"device": "cuda", "batch_size": 16}})
+        resolved4 = resolve_execution_profile(prof4, cfg_cuda)
+        assert resolved4["aggregation"]["strategy"] == "parameter_average"
+        assert resolved4["aggregation"]["sync_every_steps"] == 8
+        assert resolved4["execution"]["aggregation"]["strategy"] == "parameter_average"
+        assert resolved4["execution"]["aggregation"]["sync_every_steps"] == 8
+
+        # Default island_sync_every for pseudo_gradient / parameter_average is 8.
+        dev_pg, prof_pg = _parse_join_devices(
+            "cpu,cpu",
+            None,
+            {"training": {"device": "cpu"}},
+            strategy="pseudo_gradient",
+        )
+        assert dev_pg == "cpu"
+        assert prof_pg is not None
+        assert prof_pg["execution"]["name"] == "cpu-replicated-gloo"
+        assert prof_pg["aggregation"] == {"strategy": "pseudo_gradient", "sync_every_steps": 8}
+        cfg_cpu = resolve_config({"training": {"device": "cpu", "batch_size": 8}})
+        resolved_pg = resolve_execution_profile(prof_pg, cfg_cpu)
+        assert resolved_pg["aggregation"]["strategy"] == "pseudo_gradient"
+        assert resolved_pg["aggregation"]["sync_every_steps"] == 8
+
+        # Single-device join ignores valid strategy cleanly, still validates island_sync_every <= 0.
+        dev_single, prof_single = _parse_join_devices(
+            "0",
+            None,
+            {"training": {"device": "cuda"}},
+            strategy="parameter_average",
+            island_sync_every=8,
+        )
+        assert dev_single == "cuda:0"
+        assert prof_single is None
+
+        with pytest.raises(ValueError, match="island_sync_every"):
+            _parse_join_devices("0", None, {"training": {"device": "cpu"}}, strategy="parameter_average", island_sync_every=0)
+        with pytest.raises(ValueError, match="strategy"):
+            _parse_join_devices("cpu,cpu", None, {"training": {"device": "cpu"}}, strategy="bogus")
+    finally:
+        if prev_cvd is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
+
+
+

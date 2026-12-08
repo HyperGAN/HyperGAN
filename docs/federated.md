@@ -297,8 +297,15 @@ hypergan join "tls://<master-host>:29600?pin=sha256:<64hex>" \
   --data-root /workspace/datasets/cifar10 \
   --label spot-t4-01 \
   --max-round-seconds 60
+# On a multi-GPU node (e.g. 4× PCIe GPUs using intra-island local-SGD parameter averaging every 8 steps)
+hypergan join "tls://<master-host>:29600?pin=sha256:<64hex>" \
+  --devices 0,1,2,3 \
+  --strategy parameter_average \
+  --island-sync-every 8 \
+  --label pcie-4gpu-01
 ```
 
+- **Intra-island aggregation (`--strategy`, `--island-sync-every`)**: When joining with multiple local devices (`-d 0,1,2,3` or `-d cpu,cpu`), pass `--strategy {gradient_allreduce,parameter_average,pseudo_gradient}` (default `gradient_allreduce`) and optional `--island-sync-every K` (default `8` for local-SGD strategies; must be `1` for `gradient_allreduce`) to configure the replicated island's `aggregation` table (`strategy` + `sync_every_steps`).
 - **Security (`--trust-remote-config`)**: Before constructing any model or dataset from the fetched contract, `validate_remote_contract_config` allows built-in component/objective/data IDs (`hndl`, `mlp`, `linear`, `identity`, `reuse`, `mse`, `l1`, `gaussian_grid`, `paired_linear`, `image_folder`) and `hypergan.*` modules, and refuses arbitrary third-party `module:object` import paths unless `--trust-remote-config` is explicitly passed.
 
 ---

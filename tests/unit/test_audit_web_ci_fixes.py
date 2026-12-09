@@ -668,11 +668,14 @@ def test_docs_and_site_version_preset_drift_resolved():
     llms = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
     assert "111 fields" not in llms
     assert "112 fields" not in llms
-    assert "113 fields" in llms
-    assert "ParticleGAN (`0.16.0`, `unified_v17`)" in llms
+    assert "113 fields" not in llms
+    assert "178 fields" in llms
+    assert "ParticleGAN (`0.17.0`, `unified_v19`)" in llms
+    assert "HNDL (`0.16.0`)" in llms
+    assert "89 HNDL operators" in llms
 
     readme_line20 = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[19]
-    assert "`unified_v17`" in readme_line20 and "`unified_v12`" not in readme_line20
+    assert "`unified_v19`" in readme_line20 and "`unified_v12`" not in readme_line20
 
     colab = (REPO_ROOT / "docs" / "colab.md").read_text(encoding="utf-8")
     assert "particlegan==0.12.0" not in colab

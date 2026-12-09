@@ -1097,3 +1097,34 @@ def test_end_to_end_dcgan_bn_async_overlap_master_and_worker(tmp_path: Path) -> 
             assert bool(torch.isfinite(sample).all())
     finally:
         master.shutdown()
+
+
+def test_concurrent_inprocess_trainers_do_not_collide_on_fwad_dual_level() -> None:
+    """Two ReferenceTrainers stepping concurrently on separate threads never raise Nested forward mode AD."""
+    import threading
+
+    cfg_a = _make_dcgan_bn_config(_DEFAULT_PRESET, num_particles=32, z_dim=8, batch_size=8, seed=201, steps=8)
+    cfg_b = _make_dcgan_bn_config(_DEFAULT_PRESET, num_particles=32, z_dim=8, batch_size=8, seed=202, steps=8)
+    trainer_a = ReferenceTrainer(cfg_a)
+    trainer_b = ReferenceTrainer(cfg_b)
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _run(tr: ReferenceTrainer) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for _ in range(4):
+                row, _ = tr.update()
+                assert torch.isfinite(torch.tensor(row["d_loss"]))
+                assert torch.isfinite(torch.tensor(row["g_loss"]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    ta = threading.Thread(target=_run, args=(trainer_a,), daemon=True)
+    tb = threading.Thread(target=_run, args=(trainer_b,), daemon=True)
+    ta.start()
+    tb.start()
+    ta.join(timeout=30.0)
+    tb.join(timeout=30.0)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert not errors, f"Concurrent in-process trainers failed: {errors!r}"

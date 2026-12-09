@@ -31,11 +31,11 @@ if modal.is_local():
     REMOTE_WHEEL = f'/opt/wheels/{WHEEL.name}'
     PARTICLEGAN_SOURCE = os.environ.get(
         'PARTICLEGAN_SOURCE',
-        'particlegan>=0.16.0,<0.17',
+        'particlegan>=0.17.0,<0.18',
     )
     image = (modal.Image.debian_slim(python_version='3.12')
              .apt_install('git')
-             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.15.0,<1',
+             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.16.0,<1',
                           PARTICLEGAN_SOURCE, 'foldlitedb>=0.5.2,<0.6')
              .add_local_file(WHEEL, remote_path=REMOTE_WHEEL, copy=True)
              .run_commands(f'python -m pip install --no-deps {REMOTE_WHEEL}')

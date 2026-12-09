@@ -189,3 +189,56 @@ def test_hndl_015_parameter_roles_and_initialize_weights():
     bf16_model.initialize_weights(weight=hndl.orthogonal(), seed=5)
     assert bf16_model[0].weight.dtype == torch.bfloat16
     assert torch.isfinite(bf16_model[0].weight).all()
+
+
+def test_hndl_016_operators_sandwich_norm_and_weight_matching():
+    """Verify HNDL 0.16 operators (zeros_like, stop_grad, masked_attention, ark_attention),
+    sandwich_norm transformer blocks, and deterministic structural weight matching."""
+    from hndl.torch import load_matched_state_dict
+    from hypergan.hndl_networks import HNDLNetwork
+    from hypergan.ops_info import get_operators
+
+    ops_map = {op['name']: op for op in get_operators()}
+    assert len(ops_map) >= 89
+    for op_name in ('zeros_like', 'stop_grad', 'masked_attention', 'ark_attention'):
+        assert op_name in ops_map, f'missing HNDL 0.16 operator {op_name}'
+    assert 'sandwich_norm' in ops_map['transformer_block']['args']
+
+    # Exercise zeros_like, stop_grad, and transformer_block(..., sandwich_norm=True) in an HNDL graph.
+    src_v1 = """
+    z0 = zeros_like(x, value=0.0, name="z0")
+    h = add(x, z0, name="add_z0")
+    h = transformer_block(h, heads=2, mlp_ratio=2, sandwich_norm=True, name="blk0")
+    detached = stop_grad(h, name="sg")
+    h = add(h, scale(detached, 0.1), name="mix")
+    out = pool_tokens(h, mode="mean", name="pool")
+    out = linear(out, 2, name="head")
+    """
+    net_v1 = HNDLNetwork(src_v1, ['B', 4, 8], ['B', 2])
+    x = torch.randn(2, 4, 8, requires_grad=True)
+    y = net_v1(x)
+    assert y.shape == (2, 2)
+    y.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    # Structural weight transfer via HNDL 0.16 load_matched_state_dict into a deeper graph.
+    src_v2 = """
+    z0 = zeros_like(x, value=0.0, name="z0")
+    h = add(x, z0, name="add_z0")
+    h = transformer_block(h, heads=2, mlp_ratio=2, sandwich_norm=True, name="blk0")
+    h = transformer_block(h, heads=2, mlp_ratio=2, sandwich_norm=True, name="blk1")
+    detached = stop_grad(h, name="sg")
+    h = add(h, scale(detached, 0.1), name="mix")
+    out = pool_tokens(h, mode="mean", name="pool")
+    out = linear(out, 2, name="head")
+    """
+    net_v2 = HNDLNetwork(src_v2, ['B', 4, 8], ['B', 2])
+    src_sd = {k: v.detach().clone() for k, v in net_v1.network.named_parameters()}
+    receipt = load_matched_state_dict(
+        net_v2.network,
+        src_sd,
+        source_plan=net_v1.network.plan,
+    )
+    assert len(receipt.matched) == len(src_sd)
+    assert any('blk1' in k for k in receipt.unmatched_target)
+    assert torch.equal(net_v2.network['head'].weight, net_v1.network['head'].weight)

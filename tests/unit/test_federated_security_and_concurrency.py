@@ -895,4 +895,3 @@ def test_trimmed_mean_does_not_increment_honest_worker_strikes_and_blocks_soft_c
         assert master.guard.is_quarantined(w_honest2.worker_id) is False
     finally:
         master.shutdown()
-

@@ -13,8 +13,8 @@ hypergan sample runs/images --count 16 --seed 73 --output fresh-samples.png
 ```
 
 Use a configured image recipe and prepared data. These commands do not download
-weights/data or qualify image quality. `--preview-every` explicitly enables
-periodic previews; resume inherits its schedule and retention unless overridden.
+weights/data or qualify image quality. New runs capture a step-0 preview and refresh about every five seconds of training.
+`--preview-every N` sets a fixed interval. Resume inherits the preview schedule and retention unless overridden.
 `--no-server` keeps training headless. A sample command loads the saved EMA
 generator and prior on CPU, independently of training and metrics. It works in a
 fresh process and never overwrites an existing output. Select `.png` explicitly
@@ -33,7 +33,8 @@ filenames retain run/attempt/sequence identity across resume.
 Previews use `sampling.seed` at each boundary for comparable particle selections
 and random draws. Learned prior means/noise state and generator weights still
 evolve; learned latent vectors are not held constant. Another `--seed` provides
-fresh draws. Conditional previews record inputs from the last completed batch;
+fresh draws. At step 0 the renderer draws conditioning inputs from a separate copy of the data source.
+Later conditional previews record inputs from the last completed batch;
 standalone samples record whether conditions were supplied or cycled from saved
 examples.
 
@@ -98,8 +99,8 @@ on an existing run directory behaves exactly like `hypergan resume`.
 
 Retention is a count, not a disk quota: a retained generation is bounded by 2 MiB
 of JSON plus its PNGs, and the periodic element budget below keeps ordinary grids
-far smaller. A 100,000-step run at `--preview-every 500` publishes 200
-generations; at `--preview-every 100` it publishes 1,000. Ask for a different
+far smaller. A 100,000-step run at `--preview-every 500` requests 201
+generations including step 0. At `--preview-every 100` it requests 1,001. Ask for a different
 bound when grids are large or the disk is small.
 
 `previews/index.json` lists every retained generation, records the requested

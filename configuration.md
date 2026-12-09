@@ -345,7 +345,8 @@ cublas_workspace_config = ":4096:8"
 | `lr_anneal_start`, `lr_floor` | `float` | Fraction of `steps` where learning-rate cosine/linear annealing begins (`0.6`) and final floor multiplier (`0.05`; set `lr_floor = 1.0` for a constant learning rate that allows seamless `--steps` extension on resume). |
 | `d_guard_ratio`, `d_guard_min_steps` | `float`, `int` | Critic spike guard threshold (`5.0`) and warmup step count (`200`). |
 | `latent_damping_max_rate` | `float` | Maximum latent damping rate (`[0, 1]`). |
-| `checkpoint_every`, `preview_every`, `progress_every` | `int` | Default cadences for durable checkpoints (`1000`), EMA preview snapshots (`0` / off unless set), and console progress lines (`100`). |
+| `checkpoint_every`, `progress_every` | `int` | Step intervals for durable checkpoints (`1000`) and console progress lines (`100`). |
+| `preview_every` | `"auto"` or `int` | Capture an EMA preview at step 0. Afterward, target one preview per five seconds of training (`"auto"`, default), every N updates (positive integer), or only on demand (`0`). |
 
 In `hypergan-model/1`, the `[train]` section unifies all training loop, optimizer, and cadence settings into a single canonical table. Optimizer settings (`lr`, `betas`, `d_lr_mult`, `prior_lr_mult`, `implementation`, `d_guard_ratio`, `d_guard_min_steps`, `latent_damping_max_rate`) are defined directly under `[train]` or grouped under an optional `[train.optimizer]` subtable (do not create a top-level `[optimizer]` table, which is rejected by the schema validator). When overriding parameters via CLI flags (`-s / --set`), you may use either `train.<key>` (canonical), `training.<key>`, or `optimizer.<key>` (e.g. `-s train.lr=0.0002` or `-s optimizer.lr=0.0002`).
 
@@ -355,7 +356,7 @@ Cadence defaults:
 - `[metrics] every_steps = 10`: Writes scalar metrics (`events.jsonl`, `summary.json`) every 10 steps.
 - `[train] progress_every = 100`: Prints console progress lines (with real-time `D=` and `G=` losses) every 100 steps.
 - `[train] checkpoint_every = 1000`: Saves a durable training checkpoint every 1,000 steps.
-- `[train] preview_every = 500`: Renders and archives visual sample grids every 500 steps (default `0` / off for non-image templates).
+- `[train] preview_every = 500` captures samples at steps 0, 500, 1000, and so on when the worker is available.
 
 ---
 

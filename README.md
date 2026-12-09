@@ -1,6 +1,6 @@
 # HyperGAN documentation
 
-Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
+Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
 
 ## User guide
 
@@ -22,6 +22,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Recover training runs](recovery.md): checkpoints, resume and compatibility rules.
 - [Native CUDA training](cuda.md): single-GPU training and the CUDA test gate.
 - [Public execution profiles](execution.md) and [execution profiles and preflight](execution-profiles.md): running on several devices.
+- [Federated training](federated.md): hierarchical asynchronous TCP training across GPUs, megacluster islands, and hosts without transmitting frozen backbones.
 - [Multi-GPU readiness before a paid run](multigpu-readiness.md): local gates, larger GPU counts, transport settings and cloud recovery limits.
 - [Bounded scaling benchmark](scaling-benchmark.md): fixed-batch or weak-scaling measurements locally and on Modal, with resource estimates and rank evidence.
 - [Google Colab benchmark orchestrator](colab.md): crash-proof multi-VM Colab GPU training, checkpoint resume sync, and EMA bundle evaluation.
@@ -60,4 +61,4 @@ Contracts for contributors working on the engine, distributed execution and stor
 - [CI and PyPI releases](releasing.md)
 - [Versioned API docs and assets on S3](s3-releases.md)
 
-The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/eca2959f5802607a4480a64ff9bd5c00ef6bba35/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/eca2959f5802607a4480a64ff9bd5c00ef6bba35/reports), with older ones under `reports/archive/`.
+The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/32c75126e0008effa098c6c0fed1a066fdb34865/reports), with older ones under `reports/archive/`.

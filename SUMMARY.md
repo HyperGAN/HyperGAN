@@ -24,7 +24,7 @@
 
 * [Image FID evaluation](image-fid.md)
 
-* [HyperGAN 2.2.0 / ParticleGAN 0.12.0 (`unified_v12`) Reproducible Benchmark & Diagnostic Report](benchmarks.md)
+* [HyperGAN 2.3.0 / ParticleGAN (`unified_v17` vs `unified_v12`) Reproducible Benchmark & Diagnostic Report](benchmarks.md)
 
 * [Web Observatory, Local Browser & Streaming API (`hypergan view`)](local-web.md)
 
@@ -37,6 +37,8 @@
 * [Public execution profiles](execution.md)
 
 * [Execution profiles and preflight](execution-profiles.md)
+
+* [Hierarchical Asynchronous Federated Training](federated.md)
 
 * [Multi-GPU readiness before a paid run](multigpu-readiness.md)
 

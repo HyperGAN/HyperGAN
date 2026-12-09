@@ -49,6 +49,7 @@ V18_FILES = [
 ]
 V19_FILES = [
     "cifar10-dcgan-bn-v19.toml",
+    "cifar10-dcgan-nonorm-relu-v19.toml",
 ]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
@@ -94,19 +95,26 @@ def test_expected_whitepaper_config_inventory():
     assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES + V19_FILES)
 
 
-def test_v19_dcgan_bn_whitepaper_config_toml_parity():
-    """cifar10-dcgan-bn-v19.toml is byte-identical in architecture/protocol to v18 with zero overrides."""
-    raw_v18 = _load_raw("cifar10-dcgan-bn-v18.toml")
-    raw_v19 = _load_raw("cifar10-dcgan-bn-v19.toml")
+@pytest.mark.parametrize(
+    "v18_name,v19_name,expected_ema",
+    [
+        ("cifar10-dcgan-bn-v18.toml", "cifar10-dcgan-bn-v19.toml", 0.995),
+        ("cifar10-dcgan-nonorm-relu-v18.toml", "cifar10-dcgan-nonorm-relu-v19.toml", None),
+    ],
+)
+def test_v19_dcgan_whitepaper_config_toml_parity(v18_name: str, v19_name: str, expected_ema: float | None):
+    """Each v19 DCGAN config is byte-identical in architecture/protocol to v18 with zero overrides."""
+    raw_v18 = _load_raw(v18_name)
+    raw_v19 = _load_raw(v19_name)
 
     assert raw_v19["format"] == "hypergan-model/1"
-    assert raw_v19["name"] == "whitepaper/cifar10-dcgan-bn-v19"
+    assert raw_v19["name"] == f"whitepaper/{v19_name[:-5]}"
     assert raw_v19["defaults"] == "particlegan:unified_v19"
     assert "recipe" not in raw_v19
     assert "penalty" not in raw_v19
     leaked = set(raw_v19["train"]) & (FORBIDDEN_V12_TRAIN_OVERRIDES - {"ema"})
-    assert not leaked, f"cifar10-dcgan-bn-v19.toml must have zero optimizer/recipe overrides, found: {sorted(leaked)}"
-    assert raw_v19["train"]["ema"] == 0.995
+    assert not leaked, f"{v19_name} must have zero optimizer/recipe overrides, found: {sorted(leaked)}"
+    assert raw_v19["train"].get("ema") == expected_ema
     assert raw_v19["networks"] == raw_v18["networks"]
     assert raw_v19["data"] == raw_v18["data"]
     assert raw_v19["prior"] == raw_v18["prior"]
@@ -115,8 +123,9 @@ def test_v19_dcgan_bn_whitepaper_config_toml_parity():
     assert raw_v19["evaluations"] == raw_v18["evaluations"]
 
 
-def test_v19_dcgan_bn_whitepaper_config_resolves_recipe():
-    """Validate and resolve cifar10-dcgan-bn-v19.toml when particlegan exposes unified_v19."""
+@pytest.mark.parametrize("v19_name", V19_FILES)
+def test_v19_dcgan_whitepaper_config_resolves_recipe(v19_name: str):
+    """Validate and resolve v19 DCGAN whitepaper configs when particlegan exposes unified_v19."""
     from hypergan.particlegan_integration import particlegan_recipe_fields
 
     try:
@@ -124,7 +133,7 @@ def test_v19_dcgan_bn_whitepaper_config_resolves_recipe():
     except Exception:
         pytest.skip("Installed particlegan does not expose unified_v19 preset")
 
-    resolved = load_config(BENCH_DIR / "cifar10-dcgan-bn-v19.toml")
+    resolved = load_config(BENCH_DIR / v19_name)
     assert set(resolved["components"].keys()) == {"generator", "discriminator"}
     for role_name in ("generator", "discriminator"):
         assert resolved["components"][role_name]["factory"] == "hndl"

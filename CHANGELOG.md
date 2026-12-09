@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add `benchmarks/whitepaper/cifar10-dcgan-nonorm-relu-v19.toml` zero-normalization plain-ReLU+Tanh DCGAN `unified_v19` benchmark config (`benchmarks/whitepaper/`, `tests/unit/test_whitepaper_benchmark_configs.py`).**
+
 - **Add crash-proof Google Colab GPU federated worker bridge (`scripts/colab_fed_worker.py`, `tests/unit/test_colab_fed_worker.py`).**
   - Implemented a multi-VM Colab federated worker orchestrator bridging up to 3 Colab GPU VMs (`L4`/`G4`/`A100`/`T4` with fallback ordering) to a local HyperGAN Federated Master over a single multiplexed OpenSSH ControlMaster `-R` reverse tunnel via `colab ssh --proxy-mode` (zero HTTP 429 collisions, automatic `--force` tunnel reconnect supervisor, isolated per-worker `--config`, staggered boots, VM-side `/content/watchdog.py` `TBE_RUNTIME_ADDR/unassign`, OS process-group hard timeouts, secret-safe stdin token delivery, fast `scp` wheel + CIFAR-10 bootstrap, graceful `SIGTERM` preemption flush, and receipt/log pull-back into `runs/`), verified with 20 mocked unit tests and a live Colab `A100` tunnel probe (`14.36 ms` median RTT, `179.6 Mbps` up / `109.2 Mbps` down).
 

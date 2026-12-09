@@ -106,7 +106,7 @@ base_channels = 64
 
 ## 3. Registering Custom HNDL Operators
 
-You can extend HNDL's 85 built-in operators by registering custom operator classes:
+You can extend HNDL's 89 built-in operators by registering custom operator classes:
 
 ```python
 # my_project/ops.py

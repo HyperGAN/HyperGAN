@@ -160,7 +160,9 @@ def test_generator_probe_post_component_referencing_generated():
 
 
 @pytest.mark.parametrize("defaults_spec,expected_kind", [
-    ("particlegan", "unified_v17"),
+    ("particlegan", "unified_v19"),
+    ("particlegan:unified_v18", "unified_v18"),
+    ("particlegan:unified_v17", "unified_v17"),
     ("particlegan:unified_v16", "unified_v16"),
     ("particlegan:axiom", "axiom"),
     ("particlegan:unified_v15", "unified_v15"),
@@ -875,5 +877,5 @@ def test_examples_cifar10_transgan_uses_particlegan_defaults():
     model = hg.load(example_path)
     assert model.spec.get("defaults") == "particlegan"
     resolved = load_config(example_path)
-    assert resolved.get("recipe", {}).get("name") == "unified_v17"
-    assert resolved["recipe"]["critic_formulation"] == "unified_v17"
+    assert resolved.get("recipe", {}).get("name") == "unified_v19"
+    assert resolved["recipe"]["critic_formulation"] == "unified_v19"

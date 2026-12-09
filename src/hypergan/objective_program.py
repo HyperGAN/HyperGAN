@@ -6,10 +6,19 @@ sequences from that program.
 """
 from dataclasses import dataclass
 import math
+import threading
 
 import torch
 
 from .recipes import detach
+
+# PyTorch forward-mode AD (`torch.autograd.forward_ad.dual_level`) maintains
+# process-global dual-level state rather than thread-local state. Serialize
+# native training steps within a single Python process so concurrent
+# multi-threaded trainers (e.g. in-process federated tests) never collide with
+# "Nested forward mode AD is not supported at the moment". Single-threaded and
+# multi-process (DDP/federated) training sees zero contention.
+_FWAD_STEP_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -836,6 +845,14 @@ def _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, sim
 
 def run_native_program(trainer, batch, latent_draw, generator_batch, generator_latent_draw):
     """Execute ``d-then-g-v1`` from the compiled program."""
+    with _FWAD_STEP_LOCK:
+        return _run_native_program_unlocked(
+            trainer, batch, latent_draw, generator_batch, generator_latent_draw
+        )
+
+
+def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, generator_latent_draw):
+    """Execute ``d-then-g-v1`` from the compiled program (caller holds ``_FWAD_STEP_LOCK``)."""
     from .training import noise_levels, schedule_learning_rates, update_ema
     program = trainer.program
     if program.schedule != "d-then-g-v1":

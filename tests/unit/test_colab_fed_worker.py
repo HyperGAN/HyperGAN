@@ -40,7 +40,21 @@ def _clean_shutdown_state():
 
 
 def test_module_is_torch_free() -> None:
-    assert "torch" not in sys.modules
+    code = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('colab_fed_worker', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules['colab_fed_worker'] = mod; "
+        "spec.loader.exec_module(mod); "
+        "assert 'torch' not in sys.modules, 'colab_fed_worker imported torch'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_validate_worker_count_enforces_hard_cap() -> None:

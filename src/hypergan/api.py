@@ -2975,7 +2975,7 @@ def schema(section=None):
 
 
 def operators(query=None):
-    """Return catalog of all 85 HNDL operators, optionally filtered by search query."""
+    """Return catalog of all 89 HNDL operators, optionally filtered by search query."""
     from .ops_info import get_operators
     return get_operators(query)
 

@@ -51,6 +51,7 @@ import threading
 import time
 import types
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -525,6 +526,66 @@ def unpack_run_tarball(tar_path: Path, dest_run_dir: Path) -> dict[str, Any]:
         "has_worker_log": (dest_run_dir / "worker.log").is_file(),
         "has_watchdog_log": (dest_run_dir / "watchdog.log").is_file(),
     }
+
+
+def normalize_cache_uploads(
+    cache_uploads: Sequence[Path | str] | None,
+    *,
+    require_exists: bool = True,
+) -> tuple[Path, ...]:
+    """Validate `--cache-upload` paths while preserving symlink basenames for remote `~/.hypergan/cache/`."""
+    if not cache_uploads:
+        return ()
+    normalized: list[Path] = []
+    seen_names: set[str] = set()
+    for raw_item in cache_uploads:
+        raw = Path(raw_item).expanduser()
+        name = raw.name
+        if not name or name in (".", ".."):
+            raise ValueError(f"Invalid --cache-upload path (empty basename): {raw_item!r}")
+        if name in seen_names:
+            raise ValueError(f"Duplicate --cache-upload target basename {name!r}: {raw_item!r}")
+        if require_exists:
+            resolved = raw.resolve()
+            if not resolved.exists():
+                raise FileNotFoundError(f"--cache-upload path does not exist: {raw}")
+        seen_names.add(name)
+        normalized.append(raw)
+    return tuple(normalized)
+
+
+def build_cache_bundle_tar(cache_paths: Sequence[Path | str], dest_tar: Path) -> dict[str, Any]:
+    """Pack local files/directories (dereferencing symlinks) into an uncompressed `.tar` bundle."""
+    entries = normalize_cache_uploads(cache_paths, require_exists=True)
+    if not entries:
+        raise ValueError("build_cache_bundle_tar requires at least one cache path")
+    dest_tar = Path(dest_tar)
+    dest_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = dest_tar.with_name(f".{dest_tar.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tarfile.open(tmp_tar, mode="w", dereference=True) as tf:
+            for raw_entry in entries:
+                resolved = raw_entry.resolve(strict=True)
+                tf.add(resolved, arcname=raw_entry.name)
+        os.replace(tmp_tar, dest_tar)
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink(missing_ok=True)
+    return {
+        "tar_path": str(dest_tar),
+        "entries": [p.name for p in entries],
+        "bytes": dest_tar.stat().st_size,
+    }
+
+
+def _remote_shell_path_expr(remote_path: str) -> str:
+    """Format a remote path for bash while expanding leading `~/` to `$HOME/` safely."""
+    if remote_path == "~":
+        return '"$HOME"'
+    if remote_path.startswith("~/"):
+        rest = remote_path[2:]
+        return '"$HOME"/' + shlex.quote(rest) if rest else '"$HOME"'
+    return shlex.quote(remote_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1297,6 +1358,34 @@ class ReverseTunnelSupervisor:
         )
         return rc_tar, out_tar, "tar_over_ssh_controlmaster"
 
+    def upload_and_extract_tar(
+        self,
+        local_tar: Path,
+        remote_dir: str = "~/.hypergan/cache",
+        *,
+        timeout: float = 300.0,
+    ) -> tuple[int, str, str]:
+        """Upload a `.tar` archive over ControlMaster and extract it into `remote_dir` owned by the remote user."""
+        local_tar = Path(local_tar)
+        up_rc, up_out, up_method = self.upload_files([local_tar], "/tmp", timeout=timeout)
+        if up_rc != 0:
+            return up_rc, up_out, f"upload_{up_method}_failed"
+        remote_tar = f"/tmp/{local_tar.name}"
+        remote_dir_expr = _remote_shell_path_expr(remote_dir)
+        extract_sh = (
+            f"set -euo pipefail\n"
+            f"cleanup_tar() {{ rm -f {shlex.quote(remote_tar)}; }}\n"
+            f"trap cleanup_tar EXIT\n"
+            f"mkdir -p {remote_dir_expr}\n"
+            f"tar --no-same-owner -xf {shlex.quote(remote_tar)} -C {remote_dir_expr}\n"
+        )
+        rc_ex, out_ex = self.run_ssh(
+            f"bash -lc {shlex.quote(extract_sh)}",
+            timeout=timeout,
+            capture=True,
+        )
+        return rc_ex, out_ex, up_method
+
     def download_dir_tarball(
         self,
         remote_dir: str,
@@ -1392,6 +1481,7 @@ class JoinOptions:
     trust_remote_config: bool = False
     dataset: str = "cifar10"
     dataset_prep_cmd: str | None = None
+    cache_uploads: tuple[str, ...] = ()
 
 
 def build_hypergan_join_argv(
@@ -1480,6 +1570,7 @@ class ColabFederatedWorker:
         tunnel_check_seconds: float = 5.0,
         runtime_deps: tuple[str, ...] = DEFAULT_RUNTIME_DEPS,
         registry: ActiveSessionRegistry | None = None,
+        cache_tar_path: Path | None = None,
     ) -> None:
         self.worker_name = sanitize_name(worker_name, max_len=48)
         self.run_name = sanitize_name(run_name, max_len=80)
@@ -1508,6 +1599,7 @@ class ColabFederatedWorker:
         self.tunnel_check_seconds = max(1.0, float(tunnel_check_seconds))
         self.runtime_deps = tuple(runtime_deps)
         self.registry = registry or _GLOBAL_REGISTRY
+        self.cache_tar_path = Path(cache_tar_path) if cache_tar_path is not None else None
 
         self.cfg = self.batch_dir / f"{self.worker_name}.colab.json"
         self.log = self.batch_dir / f"{self.worker_name}.log"
@@ -1804,6 +1896,27 @@ class ColabFederatedWorker:
             if rc != 0:
                 raise RuntimeError(f"CIFAR-10 dataset prep failed on {self.worker_name} (rc={rc}): {out[-300:]}")
             self._log(f"CIFAR-10 ready in {self.bootstrap_timings['dataset_seconds']}s.")
+
+        if self.cache_tar_path is not None:
+            size_mib = self.cache_tar_path.stat().st_size / (1024 * 1024)
+            names = ", ".join(Path(p).name for p in self.join_opts.cache_uploads) or self.cache_tar_path.name
+            self._log(f"Uploading pretrained/cache bundle ({names}, {size_mib:.2f} MiB) into ~/.hypergan/cache...")
+            t_cu0 = time.monotonic()
+            self.tunnel.run_ssh(f"touch {shlex.quote(REMOTE_HEARTBEAT_FILE)}", timeout=20.0, log_output=False)
+            cu_rc, cu_out, cu_method = self.tunnel.upload_and_extract_tar(
+                self.cache_tar_path,
+                "~/.hypergan/cache",
+                timeout=300.0,
+            )
+            self.tunnel.run_ssh(f"touch {shlex.quote(REMOTE_HEARTBEAT_FILE)}", timeout=20.0, log_output=False)
+            self.bootstrap_timings["cache_upload_seconds"] = round(time.monotonic() - t_cu0, 2)
+            if cu_rc != 0:
+                raise RuntimeError(
+                    f"Cache bundle upload failed on {self.worker_name} ({cu_method}, rc={cu_rc}): {cu_out[-300:]}"
+                )
+            self._log(
+                f"Cache bundle ready in {self.bootstrap_timings['cache_upload_seconds']}s via {cu_method}."
+            )
 
         if self.join_opts.dataset_prep_cmd:
             self._log("Running custom --dataset-prep-cmd on Colab VM...")
@@ -2189,6 +2302,7 @@ def execute_federated_workers(
     trust_remote_config: bool = False,
     dataset: str = "cifar10",
     dataset_prep_cmd: str | None = None,
+    cache_uploads: Sequence[Path | str] | None = None,
     wait_master_seconds: float = 15.0,
     skip_master_check: bool = False,
     dry_run: bool = False,
@@ -2209,6 +2323,7 @@ def execute_federated_workers(
     eff_state_dir = (state_dir if state_dir is not None else repo_root / "runs" / "colab").resolve()
     eff_colab_bin = resolve_colab_bin(colab_bin)
     eff_wheels_dir = Path(wheels_dir).expanduser().resolve()
+    eff_cache_uploads = normalize_cache_uploads(cache_uploads, require_exists=not dry_run)
     priv_key, pub_key = resolve_ssh_key_pair(ssh_key, require_exists=not dry_run)
 
     clean_prefix = sanitize_name(run_prefix, max_len=48)
@@ -2239,6 +2354,7 @@ def execute_federated_workers(
         trust_remote_config=bool(trust_remote_config),
         dataset=dataset,
         dataset_prep_cmd=dataset_prep_cmd,
+        cache_uploads=tuple(str(p) for p in eff_cache_uploads),
     )
 
     worker_plan: list[dict[str, Any]] = []
@@ -2284,6 +2400,7 @@ def execute_federated_workers(
             "auth_source": token_source,
             "wheels_dir": str(eff_wheels_dir),
             "wheel_files": wheel_files,
+            "cache_uploads": [str(p) for p in eff_cache_uploads],
             "max_minutes": int(max_minutes),
             "stagger_seconds": float(stagger_seconds),
             "workers": worker_plan,
@@ -2308,6 +2425,12 @@ def execute_federated_workers(
     _GLOBAL_REGISTRY.colab_bin = eff_colab_bin
     _GLOBAL_REGISTRY.state_dir = eff_state_dir
 
+    cache_tar_path: Path | None = None
+    cache_bundle_meta: dict[str, Any] | None = None
+    if eff_cache_uploads:
+        cache_tar_path = batch_dir / f"hgfed-cache-{stamp}.tar"
+        cache_bundle_meta = build_cache_bundle_tar(eff_cache_uploads, cache_tar_path)
+
     _atomic_write_json(
         batch_dir / "plan.json",
         {
@@ -2318,6 +2441,8 @@ def execute_federated_workers(
             "auth_configured": bearer_token is not None,
             "wheels_dir": str(eff_wheels_dir),
             "wheel_files": wheel_files,
+            "cache_uploads": [str(p) for p in eff_cache_uploads],
+            "cache_bundle": cache_bundle_meta,
             "workers": worker_plan,
         },
     )
@@ -2356,6 +2481,7 @@ def execute_federated_workers(
             poll_seconds=poll_seconds,
             graceful_stop_seconds=graceful_stop_seconds,
             tunnel_check_seconds=tunnel_check_seconds,
+            cache_tar_path=cache_tar_path,
         )
         try:
             worker.start()
@@ -2395,6 +2521,8 @@ def execute_federated_workers(
         if _shutdown_requested():
             _request_shutdown()
         pool.shutdown(wait=True, cancel_futures=_shutdown_requested())
+        if cache_tar_path is not None and cache_tar_path.exists():
+            cache_tar_path.unlink(missing_ok=True)
         if _shutdown_requested():
             _GLOBAL_REGISTRY.stop_all()
 
@@ -2558,6 +2686,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Local directory containing HyperGAN/ParticleGAN/HNDL *.whl files (default: {DEFAULT_WHEELS_DIR})",
     )
     parser.add_argument("--dataset", default="cifar10", help="Dataset to pre-stage on Colab VM: cifar10 (default) or none")
+    parser.add_argument(
+        "--cache-upload",
+        action="append",
+        dest="cache_uploads",
+        default=[],
+        type=Path,
+        help=(
+            "Repeatable local file or directory path (symlinks dereferenced, basename preserved) "
+            "to upload and extract into ~/.hypergan/cache/ on each Colab VM (e.g. pretrained weights/source)"
+        ),
+    )
     parser.add_argument("--dataset-prep-cmd", default=None, help="Optional extra shell command run once per VM to prepare data")
     parser.add_argument("--run-prefix", default="colab-fed", help="Local run directory prefix under --runs-dir (default: colab-fed)")
     parser.add_argument("--label-prefix", default=None, help="Worker label prefix shown on Master (default: --run-prefix)")
@@ -2669,6 +2808,7 @@ def main(argv: list[str] | None = None) -> int:
             trust_remote_config=args.trust_remote_config,
             dataset=args.dataset,
             dataset_prep_cmd=args.dataset_prep_cmd,
+            cache_uploads=args.cache_uploads,
             wait_master_seconds=args.wait_master_seconds,
             skip_master_check=args.skip_master_check,
             dry_run=args.dry_run,

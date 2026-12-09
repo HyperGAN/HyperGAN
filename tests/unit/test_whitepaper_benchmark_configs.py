@@ -30,7 +30,27 @@ EXPECTED_PAIRS = [
     ("cifar10-transgan-scratch-v12.toml", "cifar10-transgan-scratch-adam.toml"),
     ("ffhq64-resnet-v12.toml", "ffhq64-resnet-adam.toml"),
 ]
-ALL_EXPECTED_FILES = sorted(name for pair in EXPECTED_PAIRS for name in pair)
+PAIRED_FILES = sorted(name for pair in EXPECTED_PAIRS for name in pair)
+V17_FILES = [
+    "cifar10-convnext-sagan-36m-v17.toml",
+    "cifar10-convnext-sagan-4m-v17.toml",
+    "cifar10-dcgan-bn-v17.toml",
+    "cifar10-dcgan-nonorm-relu-v17.toml",
+    "cifar10-resnet-scratch-v17.toml",
+    "cifar10-transgan-scratch-v17.toml",
+    "ffhq64-resnet-v17.toml",
+]
+V18_FILES = [
+    "cifar10-convnext-sagan-36m-nonorm-v18.toml",
+    "cifar10-convnext-sagan-36m-v18.toml",
+    "cifar10-dcgan-bn-v18.toml",
+    "cifar10-dcgan-nonorm-relu-v18.toml",
+    "cifar10-pure-transformer-nonorm-v18.toml",
+]
+V19_FILES = [
+    "cifar10-dcgan-bn-v19.toml",
+    "cifar10-dcgan-nonorm-relu-v19.toml",
+]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
     "lr",
@@ -72,10 +92,67 @@ def _load_prep_module():
 
 def test_expected_whitepaper_config_inventory():
     actual = sorted(p.name for p in BENCH_DIR.glob("*.toml"))
-    assert actual == ALL_EXPECTED_FILES
+    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES + V19_FILES)
 
 
-@pytest.mark.parametrize("filename", ALL_EXPECTED_FILES)
+@pytest.mark.parametrize(
+    "v18_name,v19_name,expected_ema",
+    [
+        ("cifar10-dcgan-bn-v18.toml", "cifar10-dcgan-bn-v19.toml", 0.995),
+        ("cifar10-dcgan-nonorm-relu-v18.toml", "cifar10-dcgan-nonorm-relu-v19.toml", None),
+    ],
+)
+def test_v19_dcgan_whitepaper_config_toml_parity(v18_name: str, v19_name: str, expected_ema: float | None):
+    """Each v19 DCGAN config is byte-identical in architecture/protocol to v18 with zero overrides."""
+    raw_v18 = _load_raw(v18_name)
+    raw_v19 = _load_raw(v19_name)
+
+    assert raw_v19["format"] == "hypergan-model/1"
+    assert raw_v19["name"] == f"whitepaper/{v19_name[:-5]}"
+    assert raw_v19["defaults"] == "particlegan:unified_v19"
+    assert "recipe" not in raw_v19
+    assert "penalty" not in raw_v19
+    leaked = set(raw_v19["train"]) & (FORBIDDEN_V12_TRAIN_OVERRIDES - {"ema"})
+    assert not leaked, f"{v19_name} must have zero optimizer/recipe overrides, found: {sorted(leaked)}"
+    assert raw_v19["train"].get("ema") == expected_ema
+    assert raw_v19["networks"] == raw_v18["networks"]
+    assert raw_v19["data"] == raw_v18["data"]
+    assert raw_v19["prior"] == raw_v18["prior"]
+    assert raw_v19["losses"] == raw_v18["losses"]
+    assert raw_v19["train"] == raw_v18["train"]
+    assert raw_v19["evaluations"] == raw_v18["evaluations"]
+
+
+@pytest.mark.parametrize("v19_name", V19_FILES)
+def test_v19_dcgan_whitepaper_config_resolves_recipe(v19_name: str):
+    """Validate and resolve v19 DCGAN whitepaper configs when particlegan exposes unified_v19."""
+    from hypergan.particlegan_integration import particlegan_recipe_fields
+
+    try:
+        particlegan_recipe_fields("unified_v19")
+    except Exception:
+        pytest.skip("Installed particlegan does not expose unified_v19 preset")
+
+    resolved = load_config(BENCH_DIR / v19_name)
+    assert set(resolved["components"].keys()) == {"generator", "discriminator"}
+    for role_name in ("generator", "discriminator"):
+        assert resolved["components"][role_name]["factory"] == "hndl"
+
+    from hypergan.hndl_networks import HNDLNetwork
+
+    for role_name in ("generator", "discriminator"):
+        net = HNDLNetwork(**resolved["components"][role_name]["args"])
+        assert sum(p.numel() for p in net.parameters()) > 100_000
+
+    recipe = particlegan_recipe(resolved)
+    assert recipe.name == "unified_v19"
+    assert recipe.optimizer_family == "unified_v19_equil"
+    assert recipe.effective_critic_formulation == "unified_v19"
+    assert recipe.prior_regularizer == "unified_v19"
+    assert recipe.constraint_geometry_mode == "direction_blend"
+
+
+@pytest.mark.parametrize("filename", PAIRED_FILES)
 def test_whitepaper_config_validates_and_uses_pure_hndl(filename: str):
     path = BENCH_DIR / filename
     resolved = load_config(path)

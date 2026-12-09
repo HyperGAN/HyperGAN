@@ -151,6 +151,72 @@ def test_local_sgd_replicas_are_asserted_exactly_at_synchronizations(cadence: in
 # Outer-step mathematics (single replica, no process group)
 # ==============================================================================
 
+def test_average_modules_broadcasts_rank0_for_bitwise_parity_under_nonassociative_allreduce(monkeypatch):
+    """Seam #4: _average_modules must broadcast rank-0's averaged tensors so 1-ULP NCCL
+    floating-point reduction drift across ranks never breaks strict bitwise replica digests."""
+    m0 = DummyModel()
+    m1 = DummyModel()
+    with torch.no_grad():
+        m0.fc.weight.fill_(1.0)
+        m1.fc.weight.fill_(3.0)
+        m0.fc.bias.fill_(2.0)
+        m1.fc.bias.fill_(4.0)
+        m0.running_mean.copy_(torch.tensor([1.0, 2.0]))
+        m1.running_mean.copy_(torch.tensor([3.0, 4.0]))
+
+    broadcast_calls: list[int] = []
+    sum_store: list[torch.Tensor] = []
+    bcast_store: list[torch.Tensor] = []
+
+    def _run_rank(rank: int, model: DummyModel, phase_sums: list[torch.Tensor], phase_bcasts: list[torch.Tensor]) -> None:
+        idx_allred = [0]
+        idx_bcast = [0]
+
+        def fake_all_reduce(tensor: torch.Tensor, op=None):
+            i = idx_allred[0]
+            idx_allred[0] += 1
+            if rank == 0:
+                # Simulated 4-rank NCCL sum on rank 0
+                out = phase_sums[i].clone()
+            else:
+                # Simulated 1-ULP non-associative NCCL ring-allreduce drift on rank != 0
+                out = torch.nextafter(phase_sums[i].clone(), torch.full_like(phase_sums[i], float("inf")))
+            tensor.copy_(out)
+
+        def fake_broadcast(tensor: torch.Tensor, src: int = 0):
+            broadcast_calls.append(src)
+            i = idx_bcast[0]
+            idx_bcast[0] += 1
+            if rank == 0:
+                phase_bcasts.append(tensor.detach().clone())
+            else:
+                tensor.copy_(phase_bcasts[i])
+
+        monkeypatch.setattr(aggregation.dist, "all_reduce", fake_all_reduce)
+        monkeypatch.setattr(aggregation.dist, "broadcast", fake_broadcast)
+        aggregation._average_modules([model], world_size=2)
+
+    # Precompute expected sums across m0 + m1 for each parameter and floating buffer:
+    sum_store = [
+        m0.fc.weight.detach() + m1.fc.weight.detach(),
+        m0.fc.bias.detach() + m1.fc.bias.detach(),
+        m0.running_mean.detach() + m1.running_mean.detach(),
+    ]
+    _run_rank(0, m0, sum_store, bcast_store)
+    _run_rank(1, m1, sum_store, bcast_store)
+
+    # Rank 0 & Rank 1 must be BIT-FOR-BIT identical despite 1-ULP all_reduce drift!
+    assert torch.equal(m0.fc.weight, m1.fc.weight)
+    assert torch.equal(m0.fc.bias, m1.fc.bias)
+    assert torch.equal(m0.running_mean, m1.running_mean)
+    assert torch.equal(m0.int_counter, m1.int_counter)
+    assert torch.allclose(m0.fc.weight, torch.full_like(m0.fc.weight, 2.0))
+    assert torch.allclose(m0.fc.bias, torch.full_like(m0.fc.bias, 3.0))
+    assert torch.allclose(m0.running_mean, torch.tensor([2.0, 3.0]))
+    # 2 params + 1 float buffer + 1 int buffer = 4 broadcasts per rank (all from src=0)
+    assert broadcast_calls == [0] * 8
+
+
 def test_pseudo_gradient_two_round_heavy_ball_update():
     model = torch.nn.Linear(2, 1, bias=False)
     model.weight.data.copy_(torch.tensor([[10.0, 20.0]]))

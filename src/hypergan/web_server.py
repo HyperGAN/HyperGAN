@@ -31,6 +31,7 @@ from .web_service import (
     cursor_offset,
     extract_fid_and_health,
     extract_topology_and_batch,
+    select_freshest_federated,
     sse,
 )
 from .web_session import LocalSession
@@ -117,6 +118,7 @@ def _summary_watermark(run_dir: Path) -> tuple[tuple[int, int, int], ...]:
     return (
         _stat_watermark(run_dir / "summary.json"),
         _stat_watermark(run_dir / "manifest.json"),
+        _stat_watermark(run_dir / "federated.json"),
         _stat_watermark(run_dir / ".run.lock"),
         _stat_watermark(run_dir / "launch" / "0001.json"),
         _stat_watermark(run_dir / "previews" / "index.json"),
@@ -273,7 +275,26 @@ def read_run_summary(run_dir: Path) -> dict:
         manifest.get("speed_its"),
     )
 
-    topo_batch = extract_topology_and_batch(manifest, summary)
+    fed_doc = None
+    if (run_dir / "federated.json").is_file():
+        try:
+            loaded_fed = read_json(run_dir, "federated.json")
+            if isinstance(loaded_fed, dict):
+                fed_doc = loaded_fed
+        except (OSError, ValueError):
+            fed_doc = None
+    federated = select_freshest_federated(
+        manifest.get("federated") if isinstance(manifest.get("federated"), dict) else None,
+        summary.get("federated") if (summary and isinstance(summary.get("federated"), dict)) else None,
+        fed_doc,
+    )
+
+    manifest_for_topo = (
+        {**manifest, "federated": federated}
+        if isinstance(federated, dict)
+        else manifest
+    )
+    topo_batch = extract_topology_and_batch(manifest_for_topo, summary)
     samples_per_second, eta_seconds = compute_throughput_and_eta(
         active=active,
         step=step,
@@ -281,6 +302,7 @@ def read_run_summary(run_dir: Path) -> dict:
         steps_per_second=steps_per_second,
         global_batch_size=topo_batch["global_batch_size"],
         summary=summary,
+        federated=federated,
     )
     last_durable_step = summary.get("last_durable_step") if (summary and "last_durable_step" in summary) else None
     if last_durable_step is None:
@@ -379,6 +401,7 @@ def read_run_summary(run_dir: Path) -> dict:
         "hostname": host_info.get("hostname"),
         "remote": host_info.get("remote", False),
         "topology": topo_batch["topology"],
+        "federated": federated,
         "global_batch_size": topo_batch["global_batch_size"],
         "local_batch_size": topo_batch["local_batch_size"],
         "microbatch_size": topo_batch["microbatch_size"],
@@ -453,25 +476,60 @@ def _render_run_row(r: dict) -> str:
         active = status in ('running', 'training', 'initializing', 'starting')
 
     topology = r.get('topology') if isinstance(r.get('topology'), dict) else {}
+    federated = r.get('federated') if isinstance(r.get('federated'), dict) else None
     # A step is one completed global training update, shared by all ranks.
     step = max(0, int(r.get('step') or 0))
     total = max(0, int(r.get('total_steps') or r.get('max_steps') or 0))
-    percent = min(100, max(0, int(round(step / total * 100)))) if total > 0 else 0
-    progress = f'{step:,} / {total:,}' if total > 0 else f'{step:,}'
-    eta_text = format_eta(r.get('eta_seconds')) if active else ''
+    fed_eff_raw = federated.get('effective_steps') if federated else None
+    fed_eff_step = int(fed_eff_raw) if isinstance(fed_eff_raw, int) and not isinstance(fed_eff_raw, bool) and fed_eff_raw >= 0 else None
+    stop_on_eff = bool(federated and federated.get('stop_on') == 'effective_steps' and fed_eff_step is not None)
+    display_step = fed_eff_step if stop_on_eff else step
+    percent = min(100, max(0, int(round(display_step / total * 100)))) if total > 0 else 0
+    if stop_on_eff:
+        progress = f'{display_step:,} / {total:,} eff' if total > 0 else f'{display_step:,} eff'
+    else:
+        progress = f'{step:,} / {total:,}' if total > 0 else f'{step:,}'
+    eta_parts = []
+    if stop_on_eff:
+        eta_parts.append(f'master {step:,}')
+    elif fed_eff_step is not None and fed_eff_step > step:
+        eta_parts.append(f'eff {fed_eff_step:,}')
+    eta_val = format_eta(r.get('eta_seconds')) if active else ''
+    if eta_val:
+        eta_parts.append(eta_val)
+    eta_text = ' · '.join(eta_parts)
 
     raw_speed = r.get('steps_per_second') if r.get('steps_per_second') is not None else r.get('speed_its')
     speed = float(raw_speed) if is_finite_num(raw_speed) and raw_speed >= 0 else None
-    has_active_speed = active and speed is not None
+    fed_eff_sps_raw = federated.get('effective_steps_per_second') if federated else None
+    fed_eff_sps = float(fed_eff_sps_raw) if is_finite_num(fed_eff_sps_raw) and fed_eff_sps_raw > 0 else None
+    fed_speedup_raw = federated.get('speedup_ratio') if federated else None
+    fed_speedup = float(fed_speedup_raw) if is_finite_num(fed_speedup_raw) and fed_speedup_raw > 0 else None
+    has_active_eff_speed = active and fed_eff_sps is not None
+    has_active_speed = active and (speed is not None or has_active_eff_speed)
     raw_samples = r.get('samples_per_second')
     has_active_samples = has_active_speed and is_finite_num(raw_samples) and raw_samples >= 0
-    if has_active_speed and speed is not None:
+    if has_active_eff_speed and fed_eff_sps is not None:
+        speed_primary = f'<span class="speed-primary" data-field="speed-primary">{fed_eff_sps:.1f} eff/s</span>'
+        sub_bits = []
+        if fed_speedup is not None:
+            sub_bits.append(f'{fed_speedup:.2f}×')
+        if speed is not None:
+            sub_bits.append(f'{speed:.1f} master/s')
+        sub_str = ' · '.join(sub_bits)
+        speed_sub = (
+            f'<small class="cell-sub" data-field="speed-sub">{escape(sub_str)}</small>'
+            if sub_str
+            else '<small class="cell-sub" data-field="speed-sub" hidden></small>'
+        )
+    elif has_active_speed and speed is not None:
         speed_primary = f'<span class="speed-primary" data-field="speed-primary">{speed:.1f} steps/s</span>'
+        if has_active_samples:
+            speed_sub = f'<small class="cell-sub" data-field="speed-sub">{raw_samples:.0f} samples/s</small>'
+        else:
+            speed_sub = '<small class="cell-sub" data-field="speed-sub" hidden></small>'
     else:
         speed_primary = '<span class="muted" data-field="speed-primary">—</span>'
-    if has_active_samples:
-        speed_sub = f'<small class="cell-sub" data-field="speed-sub">{raw_samples:.0f} samples/s</small>'
-    else:
         speed_sub = '<small class="cell-sub" data-field="speed-sub" hidden></small>'
     speed_cell = f'<td data-label="Speed" data-field="speed">{speed_primary}{speed_sub}</td>'
 
@@ -527,7 +585,8 @@ def _render_run_row(r: dict) -> str:
     disk_bytes = r.get('disk_bytes')
     disk_attr = str(int(disk_bytes)) if (is_finite_num(disk_bytes) and disk_bytes >= 0) else ''
     fid_attr = str(float(sort_fid)) if sort_fid is not None else ''
-    speed_attr = str(float(speed)) if (has_active_speed and speed is not None) else ''
+    sort_speed = fed_eff_sps if has_active_eff_speed else speed
+    speed_attr = str(float(sort_speed)) if (has_active_speed and sort_speed is not None) else ''
 
     show_host = bool(r.get('remote') and r.get('hostname'))
     host_name = str(r.get('hostname')) if show_host else ''
@@ -538,7 +597,7 @@ def _render_run_row(r: dict) -> str:
 
     return f'''<tr class="run-row" data-url="{url}" data-id="{escape(run_id)}" data-name="{escape(name)}" data-slug="{escape(slug)}"
       data-status="{escape(status)}" data-active="{str(active).lower()}" data-created-at="{escape(created or '')}"
-      data-fid="{escape(fid_attr)}" data-step="{step}" data-total-steps="{total}"
+      data-fid="{escape(fid_attr)}" data-step="{display_step}" data-total-steps="{total}"
       data-speed="{escape(speed_attr)}" data-disk-bytes="{escape(disk_attr)}">
       <td data-label="Run / Name" class="run-name-cell"><a class="run-link" href="{url}">{escape(name)}</a>
         <div class="run-id-sub"><span class="slug-badge"{slug_hidden}>{escape(slug)}</span>
@@ -1069,6 +1128,7 @@ RUN_ROUTES = (
     ('/contributions', 'contributions', None),
     ('/model', 'model', None),
     ('/architecture', 'model', None),
+    ('/federated', 'federated', None),
     ('/events', 'events', None),
     ('/views', 'views', None),
     ('/views/{map_revision}/bootstrap', 'bootstrap', None),
@@ -1428,6 +1488,13 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
         svc = await registry.get(request.path_params['run_id'])
         return JSONResponse(await asyncio.to_thread(svc.model_summary))
 
+    async def federated(request):
+        svc = await registry.get(request.path_params['run_id'])
+        snapshot = await asyncio.to_thread(svc.federated_snapshot)
+        if snapshot is None:
+            raise FileNotFoundError('Run is not federated')
+        return JSONResponse(snapshot)
+
     async def catalog(request):
         svc = await registry.get(request.path_params['run_id'])
         from .metrics import read_catalog
@@ -1649,7 +1716,7 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
 
     run_handlers = {'run': run, 'run_summary': run_summary_endpoint, 'request_status': request_status_endpoint,
                     'run_metrics': run_metrics_summary, 'catalog': catalog, 'contributions': run_contributions,
-                    'model': model, 'events': events, 'views': views, 'bootstrap': bootstrap,
+                    'model': model, 'federated': federated, 'events': events, 'views': views, 'bootstrap': bootstrap,
                     'stream': stream, 'artifacts': artifacts, 'thumbnail': thumbnail_endpoint,
                     **{'control:' + action: control_endpoint(action) for action in CONTROL_ACTIONS}}
     # (path, endpoint, methods, public). Public routes are the HTML shell, its
@@ -1740,6 +1807,7 @@ def openapi_schema(*, auth_mode='token', cookie_name=LocalSession.cookie_name):
                                 'data/training settings and networks (HNDL source; per-layer detail when model.json '
                                 'was recorded); 404 when the run records no configuration',
         '/runs/{run_id}/architecture': 'Run model architecture summary (alias of /model)',
+        '/runs/{run_id}/federated': 'Live federated swarm status, worker roster, delta-norm guard thresholds, and recent swarm events; 404 when the run is not federated',
         '/runs/{run_id}/events': 'Bounded raw source or projection frame page',
         '/runs/{run_id}/views': 'Available view descriptors and stream watermarks',
         '/runs/{run_id}/views/{map_revision}/bootstrap': 'Historical shared-reducer state through a fixed projection cursor; 202 while indexing/reducing',

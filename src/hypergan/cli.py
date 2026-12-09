@@ -36,6 +36,10 @@ def _non_negative_int(value):
     return number
 
 
+def _preview_every(value):
+    return 'auto' if value == 'auto' else _positive_int(value)
+
+
 def _preview_keep(value):
     """Bound the retained preview history; 'all' keeps every published sample."""
     from .previews import KEEP_ALL
@@ -66,6 +70,371 @@ def _positive_seconds(value):
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError("must be a finite positive number of seconds")
     return number
+
+
+def _positive_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    if not math.isfinite(number) or number <= 0.0:
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return number
+
+
+def _non_negative_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    if not math.isfinite(number) or number < 0.0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return number
+
+
+def _half_open_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0)")
+    if not math.isfinite(number) or not (0.0 <= number < 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0)")
+    return number
+
+
+def _positive_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in (0.0, 1.0]")
+    if not math.isfinite(number) or not (0.0 < number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in (0.0, 1.0]")
+    return number
+
+
+def _unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0]")
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [0.0, 1.0]")
+    return number
+
+
+def _signed_unit_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a finite number in [-1.0, 1.0]")
+    if not math.isfinite(number) or not (-1.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number in [-1.0, 1.0]")
+    return number
+
+
+def _quic_streams_int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be an integer in [1, 16]")
+    if not (1 <= number <= 16):
+        raise argparse.ArgumentTypeError("must be an integer in [1, 16]")
+    return number
+
+
+_FEDERATED_GROUP_DESCRIPTION = (
+    "Hierarchical asynchronous federated training over TCP (frozen backbones are never sent; "
+    "run `hypergan schema --section federated --json` for full [federated] TOML schema). "
+    "Modes (--federated): "
+    "master = active trainer + TCP coordinator owning run_dir, checkpoints, previews, and evals; "
+    "worker = headless remote trainer syncing trainable deltas/weights over TCP; "
+    "local = spawns real separate OS processes per GPU/island over loopback TCP to mirror multi-machine training. "
+    "Islands: each participant can be 1 GPU or a multi-GPU/multi-node replicated island via --devices, --nodes, or --profile "
+    "(use --fed-islands '0,1;2,3' for local multi-GPU islands or 'cpu;cpu' for CPU). "
+    "Examples: "
+    "local 2-GPU: `hypergan train model.toml --devices 0,1 --federated local`; "
+    "master: `hypergan train model.toml --federated master --fed-bind 0.0.0.0:29600`; "
+    "worker: `hypergan train model.toml --federated worker --fed-master tcp://HOST:29600`; "
+    "zero-config TLS join: `hypergan join tls://HOST:29600?pin=sha256:... --devices 0`."
+)
+
+_FEDERATED_CLI_MAP = (
+    ("federated", "role"),
+    ("fed_bind", "bind"),
+    ("fed_master", "master"),
+    ("fed_token", "token"),
+    ("fed_islands", "islands"),
+    ("fed_node_id", "node_id"),
+    ("fed_label", "label"),
+    ("fed_warmup", "warmup_steps"),
+    ("fed_sync_every", "sync_every_steps"),
+    ("fed_stagger", "stagger_offset"),
+    ("fed_cooldown", "cooldown_steps"),
+    ("fed_stop_on", "stop_on"),
+    ("fed_merge", "merge_rule"),
+    ("fed_outer_lr", "outer_lr"),
+    ("fed_outer_momentum", "outer_momentum"),
+    ("fed_mix_alpha", "mix_alpha"),
+    ("fed_staleness", "staleness_decay"),
+    ("fed_quorum", "quorum"),
+    ("fed_quorum_grace", "quorum_grace_seconds"),
+    ("fed_quorum_agg", "quorum_aggregator"),
+    ("fed_opt_sync", "sync_optimizer_state"),
+    ("fed_ema_mode", "ema_mode"),
+    ("fed_wire_dtype", "wire_dtype"),
+    ("fed_max_delta_norm", "max_delta_norm"),
+    ("fed_fail_on_worker_error", "fail_on_worker_error"),
+    ("fed_heartbeat", "heartbeat_interval"),
+    ("fed_lease", "worker_lease_seconds"),
+    ("fed_reconnect_max", "reconnect_max_seconds"),
+    ("fed_max_round_seconds", "max_round_seconds"),
+    ("fed_min_round_steps", "min_round_steps"),
+    ("fed_step_scale_mode", "step_scale_mode"),
+    ("fed_outlier_mad", "outlier_mad_sigma"),
+    ("fed_strike_limit", "worker_strike_limit"),
+    ("fed_strict_config", "strict_config_parity"),
+    ("fed_tls", "tls"),
+    ("fed_tls_cert", "tls_cert"),
+    ("fed_tls_key", "tls_key"),
+    ("fed_tls_pin", "tls_pin"),
+    ("fed_async_sync", "async_sync"),
+    ("fed_reverse_merge_alpha", "reverse_merge_alpha"),
+    ("fed_max_overlap_steps", "max_overlap_steps"),
+    ("fed_quorum_cosine_min", "quorum_cosine_min"),
+    ("fed_quorum_min_trimmed", "quorum_min_trimmed"),
+    ("fed_quorum_grace_adaptive", "quorum_grace_adaptive"),
+    ("fed_delta_reply_ring_size", "delta_reply_ring_size"),
+    ("fed_wire_compression", "wire_compression"),
+    ("fed_transport", "transport"),
+    ("fed_quic_streams", "quic_streams"),
+    ("fed_quic_fallback", "quic_fallback"),
+)
+
+
+def _add_federated_options(parser):
+    """Attach the torch-free 'federated training' argument group to train/resume parsers."""
+    from .federated.config import (
+        EMA_MODES,
+        MERGE_RULES,
+        OPT_SYNC_MODES,
+        QUORUM_AGGREGATORS,
+        ROLES,
+        STALENESS_MODES,
+        STEP_SCALE_MODES,
+        STOP_ON_MODES,
+        TLS_MODES,
+        TRANSPORTS,
+        WIRE_COMPRESSIONS,
+        WIRE_DTYPES,
+    )
+
+    group = parser.add_argument_group("federated training", description=_FEDERATED_GROUP_DESCRIPTION)
+    group.add_argument(
+        "--federated", choices=ROLES, default=None,
+        help="enable federated training role: master, worker, or local (default: disabled)",
+    )
+    group.add_argument(
+        "--fed-bind", default=None, metavar="HOST:PORT",
+        help="TCP/TLS bind address for master/local coordinator (default: 0.0.0.0:29600 for master, 127.0.0.1:0 for local)",
+    )
+    group.add_argument(
+        "--fed-master", default=None, metavar="tcp://HOST:PORT | tls://HOST:PORT | quic://HOST:PORT",
+        help="master URI required for --federated worker (tcp://HOST:PORT, tls://HOST:PORT[?pin=...], or quic://HOST:PORT[?pin=...])",
+    )
+    group.add_argument(
+        "--fed-token", default=None, metavar="TOKEN",
+        help="optional shared bearer token for TCP/TLS auth (or set HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
+    )
+    group.add_argument(
+        "--fed-islands", default=None, metavar="SPEC",
+        help="semicolon-separated island device specs for --federated local (e.g. '0;1', '0,1;2,3', or 'cpu;cpu')",
+    )
+    group.add_argument(
+        "--fed-node-id", type=_positive_int, default=None, metavar="N",
+        help="explicit positive integer worker_id (>= 1) for --federated worker (default: auto-assigned by master)",
+    )
+    group.add_argument(
+        "--fed-label", default=None, metavar="LABEL",
+        help="optional human-readable worker label displayed in Swarm Observatory telemetry",
+    )
+    group.add_argument(
+        "--fed-warmup", type=_non_negative_int, default=None, metavar="STEPS",
+        help="master-only solo warmup steps before publishing v0 to workers (default: 0)",
+    )
+    group.add_argument(
+        "--fed-sync-every", type=_positive_int, default=None, metavar="STEPS",
+        help="local steps each worker trains between TCP/TLS syncs with master (default: 100)",
+    )
+    group.add_argument(
+        "--fed-stagger", type=_non_negative_int, default=None, metavar="STEPS",
+        help="per-worker first-round step offset to stagger initial sync arrivals (default: 0)",
+    )
+    group.add_argument(
+        "--fed-cooldown", type=_non_negative_int, default=None, metavar="STEPS",
+        help="master-only solo cooldown refinement steps at the end of training after workers exit (default: 0)",
+    )
+    group.add_argument(
+        "--fed-stop-on", choices=STOP_ON_MODES, default=None,
+        help="stopping counter: effective_steps (master + merged worker steps, default) or master_steps",
+    )
+    group.add_argument(
+        "--fed-merge", choices=MERGE_RULES, default=None,
+        help="master merge rule: delta_sgd (default), delayed_nesterov, weight_average, or quorum_diloco",
+    )
+    group.add_argument(
+        "--fed-outer-lr", type=_positive_float, default=None, metavar="LR",
+        help="outer learning rate (> 0) scaling federated deltas on master (default: 0.5)",
+    )
+    group.add_argument(
+        "--fed-outer-momentum", type=_half_open_unit_float, default=None, metavar="M",
+        help="outer Nesterov momentum in [0.0, 1.0) (default: 0.0 for quorum_diloco, 0.9 for delayed_nesterov)",
+    )
+    group.add_argument(
+        "--fed-mix-alpha", type=_positive_unit_float, default=None, metavar="ALPHA",
+        help="worker weight blend factor in (0.0, 1.0] for weight_average (default: 0.25)",
+    )
+    group.add_argument(
+        "--fed-staleness", choices=STALENESS_MODES, default=None,
+        help="staleness damping schedule for delayed updates: polynomial (default), constant, or hinge",
+    )
+    group.add_argument(
+        "--fed-quorum", type=_positive_int, default=None, metavar="K",
+        help="minimum worker submissions per merged batch for quorum_diloco (default: 1)",
+    )
+    group.add_argument(
+        "--fed-quorum-grace", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="max seconds (> 0) to wait for a full quorum_diloco batch before merging partial arrivals (default: 5.0)",
+    )
+    group.add_argument(
+        "--fed-quorum-agg", choices=QUORUM_AGGREGATORS, default=None,
+        help="quorum batch aggregator for quorum_diloco: mean (default) or trimmed_mean (drops top norm outlier when K>=3)",
+    )
+    group.add_argument(
+        "--fed-opt-sync", choices=OPT_SYNC_MODES, default=None,
+        help="optimizer and regularizer state sync policy: merge (default), moments_only, master, or local",
+    )
+    group.add_argument(
+        "--fed-ema-mode", choices=EMA_MODES, default=None,
+        help="EMA tracking policy on master: master (tracks merged live weights, default) or merge (blends worker EMA)",
+    )
+    group.add_argument(
+        "--fed-wire-dtype", choices=WIRE_DTYPES, default=None,
+        help="wire tensor dtype for federated deltas, optimizer moments, and outbound snapshots: float32 (default), bfloat16, or float16",
+    )
+    group.add_argument(
+        "--fed-max-delta-norm", type=_non_negative_float, default=None, metavar="NORM",
+        help="global L2 clip norm for incoming worker deltas; 0 disables clipping (default: 0.0)",
+    )
+    group.add_argument(
+        "--fed-heartbeat", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="worker heartbeat interval in seconds (> 0, must be < --fed-lease; default: 10.0)",
+    )
+    group.add_argument(
+        "--fed-lease", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="master lease timeout in seconds before silent workers are marked dropped (default: 45.0)",
+    )
+    group.add_argument(
+        "--fed-reconnect-max", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="maximum total seconds a worker retries transient disconnects before exiting; 0 disables (default: 600.0)",
+    )
+    group.add_argument(
+        "--fed-max-round-seconds", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="wall-clock round cap in seconds for heterogeneous workers; 0 disables time capping (default: 0.0)",
+    )
+    group.add_argument(
+        "--fed-min-round-steps", type=_positive_int, default=None, metavar="STEPS",
+        help="minimum local steps a worker completes before --fed-max-round-seconds can end a round (default: 5)",
+    )
+    group.add_argument(
+        "--fed-step-scale-mode", choices=STEP_SCALE_MODES, default=None,
+        help="work-conserving delta step scaling for partial rounds: auto (default), linear, sqrt, or none",
+    )
+    group.add_argument(
+        "--fed-outlier-mad", type=_non_negative_float, default=None, metavar="SIGMA",
+        help="rolling MAD z-score threshold to hard-reject flaky-GPU delta norm outliers; 0 disables (default: 5.0)",
+    )
+    group.add_argument(
+        "--fed-strike-limit", type=_non_negative_int, default=None, metavar="N",
+        help="consecutive rejection strikes before master auto-quarantines a worker; 0 disables (default: 3)",
+    )
+    group.add_argument(
+        "--fed-strict-config", action="store_true", default=None,
+        help="require exact legacy config_sha256 parity on REGISTER instead of 3-tier heterogeneous contracts",
+    )
+    group.add_argument(
+        "--fed-tls", choices=TLS_MODES, default=None,
+        help="coordinator transport TLS mode: off (default), auto (ephemeral self-signed cert + pin), or cert",
+    )
+    group.add_argument(
+        "--fed-tls-cert", default=None, metavar="PATH",
+        help="PEM certificate file path required when --fed-tls cert is enabled",
+    )
+    group.add_argument(
+        "--fed-tls-key", default=None, metavar="PATH",
+        help="PEM private key file path required when --fed-tls cert is enabled",
+    )
+    group.add_argument(
+        "--fed-tls-pin", default=None, metavar="sha256:HEX",
+        help="expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') for worker verification",
+    )
+    group.add_argument(
+        "--fed-async-sync", action=argparse.BooleanOptionalAction, default=None,
+        help="enable zero-stall async sync overlap with reverse-merge on workers (propagated in master swarm policy; default: off)",
+    )
+    group.add_argument(
+        "--fed-reverse-merge-alpha", type=_unit_float, default=None, metavar="ALPHA",
+        help="reverse-merge carry-over weight in [0.0, 1.0] for async overlap (default: 1.0)",
+    )
+    group.add_argument(
+        "--fed-max-overlap-steps", type=_non_negative_int, default=None, metavar="STEPS",
+        help="max local GPU steps allowed while an async sync is in flight; 0 = round target (default: 0)",
+    )
+    group.add_argument(
+        "--fed-quorum-cosine-min", type=_signed_unit_float, default=None, metavar="COS",
+        help="minimum leave-one-out cosine similarity in [-1.0, 1.0] for quorum_diloco trimmed_mean; <= -1.0 disables (default: -0.25)",
+    )
+    group.add_argument(
+        "--fed-quorum-min-trimmed", type=_positive_int, default=None, metavar="K",
+        help="minimum batch size for full trimmed_mean protection before grace-bypass capping activates (default: 3)",
+    )
+    group.add_argument(
+        "--fed-quorum-grace-adaptive", action=argparse.BooleanOptionalAction, default=None,
+        help="adapt quorum_grace_seconds from rolling median inter-arrival sync times (default: off)",
+    )
+    group.add_argument(
+        "--fed-delta-reply-ring-size", type=_non_negative_int, default=None, metavar="N",
+        help="number of recent weights-only master snapshots retained for compact delta replies; 0 disables (default: 16)",
+    )
+    group.add_argument(
+        "--fed-wire-compression", choices=WIRE_COMPRESSIONS, default=None,
+        help="lossless wire payload compression codec: none (default), auto, zstd, or zlib",
+    )
+    group.add_argument(
+        "--fed-transport", choices=TRANSPORTS, default=None,
+        help="coordinator wire transport: tcp (default), quic (UDP/QUIC + TLS 1.3), or dual",
+    )
+    group.add_argument(
+        "--fed-quic-streams", type=_quic_streams_int, default=None, metavar="N",
+        help="number of parallel QUIC data streams per transfer in [1, 16] (default: 4)",
+    )
+    group.add_argument(
+        "--fed-quic-fallback", action=argparse.BooleanOptionalAction, default=None,
+        help="allow quic:// workers to fall back cleanly to tls:// TCP if UDP is blocked (default: on)",
+    )
+    group.add_argument(
+        "--fed-fail-on-worker-error", action="store_true", default=None,
+        help="abort master/local training if any worker fails instead of tolerating worker dropout",
+    )
+
+
+def _collect_federated_cli_overrides(args) -> dict | None:
+    """Build a FederatedConfig override dict from parsed CLI args, or None if no federated flags were set."""
+    overrides = {}
+    for attr, field_name in _FEDERATED_CLI_MAP:
+        value = getattr(args, attr, None)
+        if value is not None:
+            overrides[field_name] = value
+    return overrides or None
 
 
 def _run_options(parser):
@@ -103,10 +472,10 @@ def _run_options(parser):
     parser.add_argument("--progress-json", action="store_true",
                         help="stream cadence-filtered JSONL progress, lifecycle events and a final result to stdout")
     previews = parser.add_mutually_exclusive_group()
-    previews.add_argument("--preview-every", type=_positive_int,
-                          help="publish an isolated EMA preview every N complete updates")
+    previews.add_argument("--preview-every", type=_preview_every, metavar="auto|N",
+                          help="sample at step 0, then about every 5 seconds of training (auto) or every N updates")
     previews.add_argument("--no-previews", dest="preview_every", action="store_const", const=0,
-                          help="disable periodic previews for this attempt")
+                          help="disable periodic previews after the step-0 sample")
     parser.set_defaults(preview_every=None)
     parser.add_argument("--preview-keep", type=_preview_keep, metavar="N",
                         help="retain at most N periodic previews; when the run outgrows N "
@@ -488,6 +857,19 @@ def _parser():
             p.add_argument("-n", "--name", default=None, help="custom experiment name / slug for the run")
             p.add_argument("--run-dir", type=Path, required=False, default=None, help="new run directory, or an existing run to resume")
             p.add_argument("--config", dest="config_opt", type=Path, default=None, help="explicit configuration file override")
+            p.add_argument("--init-from", dest="init_from", default=None,
+                           help="warm-start weights from a prior run (path/slug/name, optional :STEP/:best/:latest), checkpoint dir, or exported model.pt")
+            p.add_argument("--init-checkpoint", dest="init_checkpoint", default=None,
+                           help="checkpoint selector for --init-from (latest, best, step number, or path)")
+            p.add_argument("--init-optimizers", dest="init_optimizers",
+                           choices=("auto", "matched", "unchanged", "none"), default="auto",
+                           help="optimizer state transfer policy for --init-from (default: auto)")
+            p.add_argument("--init-ema", dest="init_ema",
+                           choices=("checkpoint", "live"), default="checkpoint",
+                           help="EMA weight initialization policy for --init-from (default: checkpoint)")
+            p.add_argument("--init-strict-ambiguous", dest="init_strict_ambiguous",
+                           action="store_true", default=False,
+                           help="fail if HNDL structural weight matching encounters ambiguous layer matches")
         p.add_argument("-d", "--devices", default=None,
                        help="device(s) to train on: 0, 0,1, gpu0,gpu1, auto, cpu")
         p.add_argument("--checkpoint", default=None, help="target checkpoint: best, latest, step number, or path")
@@ -505,15 +887,136 @@ def _parser():
                        help="distributed aggregation strategy (default: gradient_allreduce)")
         p.add_argument("--sync-every", type=_positive_int, default=None,
                        help="cadence in steps for replica synchronization in local-SGD strategies (default: 1)")
+        p.add_argument("--allow-dependency-change", action="store_true", default=False,
+                       help="allow resuming a checkpoint after an external dependency (e.g. particlegan) changed; records a warning in the run manifest")
         p.add_argument("--experimental", action="store_true", default=False,
                        help=argparse.SUPPRESS)
         _run_options(p)
+        _add_federated_options(p)
 
     train = commands.add_parser("train", help="Create a run or resume its latest checkpoint with the same configuration")
     _add_train_and_resume_arguments(train, is_resume=False)
 
     resume = commands.add_parser("resume", help="Continue a complete training checkpoint on its recorded device")
     _add_train_and_resume_arguments(resume, is_resume=True)
+
+    from .config import VALID_TRAINING_PRECISIONS
+    from .federated.config import WIRE_COMPRESSIONS as _JOIN_WIRE_COMPRESSIONS
+
+    join_cmd = commands.add_parser(
+        "join",
+        help="Join a federated swarm as a worker by fetching the Master contract over TCP/TLS/QUIC",
+    )
+    join_cmd.add_argument(
+        "master_uri",
+        metavar="MASTER_URI",
+        help="master coordinator URI: tcp://HOST:PORT, tls://HOST:PORT[?pin=sha256:<64hex>], or quic://HOST:PORT[?pin=sha256:<64hex>]",
+    )
+    join_cmd.add_argument(
+        "--run-dir", type=Path, default=None,
+        help="local worker run directory for receipts (default: auto-generated runs/worker-<short>)",
+    )
+    join_cmd.add_argument(
+        "-d", "--devices", default=None,
+        help="GPU device(s) for single-device or replicated worker island (e.g. '0', '0,1', 'cpu')",
+    )
+    join_cmd.add_argument(
+        "--strategy",
+        choices=("gradient_allreduce", "parameter_average", "pseudo_gradient"),
+        default=None,
+        help="intra-island aggregation strategy for multi-GPU replicated worker islands (default: gradient_allreduce)",
+    )
+    join_cmd.add_argument(
+        "--island-sync-every",
+        type=_positive_int,
+        default=None,
+        metavar="K",
+        help="intra-island sync cadence in steps for local-SGD strategies (parameter_average/pseudo_gradient; default: 8)",
+    )
+    join_cmd.add_argument(
+        "--device", default=None,
+        help="explicit execution device override (e.g. cpu, cuda, cuda:0)",
+    )
+    join_cmd.add_argument(
+        "--batch-size", type=_positive_int, default=None, metavar="N",
+        help="worker-local batch size override for heterogeneous GPU VRAM",
+    )
+    join_cmd.add_argument(
+        "--precision", choices=VALID_TRAINING_PRECISIONS, default=None,
+        help="worker-local training precision override (float32 or bf16_channels_last)",
+    )
+    join_cmd.add_argument(
+        "--data-root", type=Path, default=None, metavar="PATH",
+        help="local dataset directory path overriding Master's data.args.root",
+    )
+    join_cmd.add_argument(
+        "--label", default=None, metavar="LABEL",
+        help="human-readable worker label shown in Master logs and Swarm Observatory",
+    )
+    join_cmd.add_argument(
+        "--pin", "--fed-tls-pin", dest="tls_pin", default=None, metavar="sha256:HEX",
+        help="expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>')",
+    )
+    join_cmd.add_argument(
+        "--token", "--fed-token", dest="token", default=None, metavar="TOKEN",
+        help="bearer token for master auth (prefer HYPERGAN_FED_TOKEN env var to keep secrets out of argv)",
+    )
+    join_cmd.add_argument(
+        "--max-round-seconds", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="wall-clock cap per local worker round in seconds; 0 disables (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--sync-every", type=_positive_int, default=None, metavar="STEPS",
+        help="local step cap per worker sync round (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--heartbeat", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="heartbeat interval in seconds (> 0; default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--reconnect-max", type=_non_negative_float, default=None, metavar="SECONDS",
+        help="maximum seconds to retry transient disconnects before exiting; 0 disables (default: 600.0)",
+    )
+    join_cmd.add_argument(
+        "--async-sync", action=argparse.BooleanOptionalAction, default=None,
+        help="enable or disable zero-stall async sync overlap with reverse-merge (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--reverse-merge-alpha", type=_unit_float, default=None, metavar="ALPHA",
+        help="reverse-merge carry-over weight in [0.0, 1.0] for async overlap (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--max-overlap-steps", type=_non_negative_int, default=None, metavar="STEPS",
+        help="max local GPU steps allowed while an async sync is in flight (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--wire-compression", choices=_JOIN_WIRE_COMPRESSIONS, default=None,
+        help="lossless wire payload compression codec (default: master policy)",
+    )
+    join_cmd.add_argument(
+        "--quic-streams", type=_quic_streams_int, default=None, metavar="N",
+        help="number of parallel QUIC data streams per transfer in [1, 16] (default: 4)",
+    )
+    join_cmd.add_argument(
+        "--quic-fallback", action=argparse.BooleanOptionalAction, default=None,
+        help="allow quic:// fallback to tls:// TCP if UDP is blocked (default: on)",
+    )
+    join_cmd.add_argument(
+        "--max-seconds", type=_positive_seconds, default=None, metavar="SECONDS",
+        help="stop worker cleanly after this wall-time budget",
+    )
+    join_cmd.add_argument(
+        "--stop-after-steps", type=_positive_int, default=None, metavar="STEPS",
+        help="stop worker cleanly after this many local training steps",
+    )
+    join_cmd.add_argument(
+        "--trust-remote-config", action="store_true", default=False,
+        help="allow arbitrary custom module:object factories in Master's fetched contract (disabled by default)",
+    )
+    join_cmd.add_argument(
+        "--json", action="store_true", default=False,
+        help="output worker receipt as JSON",
+    )
     sample = commands.add_parser("sample", help="Sample a saved reference model (requires the train extra)")
     sample.add_argument("run_dir", nargs="?", type=str, default=None, help="run directory, slug, short ID, name, or standalone .pt bundle file (default: active or latest run)")
     sample.add_argument("--count", type=_positive_int, default=16, help="number of samples to generate (default: 16)")
@@ -936,6 +1439,11 @@ def _reconstruct_argv_for_reexec(argv, old_config_str, new_config_str, run_dir_s
             idx += 1
             continue
 
+        if arg in ("--init-from", "--init-checkpoint", "--init-optimizers", "--init-ema") and idx + 1 < len(argv):
+            new_args.extend([arg, argv[idx + 1]])
+            idx += 2
+            continue
+
         if not replaced_config and not arg.startswith("-") and _arg_matches_config(arg, old_p, orig_arg_str):
             new_args.append(new_config_str)
             replaced_config = True
@@ -1022,6 +1530,15 @@ def _warn_non_loopback_no_auth(host: str | None, auth: str | None) -> None:
         )
 
 
+def _validate_no_server_conflicts(args):
+    if args.no_server and (
+        args.open or args.server_port is not None or args.server_host is not None
+        or args.auth is not None or args.public_origin is not None or args.viewer_dev
+    ):
+        raise ValueError("--no-server cannot be combined with --open, --port/--server-port, "
+                         "--server-host, --auth, --public-origin or --dev")
+
+
 def _training_viewer(args, *, config=None):
     if getattr(args, "node_rank", None) is not None and args.node_rank > 0:
         from contextlib import nullcontext
@@ -1045,10 +1562,13 @@ def _training_viewer(args, *, config=None):
             except ValueError:
                 pass
     if args.no_server:
-        if (args.open or args.server_port is not None or args.server_host is not None
-                or args.auth is not None or args.public_origin is not None or args.viewer_dev):
-            raise ValueError("--no-server cannot be combined with --open, --port/--server-port, "
-                             "--server-host, --auth, --public-origin or --dev")
+        _validate_no_server_conflicts(args)
+        from contextlib import nullcontext
+        return nullcontext()
+    fed_role = getattr(args, "federated", None)
+    if fed_role is None and isinstance(config, dict) and isinstance(config.get("federated"), dict):
+        fed_role = config["federated"].get("role")
+    if fed_role in ("worker", "local"):
         from contextlib import nullcontext
         return nullcontext()
     if config and isinstance(config, dict) and config.get('run', {}).get('viewer') is False:
@@ -1127,13 +1647,15 @@ def _training_viewer(args, *, config=None):
 
 
 def _print_training_header(run_dir: Path, experiment_name: str, device: str, dashboard_url: str | None = None,
-                           *, execution=None, host: str | None = None):
+                           *, execution=None, host: str | None = None, federated=None):
     print("=== HyperGAN ===", file=sys.stderr)
     print(f"Run directory:  {run_dir}", file=sys.stderr)
     print(f"Experiment:     {experiment_name}", file=sys.stderr)
 
     device_str = str(device)
-    if execution and execution.get('name') == 'cuda-replicated-nccl':
+    if federated is not None and getattr(federated, "role", None) == "local" and getattr(federated, "islands", ()):
+        device_str = "; ".join(federated.islands) + " (federated local islands)"
+    elif execution and execution.get('name') == 'cuda-replicated-nccl':
         # The coordinator must stay Torch-free. Worker construction owns CUDA;
         # describe the resolved local rank mapping without probing a GPU here.
         count = execution.get('ranks_per_node', execution['world_size'])
@@ -1184,6 +1706,40 @@ def _print_training_header(run_dir: Path, experiment_name: str, device: str, das
             if strategy != "gradient_allreduce":
                 sync = agg.get("sync_every_steps", 1)
                 print(f"Strategy:       {strategy} (sync every {sync} steps)", file=sys.stderr)
+
+    if federated is not None:
+        fed_role = getattr(federated, "role", None)
+        fed_merge = getattr(federated, "merge_rule", None)
+        fed_sync = getattr(federated, "sync_every_steps", None)
+        fed_tls = getattr(federated, "tls", "off")
+        fed_pin = getattr(federated, "tls_pin", None)
+        fed_hb = getattr(federated, "heartbeat_interval", None)
+        fed_lease = getattr(federated, "worker_lease_seconds", None)
+        fed_opt = getattr(federated, "sync_optimizer_state", None)
+        if fed_role == "local":
+            islands_str = "; ".join(getattr(federated, "islands", ()) or ())
+            local_parts = [f"islands={islands_str}", f"merge={fed_merge}", f"sync_every={fed_sync}"]
+            if fed_tls and fed_tls != "off":
+                local_parts.append(f"tls={fed_tls}")
+            print(f"Federated:      local ({', '.join(local_parts)})", file=sys.stderr)
+        elif fed_role == "master":
+            fed_bind = getattr(federated, "bind", None)
+            master_parts = [f"bind={fed_bind}", f"merge={fed_merge}", f"sync_every={fed_sync}"]
+            if fed_opt:
+                master_parts.append(f"opt={fed_opt}")
+            if fed_hb is not None and fed_lease is not None:
+                master_parts.append(f"heartbeat={fed_hb:g}s/lease={fed_lease:g}s")
+            if fed_tls and fed_tls != "off":
+                master_parts.append(f"tls={fed_tls}")
+            if fed_pin:
+                master_parts.append(f"pin={fed_pin}")
+            print(f"Federated:      master ({', '.join(master_parts)})", file=sys.stderr)
+        elif fed_role == "worker":
+            fed_master = getattr(federated, "master", None)
+            worker_parts = [f"master={fed_master}", f"sync_every={fed_sync}"]
+            if fed_pin:
+                worker_parts.append(f"pin={fed_pin}")
+            print(f"Federated:      worker ({', '.join(worker_parts)})", file=sys.stderr)
 
     import platform
     print(f"Environment:    Python {platform.python_version()} ({sys.executable})", file=sys.stderr)
@@ -1996,6 +2552,19 @@ def _dispatch(args, *, output=None):
             from .registry import is_run_dir as _is_valid_run_dir
             explicit_run_dir = getattr(args, "run_dir", None) is not None
             is_cpu_override = str(getattr(args, "devices", "") or "").strip().lower() == "cpu"
+            fed_overrides = _collect_federated_cli_overrides(args)
+            local_launch_options = {
+                "progress_every": getattr(args, "progress_every", None),
+                "progress_json": bool(getattr(args, "progress_json", False) or getattr(args, "json", False)),
+                "no_server": bool(getattr(args, "no_server", False)),
+                "server": bool(getattr(args, "server", False)),
+                "server_port": getattr(args, "server_port", None),
+                "server_host": getattr(args, "server_host", None),
+                "auth": getattr(args, "auth", None),
+                "public_origin": getattr(args, "public_origin", None),
+                "open_browser": bool(getattr(args, "open", False)),
+                "viewer_dev": bool(getattr(args, "viewer_dev", False)),
+            }
             options = dict(profile=args.profile,
                            service_policy={name: getattr(args, name) for name in SERVICE_TIMEOUTS
                                            if getattr(args, name) is not None},
@@ -2005,6 +2574,8 @@ def _dispatch(args, *, output=None):
                            rendezvous=getattr(args, "rendezvous", None),
                            strategy=getattr(args, "strategy", None),
                            sync_every=getattr(args, "sync_every", None),
+                           federated=fed_overrides,
+                           local_launch_options=local_launch_options,
                            checkpoint_every=args.checkpoint_every, max_seconds=args.max_seconds,
                            stop_after_steps=args.stop_after_steps,
                            preview_every=args.preview_every, preview_keep=args.preview_keep,
@@ -2066,6 +2637,7 @@ def _dispatch(args, *, output=None):
 
                 if (
                     is_resume_cmd
+                    and getattr(args, "federated", None) != "worker"
                     and getattr(args, "steps", None) is None
                     and not sets
                     and getattr(args, "checkpoint", None) is None
@@ -2168,7 +2740,23 @@ def _dispatch(args, *, output=None):
                 _maybe_reexec(run_spec, ws_path, ws_data, args.run_dir, _cli_argv(args))
 
                 resume_model = m if (config_override or sets) else None
-                prepared = hg.prepare_resume(args.run_dir, getattr(args, "checkpoint", None), resume_model, steps=getattr(args, "steps", None), sets=sets, **options)
+                resume_options = dict(options)
+                if getattr(args, "allow_dependency_change", False):
+                    resume_options["allow_dependency_change"] = True
+                if not is_resume_cmd:
+                    if getattr(args, "init_from", None) is None and getattr(args, "init_checkpoint", None) is not None:
+                        raise ValueError("--init-checkpoint requires --init-from")
+                    if getattr(args, "init_from", None) is not None:
+                        from .weight_transfer import resolve_init_provenance
+                        resume_options["_repeat_train"] = True
+                        resume_options["_init_spec"] = resolve_init_provenance(
+                            args.init_from,
+                            init_checkpoint=getattr(args, "init_checkpoint", None),
+                            optimizer_mode=getattr(args, "init_optimizers", "auto"),
+                            ema_mode=getattr(args, "init_ema", "checkpoint"),
+                            strict_ambiguous=bool(getattr(args, "init_strict_ambiguous", False)),
+                        )
+                prepared = hg.prepare_resume(args.run_dir, getattr(args, "checkpoint", None), resume_model, steps=getattr(args, "steps", None), sets=sets, **resume_options)
             else:
                 config_path = target_path
                 if config_path is not None:
@@ -2213,9 +2801,19 @@ def _dispatch(args, *, output=None):
                 if is_cpu_override:
                     m = hg.override(m, {"train.device": "cpu"})
 
+                train_options = dict(options)
+                if getattr(args, "init_from", None) is not None or getattr(args, "init_checkpoint", None) is not None:
+                    train_options.update(
+                        init_from=getattr(args, "init_from", None),
+                        init_checkpoint=getattr(args, "init_checkpoint", None),
+                        init_optimizers=getattr(args, "init_optimizers", "auto"),
+                        init_ema=getattr(args, "init_ema", "checkpoint"),
+                        init_strict_ambiguous=bool(getattr(args, "init_strict_ambiguous", False)),
+                    )
+
                 if not explicit_run_dir and (args.run_dir / "manifest.json").is_file() and os.environ.get("_HYPERGAN_REEXEC") != "1":
                     try:
-                        hg.prepare(m, args.run_dir, args.steps, **options)
+                        hg.prepare(m, args.run_dir, args.steps, **train_options)
                     except ValueError as exc:
                         if hg._config_differs(exc):
                             old_run_dir = args.run_dir
@@ -2267,7 +2865,7 @@ def _dispatch(args, *, output=None):
 
                 _maybe_reexec(run_spec, ws_path, ws_data, args.run_dir, _cli_argv(args), prepare=_record_launch)
 
-                prepared = hg.prepare(m, args.run_dir, args.steps, **options)
+                prepared = hg.prepare(m, args.run_dir, args.steps, **train_options)
 
             _warnings(prepared.config)
             from .metrics import manual_evaluation_hint, manual_evaluation_reminder
@@ -2278,24 +2876,126 @@ def _dispatch(args, *, output=None):
             if hint:
                 print(f"hint: {hint}", file=sys.stderr)
             config_dict = getattr(prepared.config, 'spec', prepared.config)
+            fed_cfg = getattr(prepared, "federated", None)
+            fed_role = getattr(fed_cfg, "role", None)
+            if fed_role not in ("master", "worker", "local"):
+                fed_cfg = None
+                fed_role = None
             prog_every = args.progress_every if args.progress_every is not None else ((config_dict.get('run', {}) or {}).get('progress_every') if isinstance(config_dict, dict) else None)
             output.configure(args.run_dir, progress_every=prog_every,
-                             evaluation_reminder=manual_evaluation_reminder(prepared.config, **labels))
-            with _training_viewer(args, config=config_dict):
+                             evaluation_reminder=manual_evaluation_reminder(prepared.config, **labels),
+                             viewer_enabled=(False if fed_role in ("worker", "local") else None))
+            if fed_role in ("worker", "local"):
+                _validate_no_server_conflicts(args)
+                from contextlib import nullcontext
+                viewer_ctx = nullcontext()
+            else:
+                viewer_ctx = _training_viewer(args, config=config_dict)
+            with viewer_ctx:
                 if not getattr(args, "progress_json", False) and not getattr(args, "json", False) and not getattr(args, "quiet", False):
                     exp_name = config_dict.get("name") if isinstance(config_dict, dict) else (target_path.stem if target_path else args.run_dir.name)
                     train_sec = (config_dict.get("training") or config_dict.get("train") or {}) if isinstance(config_dict, dict) else {}
                     dev = "cpu" if is_cpu_override else train_sec.get("device", "cuda")
                     dashboard_url = getattr(args, "_dashboard_url", None)
                     execution = (getattr(prepared, 'profile', None) or {}).get('execution')
+                    header_kwargs = {"execution": execution, "host": getattr(args, 'server_host', None)}
+                    if fed_cfg is not None:
+                        header_kwargs["federated"] = fed_cfg
                     _print_training_header(args.run_dir, exp_name or str(args.run_dir.name), dev, dashboard_url,
-                                           execution=execution, host=getattr(args, 'server_host', None))
+                                           **header_kwargs)
                 is_tty = bool(getattr(output.stdout.original, "isatty", lambda: False)()) if output and hasattr(output, "stdout") else False
                 is_profiled = getattr(prepared, "profile", None) is not None
                 human_footer = (not is_resume_cmd and not is_profiled or is_tty) and not getattr(args, "progress_json", False) and not getattr(args, "json", False) and not getattr(args, "quiet", False)
                 run_manifest = prepared.run(on_event=output.progress)
                 dash_footer = getattr(args, "_dashboard_url", None) or ("headless (viewer disabled)" if args.no_server else None)
                 output.result(run_manifest, run_dir=args.run_dir, human=human_footer, dashboard_url=dash_footer)
+        elif args.command == "join":
+            import uuid
+            from .federated.config import (
+                DEFAULT_TOKEN_ENV,
+                _validate_master_uri,
+                _validate_tls_pin,
+            )
+
+            master_uri = _validate_master_uri(args.master_uri)
+            tls_pin = None if args.tls_pin is None else _validate_tls_pin(args.tls_pin, "--pin")
+            if "?pin=" in master_uri and tls_pin is not None:
+                uri_pin = master_uri.split("?pin=", 1)[1]
+                if uri_pin != tls_pin:
+                    raise ValueError(
+                        f"Conflicting TLS pins between master_uri ({uri_pin}) and --pin ({tls_pin})"
+                    )
+
+            join_run_dir = Path(args.run_dir) if args.run_dir is not None else (Path("runs") / f"worker-{uuid.uuid4().hex[:8]}")
+            eff_token = args.token
+            if eff_token is None:
+                env_token = os.environ.get(DEFAULT_TOKEN_ENV)
+                if env_token and env_token.strip():
+                    eff_token = env_token
+
+            fed_ov: dict[str, object] = {}
+            if args.heartbeat is not None:
+                fed_ov["heartbeat_interval"] = args.heartbeat
+            if args.reconnect_max is not None:
+                fed_ov["reconnect_max_seconds"] = args.reconnect_max
+            if getattr(args, "async_sync", None) is not None:
+                fed_ov["async_sync"] = args.async_sync
+            if getattr(args, "reverse_merge_alpha", None) is not None:
+                fed_ov["reverse_merge_alpha"] = args.reverse_merge_alpha
+            if getattr(args, "max_overlap_steps", None) is not None:
+                fed_ov["max_overlap_steps"] = args.max_overlap_steps
+            if getattr(args, "wire_compression", None) is not None:
+                fed_ov["wire_compression"] = args.wire_compression
+            if getattr(args, "quic_streams", None) is not None:
+                fed_ov["quic_streams"] = args.quic_streams
+            if getattr(args, "quic_fallback", None) is not None:
+                fed_ov["quic_fallback"] = args.quic_fallback
+
+            from .federated.worker import join_federated_swarm
+
+            join_kwargs = {
+                "token": eff_token,
+                "tls_pin": tls_pin,
+                "devices": args.devices,
+                "device": args.device,
+                "batch_size": args.batch_size,
+                "precision": args.precision,
+                "data_root": args.data_root,
+                "label": args.label,
+                "max_round_seconds": args.max_round_seconds,
+                "sync_every_steps": args.sync_every,
+                "federated_overrides": (fed_ov or None),
+                "trust_remote_config": bool(args.trust_remote_config),
+                "max_seconds": args.max_seconds,
+                "stop_after_steps": args.stop_after_steps,
+            }
+            if getattr(args, "strategy", None) is not None:
+                join_kwargs["strategy"] = args.strategy
+            if getattr(args, "island_sync_every", None) is not None:
+                if (args.strategy is None or args.strategy == "gradient_allreduce") and args.island_sync_every != 1:
+                    raise ValueError(
+                        "gradient_allreduce requires --island-sync-every 1; "
+                        "pass --strategy parameter_average or pseudo_gradient for intra-island local SGD"
+                    )
+                join_kwargs["island_sync_every"] = args.island_sync_every
+            if getattr(args, "quiet", False):
+                join_kwargs["quiet"] = True
+            receipt = join_federated_swarm(
+                master_uri,
+                join_run_dir,
+                **join_kwargs,
+            )
+            if getattr(args, "json", False):
+                _print_json(receipt)
+            elif not getattr(args, "quiet", False):
+                if isinstance(receipt, dict):
+                    wid = receipt.get("worker_id", "?")
+                    reason = receipt.get("exit_reason", receipt.get("status", "completed"))
+                    l_steps = receipt.get("local_steps", receipt.get("total_local_steps", 0))
+                    syncs = receipt.get("syncs", receipt.get("sync_count", 0))
+                    print(f"Worker {wid} finished ({reason}): local_steps={l_steps}, syncs={syncs}, run_dir={join_run_dir}")
+                else:
+                    print(receipt)
         elif args.command == "sample":
             raw_inputs = getattr(args, "inputs", None) or []
             parsed_inputs = None

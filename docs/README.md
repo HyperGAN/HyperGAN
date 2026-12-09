@@ -22,6 +22,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Recover training runs](recovery.md): checkpoints, resume and compatibility rules.
 - [Native CUDA training](cuda.md): single-GPU training and the CUDA test gate.
 - [Public execution profiles](execution.md) and [execution profiles and preflight](execution-profiles.md): running on several devices.
+- [Federated training](federated.md): hierarchical asynchronous TCP training across GPUs, megacluster islands, and hosts without transmitting frozen backbones.
 - [Multi-GPU readiness before a paid run](multigpu-readiness.md): local gates, larger GPU counts, transport settings and cloud recovery limits.
 - [Bounded scaling benchmark](scaling-benchmark.md): fixed-batch or weak-scaling measurements locally and on Modal, with resource estimates and rank evidence.
 - [Google Colab benchmark orchestrator](colab.md): crash-proof multi-VM Colab GPU training, checkpoint resume sync, and EMA bundle evaluation.

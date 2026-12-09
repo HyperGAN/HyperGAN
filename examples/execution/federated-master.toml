@@ -1,0 +1,28 @@
+# Federated Master island combining intra-island NCCL replication with the
+# asynchronous TCP coordinator for remote worker islands.
+# Scale to a multi-node megacluster Master island by setting execution.nodes > 1
+# and an explicit execution.rendezvous = "tcp://<node-0-host>:29500".
+# Authenticate workers via HYPERGAN_FED_TOKEN in the environment (never argv).
+schema_version = 1
+
+[execution]
+name = "cuda-replicated-nccl"
+world_size = 2
+accumulation_steps = 1
+
+[preflight]
+timeout = 60
+collective_timeout = 15
+
+[federated]
+role = "master"
+bind = "0.0.0.0:29600"
+warmup_steps = 200
+sync_every_steps = 100
+cooldown_steps = 100
+merge_rule = "delta_sgd"
+outer_lr = 0.5
+staleness_decay = "polynomial"
+staleness_exponent = 0.5
+sync_optimizer_state = "merge"
+ema_mode = "master"

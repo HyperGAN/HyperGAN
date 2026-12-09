@@ -5,7 +5,7 @@ export const MAX_CHART_SERIES = 8;
 export const PINNED_HEADLINE_METRICS = ["loss/g_total", "loss/d_total"];
 export const VALID_SCALES = ["linear", "symlog"];
 export const VALID_SMOOTHING = ["0", "0.2", "0.5"];
-export const PRESET_NAMES = ["defaults", "losses", "health", "diversity"];
+export const PRESET_NAMES = ["defaults", "losses", "health", "diversity", "swarm"];
 
 export function isScalarTrainingMetric(definition) {
   if (!definition || typeof definition !== "object") return false;
@@ -46,6 +46,7 @@ const CATALOG_GROUP_DEFS = [
   { key: "diagnostics", title: "Critic & Gradients", defaultOpen: false },
   { key: "diversity", title: "Diversity", defaultOpen: false },
   { key: "per_critic", title: "Per-critic", defaultOpen: false },
+  { key: "swarm", title: "Federated Swarm", defaultOpen: false },
   { key: "runtime", title: "Runtime & Progress", defaultOpen: false },
 ];
 
@@ -82,6 +83,9 @@ function classifyCatalogGroup(id) {
   if (id.startsWith("diversity/")) {
     return "diversity";
   }
+  if (id.startsWith("federated/")) {
+    return "swarm";
+  }
   return "runtime";
 }
 
@@ -101,7 +105,7 @@ export function groupCatalogMetrics(catalogMetrics = {}) {
     return ra - rb || compareMetricIds(a.id, b.id);
   });
 
-  for (const key of ["losses", "diagnostics", "diversity", "per_critic"]) {
+  for (const key of ["losses", "diagnostics", "diversity", "per_critic", "swarm"]) {
     buckets.get(key).sort((a, b) => compareMetricIds(a.id, b.id));
   }
 
@@ -208,6 +212,20 @@ export function presetMetrics(presetName, catalogMetrics = {}) {
         "diversity/pooled4_ratio",
       ];
       const matching = allIds.filter((id) => id.startsWith("diversity/"));
+      return pick([...priority, ...matching]);
+    }
+    case "swarm": {
+      const priority = [
+        "federated/active_workers",
+        "federated/effective_steps_per_second",
+        "federated/speedup_ratio",
+        "federated/staleness",
+        "federated/delta_norm",
+        "federated/rejected",
+        "federated/total_gpus",
+        "federated/queue_depth",
+      ];
+      const matching = allIds.filter((id) => id.startsWith("federated/"));
       return pick([...priority, ...matching]);
     }
     case "clear":
@@ -428,6 +446,13 @@ export function collectHealthAlerts(run) {
     for (const item of run.health_alerts) {
       if (typeof item === "string") push(item);
     }
+  }
+  const quarantined = run.federated?.quarantined_workers;
+  if (typeof quarantined === "number" && Number.isFinite(quarantined) && quarantined > 0) {
+    const countInt = Math.trunc(quarantined);
+    push(
+      `${countInt} federated ${countInt === 1 ? "worker" : "workers"} quarantined after repeated rejected syncs`,
+    );
   }
   if (Array.isArray(run.warnings)) {
     for (const warning of run.warnings) {

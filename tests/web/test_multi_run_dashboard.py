@@ -403,7 +403,15 @@ def test_replaced_run_directory_evicts_stale_service_and_resolves_new_run_id(tmp
         assert res_old_views.json()["status"] == "available"
 
         # 2. Remove and recreate the same run directory with a new run_id
-        shutil.rmtree(run_dir)
+        #    (retry briefly on Windows if the background watcher has manifest.json open)
+        for attempt in range(50):
+            try:
+                shutil.rmtree(run_dir)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.02)
         create_mock_run(runs_root, new_run_id, dir_name=dir_name, status="running", step=200)
 
         # 3. Query by new_run_id: must return new_run_id (not stale old_run_id!)

@@ -50,6 +50,23 @@ class _BoundedWriter:
         self.stream.flush()
 
 
+def _snapshot_batch(trainer, batch):
+    if batch is None and trainer.step == 0:
+        # The CPU renderer supplies conditioning before the first training batch exists.
+        return None
+    inputs = _inputs(trainer, batch)
+    real = batch['real']
+    if not isinstance(real, torch.Tensor) or real.ndim < 1 or not len(real):
+        raise ValueError('Preview capture requires a nonempty completed real batch')
+    count, _, _, _ = preview_budget(trainer, batch, inputs)
+    normalized = {name: value[torch.arange(count) % len(value)].detach().clone() for name, value in inputs.items()}
+    # Real rows supply output-shape budgeting and the comparable 'x' grid.
+    # Retain the true reference sample count for diversity diagnostics.
+    # Rendering cycles conditioning/display rows separately when necessary.
+    normalized['real'] = real[:count].detach().clone()
+    return normalized
+
+
 def capture_snapshot_state(trainer, batch, identity):
     """Freeze owned CPU state at a boundary; perform no filesystem operations.
 
@@ -59,16 +76,7 @@ def capture_snapshot_state(trainer, batch, identity):
     rng, threads = capture_rng(), torch.get_num_threads()
     streams = {name: stream.get_state() for name, stream in trainer.streams.items()}
     try:
-        inputs = _inputs(trainer, batch)
-        real = batch['real']
-        if not isinstance(real, torch.Tensor) or real.ndim < 1 or not len(real):
-            raise ValueError('Preview capture requires a nonempty completed real batch')
-        count, _, _, _ = preview_budget(trainer, batch, inputs)
-        normalized = {name: value[torch.arange(count) % len(value)].detach().clone() for name, value in inputs.items()}
-        # Real rows supply output-shape budgeting and the comparable 'x' grid.
-        # Retain the true reference sample count for diversity diagnostics.
-        # Rendering cycles conditioning/display rows separately when necessary.
-        normalized['real'] = real[:count].detach().clone()
+        normalized = _snapshot_batch(trainer, batch)
         needed = set()
         def include(name):
             if name in needed:

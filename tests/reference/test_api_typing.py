@@ -15,7 +15,7 @@ def test_canonical_public_symbols_and_docstrings():
 
 def test_early_stopping_with_stop_training_exception(tmp_path):
     """Verify on_event raising StopTraining triggers clean graceful early stop."""
-    model = hg.packaged("gaussian-grid")
+    model = hg.override(hg.packaged("gaussian-grid"), {"metrics.cadence": "fixed"})
     run_dir = tmp_path / "stop_exc_run"
 
     step_count = 0
@@ -37,7 +37,7 @@ def test_early_stopping_with_stop_training_exception(tmp_path):
 
 def test_early_stopping_with_return_false(tmp_path):
     """Verify on_event returning False triggers clean graceful early stop."""
-    model = hg.packaged("gaussian-grid")
+    model = hg.override(hg.packaged("gaussian-grid"), {"metrics.cadence": "fixed"})
     run_dir = tmp_path / "return_false_run"
 
     def on_event(ev):

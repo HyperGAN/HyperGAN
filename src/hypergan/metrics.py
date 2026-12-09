@@ -25,6 +25,28 @@ PREVIEW_METRICS = {
     'pooled4_reference_rms': ('Real coarse image spread (4x4)', 'data'),
     'pooled4_ratio': ('Generated/real coarse diversity (4x4)', 'ratio'),
 }
+FEDERATED_METRICS = {
+    'federated/version': ('Federated master version', 'count'),
+    'federated/syncs': ('Federated worker syncs', 'count'),
+    'federated/effective_steps': ('Federated effective steps', 'steps'),
+    'federated/merged_worker_steps': ('Federated merged worker steps', 'steps'),
+    'federated/active_workers': ('Federated active workers', 'workers'),
+    'federated/staleness': ('Federated merge staleness', 'versions'),
+    'federated/wire_mb_in': ('Federated wire MB received', 'MB'),
+    'federated/wire_mb_out': ('Federated wire MB sent', 'MB'),
+    'federated/rejected': ('Federated rejected syncs', 'count'),
+    'federated/total_gpus': ('Federated active GPUs', 'GPUs'),
+    'federated/effective_steps_per_second': ('Federated effective steps/s', 'steps/second'),
+    'federated/speedup_ratio': ('Federated speedup vs master', 'ratio'),
+    'federated/delta_norm': ('Federated latest delta L2 norm', 'norm'),
+    'federated/delta_norm_median': ('Federated rolling delta norm median', 'norm'),
+    'federated/queue_depth': ('Federated pending sync queue', 'count'),
+    'federated/workers_dropped': ('Federated dropped workers', 'workers'),
+    'federated/workers_quarantined': ('Federated quarantined workers', 'workers'),
+    'federated/mean_worker_rtt_ms': ('Federated mean worker RTT', 'ms'),
+    'federated/mean_worker_gpu_util_pct': ('Federated mean worker GPU utilization', '%'),
+    'federated/mean_sync_stall_ms': ('Federated mean sync stall', 'ms'),
+}
 DEFAULT_METRICS = {'preset': 'standard', 'disable': [], 'every_steps': 10, 'overrides': {}, 'custom': {}}
 MAX_CATALOG_BYTES = 1024 * 1024
 # Completed updates averaged by the published throughput metric. A short
@@ -156,6 +178,9 @@ def _available(config):
         specs['loss/objectives/' + name] = ('objective:' + name, name + ' contribution', 'loss')
     for name, (label, unit) in PREVIEW_METRICS.items():
         specs['diversity/' + name] = ('preview:' + name, label, unit)
+    if config.get('federated'):
+        for name, (label, unit) in FEDERATED_METRICS.items():
+            specs[name] = (name, label, unit)
     return specs
 
 
@@ -385,7 +410,7 @@ def metric_catalog(config):
                       'direction': 'none', 'scope': 'complete_update',
                       'owner': 'discriminator' if name.startswith(('loss/d_', 'loss/gradient', 'loss/critics/', 'critic/', 'optimizer/d_guard_ratio', 'grad_norm/critic')) else
                                'generator' if name.startswith(('loss/g_', 'loss/prior', 'loss/objectives/', 'grad_norm/generator', 'grad_norm/prior', 'prior/particle_rms')) else 'run',
-                      'view': {'panel': 'Loss' if name.startswith('loss/') else 'Diagnostics' if name.startswith(('critic/', 'grad_norm/')) else 'Progress'}}
+                      'view': {'panel': 'Loss' if name.startswith('loss/') else 'Diagnostics' if name.startswith(('critic/', 'grad_norm/')) else 'Federated' if name.startswith('federated/') else 'Progress'}}
         if name == 'loss/total':
             definition['formula'] = 'loss/d_total + loss/g_total'
             definition['description'] = 'Diagnostic sum; not a joint optimization objective or quality score.'
@@ -447,7 +472,7 @@ def metric_catalog(config):
                             'Zero generated spread means identical outputs; ratio one matches real spread. '
                             'Not image quality or semantic coverage: noise can score highly and varying '
                             'conditions can hide ignored latent inputs. Published at preview cadence, '
-                            'independent of metrics.every_steps; no value when previews are disabled.')
+                            'including step 0, independently of metrics.every_steps.')
         if name == 'throughput/steps_per_second':
             definition.update(window=THROUGHPUT_WINDOW, direction='maximize',
                               description=f'Trailing average over the last {THROUGHPUT_WINDOW} complete updates. '
@@ -647,7 +672,7 @@ def validate_update_scalars(row, objective_count):
         if name in row and (type(row[name]) not in (int, float) or not math.isfinite(row[name])):
             raise ValueError(f'Invalid finite global metric: {name}')
     for name, value in row.items():
-        if isinstance(name, str) and name.startswith(('loss/critics/', 'critic/')):
+        if isinstance(name, str) and name.startswith(('loss/critics/', 'critic/', 'federated/')):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError(f'Invalid finite global metric: {name}')
     objectives = row.get('objectives')

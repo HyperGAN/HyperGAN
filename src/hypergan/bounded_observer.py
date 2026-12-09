@@ -121,6 +121,8 @@ class BoundedObserver:
             if type(event) is not dict:
                 raise ValueError('Progress event must be a JSON object')
             encoded = _json(event)  # Finite snapshot, maximum MAX_EVENT_BYTES.
+            if len(encoded) > MAX_EVENT_BYTES:
+                raise ValueError(f'Progress event exceeds {MAX_EVENT_BYTES} bytes')
             service = self._service(encoded)
             try:
                 with service:

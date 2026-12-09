@@ -152,6 +152,31 @@ def _clean_gpu_name(raw: str) -> str:
     return cleaned
 
 
+def _format_gpu_inventory(inventory: object) -> tuple[str | None, str | None]:
+    """Format a federated GPU inventory mapping into (gpu_name, detail)."""
+    if not isinstance(inventory, dict):
+        return None, None
+    counts: OrderedDict[str, int] = OrderedDict()
+    for raw_name, raw_count in inventory.items():
+        if not isinstance(raw_name, str):
+            continue
+        cnt = _positive_int(raw_count)
+        if cnt is None:
+            continue
+        cleaned = _clean_gpu_name(raw_name) or raw_name.strip()
+        if not cleaned:
+            continue
+        counts[cleaned] = counts.get(cleaned, 0) + cnt
+    if not counts:
+        return None, None
+    if len(counts) == 1:
+        name, cnt = next(iter(counts.items()))
+        return name, (name if cnt == 1 else f"{cnt}× {name}")
+    gpu_name = " + ".join(counts.keys())
+    detail = " + ".join(f"{cnt}× {name}" for name, cnt in counts.items())
+    return gpu_name, detail
+
+
 def _classify_device_token(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -315,6 +340,54 @@ def extract_topology_and_batch(manifest: dict, summary: dict | None = None) -> d
     elif accumulation_steps > 1:
         batch_detail = f"×{accumulation_steps} accum"
 
+    federated = manifest.get("federated") if isinstance(manifest.get("federated"), dict) else None
+    if federated is None and isinstance(summary, dict) and isinstance(summary.get("federated"), dict):
+        federated = summary["federated"]
+    if federated is not None:
+        fed_swarm_gpus = _nonneg_int(federated.get("active_swarm_gpus"))
+        fed_active_workers = _nonneg_int(federated.get("active_workers"))
+        fed_active_islands = _positive_int(federated.get("active_islands"))
+        fed_master_gpus = _nonneg_int(federated.get("master_gpu_count"))
+        fed_total_workers = _nonneg_int(federated.get("total_workers"))
+        has_swarm = (
+            (fed_swarm_gpus is not None and fed_swarm_gpus > 0)
+            or (fed_active_workers is not None and fed_active_workers > 0)
+            or (fed_active_islands is not None and fed_active_islands > 1)
+            or (fed_total_workers is not None and fed_total_workers > 0)
+        )
+        if has_swarm:
+            islands = fed_active_islands or (1 + (fed_active_workers or 0))
+            island_word = "island" if islands == 1 else "islands"
+            if fed_swarm_gpus is not None:
+                swarm_gpu_count = fed_swarm_gpus
+            elif is_accelerator or (fed_master_gpus is not None and fed_master_gpus > 0):
+                base_master_gpus = fed_master_gpus if fed_master_gpus is not None else gpu_count
+                swarm_gpu_count = base_master_gpus + (fed_active_workers or 0)
+            else:
+                swarm_gpu_count = 0
+
+            inv_name, inv_detail = _format_gpu_inventory(federated.get("gpu_inventory"))
+            swarm_device_kind = device_kind
+            if swarm_gpu_count > 0 and swarm_device_kind in (None, "cpu"):
+                swarm_device_kind = "cuda"
+            elif swarm_gpu_count == 0 and swarm_device_kind is None:
+                swarm_device_kind = "cpu"
+
+            if swarm_gpu_count > 0:
+                gpu_word = "GPU" if swarm_gpu_count == 1 else "GPUs"
+                swarm_label = f"{swarm_gpu_count} {gpu_word} · {islands} {island_word} (swarm)"
+            else:
+                swarm_label = f"CPU · {islands} {island_word} (swarm)"
+
+            topology["device_kind"] = swarm_device_kind
+            topology["gpu_count"] = swarm_gpu_count
+            topology["nodes"] = islands
+            topology["world_size"] = swarm_gpu_count if swarm_gpu_count > 0 else max(world_size or 1, islands)
+            topology["label"] = swarm_label
+            if swarm_gpu_count > 0 and inv_name is not None:
+                topology["gpu_name"] = inv_name
+                topology["detail"] = inv_detail
+
     return {
         "topology": topology,
         "global_batch_size": global_batch_size,
@@ -347,6 +420,7 @@ def compute_throughput_and_eta(
     steps_per_second: object,
     global_batch_size: int | None,
     summary: dict | None = None,
+    federated: dict | None = None,
 ) -> tuple[float | None, float | None]:
     """Compute samples_per_second and active-only eta_seconds consistently."""
     sps = _finite_nonneg_float(steps_per_second)
@@ -357,12 +431,29 @@ def compute_throughput_and_eta(
 
     eta_seconds: float | None = None
     if active:
-        step_int = _nonneg_int(step)
+        fed = federated if isinstance(federated, dict) else (
+            summary.get("federated") if isinstance(summary, dict) and isinstance(summary.get("federated"), dict) else None
+        )
         total_int = _positive_int(total_steps)
-        if sps is not None and sps > 0.0 and step_int is not None and total_int is not None and total_int > step_int:
-            eta_seconds = round((total_int - step_int) / float(sps), 2)
-        elif isinstance(summary, dict):
-            eta_seconds = _finite_nonneg_float(summary.get("eta_seconds"))
+        if isinstance(fed, dict) and fed.get("stop_on") == "effective_steps":
+            eff_step = _nonneg_int(fed.get("effective_steps"))
+            if eff_step is None:
+                eff_step = _nonneg_int(step)
+            eff_sps = _finite_nonneg_float(fed.get("effective_steps_per_second"))
+            if eff_sps is None or eff_sps <= 0.0:
+                eff_sps = sps
+            if eff_sps is not None and eff_sps > 0.0 and eff_step is not None and total_int is not None and total_int > eff_step:
+                eta_seconds = round((total_int - eff_step) / float(eff_sps), 2)
+            elif eff_step is not None and total_int is not None and total_int <= eff_step:
+                eta_seconds = None
+            elif isinstance(summary, dict):
+                eta_seconds = _finite_nonneg_float(summary.get("eta_seconds"))
+        else:
+            step_int = _nonneg_int(step)
+            if sps is not None and sps > 0.0 and step_int is not None and total_int is not None and total_int > step_int:
+                eta_seconds = round((total_int - step_int) / float(sps), 2)
+            elif isinstance(summary, dict):
+                eta_seconds = _finite_nonneg_float(summary.get("eta_seconds"))
     return samples_per_second, eta_seconds
 
 
@@ -437,10 +528,54 @@ def extract_fid_and_health(manifest: dict, summary: dict | None = None) -> dict:
     }
 
 
+_FEDERATED_PHASE_ORDER = {'warmup': 0, 'active': 1, 'restarting': 1, 'cooldown': 2, 'stopped': 3}
+
+
+def _federated_progress_key(fed: dict) -> tuple[int, int, int, int, int]:
+    return (
+        _nonneg_int(fed.get('effective_steps')) or 0,
+        _nonneg_int(fed.get('master_version')) or 0,
+        _nonneg_int(fed.get('syncs')) or 0,
+        _FEDERATED_PHASE_ORDER.get(str(fed.get('phase') or '').lower(), -1),
+        _nonneg_int(fed.get('total_workers')) or 0,
+    )
+
+
+def select_freshest_federated(
+    manifest_fed: dict | None,
+    summary_fed: dict | None,
+    fed_doc: dict | None,
+) -> dict | None:
+    """Select the freshest compact federated summary across manifest, summary.json, and federated.json."""
+    file_v2_summary = fed_doc['summary'] if (isinstance(fed_doc, dict) and isinstance(fed_doc.get('summary'), dict)) else None
+    candidates: list[tuple[tuple[int, int, int, int, int], int, dict]] = []
+    # Tie-breaker priority: live federated.json["summary"] (2) > summary.json (1) > manifest.json (0).
+    if isinstance(manifest_fed, dict):
+        candidates.append((_federated_progress_key(manifest_fed), 0, manifest_fed))
+    if isinstance(summary_fed, dict):
+        candidates.append((_federated_progress_key(summary_fed), 1, summary_fed))
+    if isinstance(file_v2_summary, dict):
+        candidates.append((_federated_progress_key(file_v2_summary), 2, file_v2_summary))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        merged: dict = {}
+        for _, _, doc in candidates:
+            merged.update(doc)
+        return merged
+    if isinstance(fed_doc, dict):
+        compact = {
+            k: fed_doc[k]
+            for k in ('role', 'phase', 'uri', 'trainable_bytes', 'excluded_frozen_bytes', 'tls_pin')
+            if k in fed_doc
+        }
+        return compact or dict(fed_doc)
+    return None
+
+
 from foldlitedb.streaming import Subscriber, Stream, cursor_offset, sse, stream_events
 
 VALID_STREAM_FRAMING = ('raw', 'adaptive')
-_COALESCABLE_CONTROLS = frozenset({'heartbeat', 'artifacts'})
+_COALESCABLE_CONTROLS = frozenset({'heartbeat', 'artifacts', 'federated'})
 
 
 def _cursor_sequence(cursor: str | None) -> int:
@@ -594,6 +729,7 @@ class ObservationService:
         self.artifact_error = None
         self._model_cache = None
         self._summary_cache = None
+        self._federated_cache = None
         self._completed_eval_dirs = set()
         self._active_eval_cache = None
         self._active_eval_signature = None
@@ -618,6 +754,7 @@ class ObservationService:
             return
         self.manifest = await asyncio.to_thread(read_json, self.root, 'manifest.json')
         await asyncio.to_thread(self._read_cached_summary)
+        await asyncio.to_thread(self._read_cached_federated)
         self.run_id = self.manifest['run_id']
         self.metadata_revision = self._metadata_key(self.manifest)
         # Refresh artifacts before spawning CPU-heavy cold _tail catchup tasks
@@ -649,6 +786,143 @@ class ObservationService:
                 loaded = None
         self._summary_cache = (signature, loaded)
         return loaded
+
+    def _read_cached_federated(self) -> dict | None:
+        try:
+            info = (self.root / 'federated.json').lstat()
+            signature = (info.st_mtime_ns, info.st_size) if _stat.S_ISREG(info.st_mode) else None
+        except OSError:
+            signature = None
+        if self._federated_cache is not None and self._federated_cache[0] == signature:
+            return self._federated_cache[1]
+        loaded = None
+        if signature is not None:
+            try:
+                candidate = read_json(self.root, 'federated.json')
+                if isinstance(candidate, dict):
+                    loaded = candidate
+            except (OSError, ValueError):
+                loaded = None
+        self._federated_cache = (signature, loaded)
+        return loaded
+
+    def federated_snapshot(self) -> dict | None:
+        """Return live federated swarm snapshot from federated.json (with v1 & manifest fallback)."""
+        raw = self._read_cached_federated()
+        summary_doc = self._read_cached_summary()
+        manifest_fed = self.manifest.get('federated') if isinstance(self.manifest.get('federated'), dict) else None
+        if manifest_fed is None and isinstance(summary_doc, dict) and isinstance(summary_doc.get('federated'), dict):
+            manifest_fed = summary_doc['federated']
+        if raw is None and manifest_fed is None:
+            return None
+
+        now = time.time()
+        if isinstance(raw, dict):
+            is_v2 = (
+                raw.get('schema_version') == 2
+                or isinstance(raw.get('workers'), list)
+                or isinstance(raw.get('summary'), dict)
+            )
+            if is_v2:
+                snap = dict(raw)
+                snap.setdefault('schema_version', 2)
+                raw_summary = raw.get('summary') if isinstance(raw.get('summary'), dict) else {}
+                snap['summary'] = {**(manifest_fed or {}), **raw_summary}
+                snap['master'] = dict(raw['master']) if isinstance(raw.get('master'), dict) else {}
+                raw_workers = raw.get('workers') if isinstance(raw.get('workers'), list) else []
+                snap['guard'] = dict(raw['guard']) if isinstance(raw.get('guard'), dict) else {}
+                snap['recent_events'] = [
+                    dict(ev) for ev in (raw.get('recent_events') or ()) if isinstance(ev, dict)
+                ]
+            else:
+                v1_summary = {
+                    k: raw[k]
+                    for k in ('role', 'phase', 'uri', 'trainable_bytes', 'excluded_frozen_bytes', 'tls_pin')
+                    if k in raw
+                }
+                merged_summary = {**v1_summary, **(manifest_fed or {})}
+                snap = {
+                    **raw,
+                    'schema_version': raw.get('schema_version', 1),
+                    'role': raw.get('role') or merged_summary.get('role') or 'master',
+                    'phase': raw.get('phase') or merged_summary.get('phase') or 'unknown',
+                    'uri': raw.get('uri') or merged_summary.get('uri'),
+                    'coordinator_epoch': raw.get('coordinator_epoch') or merged_summary.get('coordinator_epoch'),
+                    'merge_rule': raw.get('merge_rule') or merged_summary.get('merge_rule'),
+                    'stop_on': raw.get('stop_on') or merged_summary.get('stop_on'),
+                    'updated_at': raw.get('updated_at'),
+                    'trainable_bytes': raw.get('trainable_bytes', merged_summary.get('trainable_bytes')),
+                    'excluded_frozen_bytes': raw.get('excluded_frozen_bytes', merged_summary.get('excluded_frozen_bytes')),
+                    'summary': merged_summary,
+                    'master': {
+                        k: v
+                        for k, v in (
+                            ('hostname', raw.get('host')),
+                            ('step', self.manifest.get('steps')),
+                            ('steps_per_second', self.manifest.get('steps_per_second')),
+                        )
+                        if v is not None
+                    },
+                    'guard': {},
+                    'recent_events': [],
+                }
+                raw_workers = []
+        else:
+            merged_summary = dict(manifest_fed)
+            snap = {
+                'schema_version': 2,
+                'role': merged_summary.get('role') or 'master',
+                'phase': merged_summary.get('phase') or 'unknown',
+                'uri': merged_summary.get('uri'),
+                'coordinator_epoch': merged_summary.get('coordinator_epoch'),
+                'merge_rule': merged_summary.get('merge_rule'),
+                'stop_on': merged_summary.get('stop_on'),
+                'updated_at': None,
+                'trainable_bytes': merged_summary.get('trainable_bytes'),
+                'excluded_frozen_bytes': merged_summary.get('excluded_frozen_bytes'),
+                'summary': merged_summary,
+                'master': {
+                    k: v
+                    for k, v in (
+                        ('step', merged_summary.get('master_step', self.manifest.get('steps'))),
+                        ('steps_per_second', merged_summary.get('master_steps_per_second', self.manifest.get('steps_per_second'))),
+                        ('gpu_count', merged_summary.get('master_gpu_count')),
+                    )
+                    if v is not None
+                },
+                'guard': {},
+                'recent_events': [],
+            }
+            raw_workers = []
+
+        enriched_workers = []
+        for worker in raw_workers:
+            if not isinstance(worker, dict):
+                continue
+            entry = dict(worker)
+            last_seen = _finite_float(entry.get('last_seen_at'))
+            lease = _finite_nonneg_float(entry.get('lease_seconds'))
+            if last_seen is not None:
+                age = round(max(0.0, now - last_seen), 2)
+                entry['heartbeat_age_s'] = age
+                entry['lease_remaining_s'] = round(max(0.0, lease - age), 2) if lease is not None else None
+            else:
+                entry.setdefault('heartbeat_age_s', None)
+                entry.setdefault('lease_remaining_s', None)
+            entry.setdefault('gpu_util_pct', None)
+            entry.setdefault('sync_stall_ms_ema', None)
+            entry.setdefault('transport_proto', 'tcp')
+            entry['async_overlap_enabled'] = bool(entry.get('async_overlap_enabled', False))
+            enriched_workers.append(entry)
+        snap['workers'] = enriched_workers
+        if isinstance(snap.get('summary'), dict):
+            snap['summary'].setdefault('mean_worker_gpu_util_pct', None)
+            snap['summary'].setdefault('mean_sync_stall_ms', None)
+            snap['summary'].setdefault('delta_replies_sent', 0)
+            snap['summary'].setdefault('full_replies_sent', 0)
+            snap['summary'].setdefault('bytes_saved_delta', 0)
+            snap['summary'].setdefault('bytes_saved_compression', 0)
+        return snap
 
     def _read_active_eval_entry(self, path, prev_entry=None, *, run_active=True):
         """Inspect one uncompleted evaluation directory; return (keep_watching, sig, entry)."""
@@ -806,8 +1080,17 @@ class ObservationService:
                   'total_steps', 'last_durable_step', 'seconds', 'metrics_catalog',
                   'observation_sha256', 'checkpoint_every', 'preview_every', 'stop_reason', 'possible_lost_steps',
                   'evaluation_schedule', 'training_seconds', 'steps_per_second', 'samples_seen',
-                  'global_batch_size', 'hostname', 'remote', 'metric_cadence')
+                  'global_batch_size', 'hostname', 'remote', 'metric_cadence', 'estimated_training_flops',
+                  'federated')
         result = {key: self.manifest[key] for key in fields if key in self.manifest}
+        fed_doc = self._read_cached_federated()
+        freshest_fed = select_freshest_federated(
+            result.get('federated') if isinstance(result.get('federated'), dict) else None,
+            summary.get('federated') if (summary and isinstance(summary.get('federated'), dict)) else None,
+            fed_doc,
+        )
+        if isinstance(freshest_fed, dict):
+            result['federated'] = freshest_fed
         cfg = self.manifest.get('config') if isinstance(self.manifest.get('config'), dict) else {}
         result['name'] = (
             cfg.get('name')
@@ -861,7 +1144,12 @@ class ObservationService:
             except Exception:
                 pass
 
-        topo_batch = extract_topology_and_batch(self.manifest, summary)
+        manifest_for_topo = (
+            {**self.manifest, 'federated': result['federated']}
+            if isinstance(result.get('federated'), dict)
+            else self.manifest
+        )
+        topo_batch = extract_topology_and_batch(manifest_for_topo, summary)
         result['topology'] = topo_batch['topology']
         result['global_batch_size'] = topo_batch['global_batch_size']
         result['local_batch_size'] = topo_batch['local_batch_size']
@@ -909,6 +1197,7 @@ class ObservationService:
             steps_per_second=sps,
             global_batch_size=topo_batch['global_batch_size'],
             summary=summary,
+            federated=result.get('federated') if isinstance(result.get('federated'), dict) else None,
         )
         result['samples_per_second'] = samples_per_second
         result['eta_seconds'] = eta_seconds
@@ -1357,15 +1646,28 @@ class ObservationService:
                 prev_summary_sig = self._summary_cache[0] if self._summary_cache is not None else None
                 await asyncio.to_thread(self._read_cached_summary)
                 new_summary_sig = self._summary_cache[0] if self._summary_cache is not None else None
+                prev_fed_sig = self._federated_cache[0] if self._federated_cache is not None else None
+                await asyncio.to_thread(self._read_cached_federated)
+                new_fed_sig = self._federated_cache[0] if self._federated_cache is not None else None
+                fed_changed = new_fed_sig != prev_fed_sig
                 run_active = str(manifest.get('status') or '').strip().lower() in ('running', 'training', 'initializing', 'starting')
                 active_evals = await asyncio.to_thread(self._scan_active_evaluations, run_active=run_active)
                 active_sig = json.dumps(active_evals, sort_keys=True, default=str)
                 active_changed = active_sig != self._active_eval_signature
                 self._active_eval_signature = active_sig
                 revision = self._metadata_key(manifest)
-                changed = manifest != self.manifest or new_summary_sig != prev_summary_sig or active_changed
+                changed = (
+                    manifest != self.manifest
+                    or new_summary_sig != prev_summary_sig
+                    or active_changed
+                    or (fed_changed and not isinstance(manifest.get('federated'), dict))
+                )
                 self.manifest = manifest
                 await self.refresh_artifacts()
+                if fed_changed:
+                    fed_snap = self.federated_snapshot()
+                    if fed_snap is not None:
+                        self.notify('federated', {'federated': fed_snap})
                 if changed:
                     self.notify('heartbeat', {'run': self.public_manifest()})
                 if revision != self.metadata_revision:

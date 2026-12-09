@@ -109,7 +109,7 @@ class IntrospectTests(unittest.TestCase):
 
     def test_cli_introspects_commands_subcommands_and_global_flags(self):
         cli = self.data["cli"]
-        self.assertEqual(cli["total"], 52)
+        self.assertEqual(cli["total"], 53)
         self.assertEqual(len(cli["groups"]), 6)
 
         global_flag_strs = " ".join(f["flags"] for f in cli["global_flags"])
@@ -128,7 +128,8 @@ class IntrospectTests(unittest.TestCase):
                     self.assertNotIn("--quiet", opt["flags"])
                     self.assertNotIn("--experimental", opt["flags"])
 
-        self.assertEqual(len(top_by_name), 42)
+        self.assertEqual(len(top_by_name), 43)
+        self.assertIn("join", top_by_name)
         self.assertEqual(nested_count, 10)
 
         # Alias deduplication
@@ -143,20 +144,22 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_18_sections_and_113_fields(self):
+    def test_schema_introspects_19_sections_and_178_fields(self):
         schema = self.data["schema"]
-        self.assertEqual(schema["total_sections"], 18)
-        self.assertEqual(schema["total_fields"], 113)
+        self.assertEqual(schema["total_sections"], 19)
+        self.assertEqual(schema["total_fields"], 178)
         self.assertEqual(len(schema["top_level"]), 5)
-        self.assertEqual(len(schema["sections"]), 13)
+        self.assertEqual(len(schema["sections"]), 14)
 
         sec_map = {s["name"]: s for s in schema["sections"]}
         # Ensure all 3 field keys (`fields`, `properties`, `items["fields"]`) worked
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
         self.assertEqual(len(sec_map["losses"]["fields"]), 13)
+        self.assertEqual(len(sec_map["federated"]["fields"]), 65)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")
+        self.assertEqual(sec_map["federated"]["toml_header"], "[federated]")
 
     def test_hndl_ops_fallback_mode(self):
         fallback_data = introspect.collect_site_data(REPO_ROOT, _force_ops_fallback=True)
@@ -176,9 +179,12 @@ class IntrospectTests(unittest.TestCase):
     def test_hndl_ops_live_mode_when_available(self):
         if not _has_live_hndl():
             self.skipTest("torch/hndl not installed in this Python environment")
+        from hypergan.ops_info import get_operators
+
         ops = self.data["ops"]
         self.assertEqual(ops["mode"], "live")
-        self.assertEqual(ops["total"], 85)
+        self.assertGreaterEqual(ops["total"], 85)
+        self.assertEqual(ops["total"], len(get_operators()))
         self.assertEqual(len(ops["categories"]), 12)
         all_ops = {op["name"]: op for cat in ops["categories"] for op in cat["ops"]}
         self.assertIn("diff_augment", all_ops)
@@ -192,7 +198,11 @@ class IntrospectTests(unittest.TestCase):
         self.assertGreaterEqual(len(examples["toml_examples"]), 10)
         self.assertEqual(len(examples["python_examples"]), 6)
         self.assertEqual(len(examples["hndl_networks"]), 22)
-        self.assertEqual(len(examples["execution_profiles"]), 3)
+        self.assertEqual(len(examples["execution_profiles"]), 6)
+        exec_profile_ids = {p["id"] for p in examples["execution_profiles"]}
+        self.assertTrue(
+            {"exec-federated-local-2gpu", "exec-federated-master", "exec-federated-worker"}.issubset(exec_profile_ids)
+        )
 
         for cat_name, items in examples.items():
             for item in items:

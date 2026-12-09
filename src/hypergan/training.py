@@ -513,15 +513,42 @@ class ReferenceTrainer:
         if formulation == 'bispf':
             from particlegan.bispf import bind_thermal_source
             bind_thermal_source(record, loss, self.spread if primary else None)
-        elif formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
+        elif formulation in ('unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
             record_probe = None
-            if formulation == 'unified_v17':
+            collect_scalar_geometries = None
+            if formulation == 'unified_v19':
+                import particlegan._unified_v19 as v19
+                bind = v19.bind_unified_v19_record
+                collect_conv_layouts = v19.collect_conv_layouts
+                collect_scalar_geometries = getattr(v19, 'collect_scalar_geometries', None)
+                record_probe = getattr(v19, 'record_unified_v19_generator_probe', None)
+                attrs = ('_unified_v19_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
+                critic_mod = getattr(optimizer, 'critic', None)
+                v19._attach_unified_v19_critic_hook(critic_mod, record)
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
+            elif formulation == 'unified_v18':
+                import particlegan._unified_v18 as v18
+                bind = v18.bind_unified_v18_record
+                collect_conv_layouts = v18.collect_conv_layouts
+                collect_scalar_geometries = getattr(v18, 'collect_scalar_geometries', None)
+                record_probe = getattr(v18, 'record_unified_v18_generator_probe', None)
+                attrs = ('_unified_v18_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
+                critic_mod = getattr(optimizer, 'critic', None)
+                v18._attach_unified_v18_critic_hook(critic_mod, record)
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
+            elif formulation == 'unified_v17':
                 import particlegan._unified_v17 as v17
                 bind = v17.bind_unified_v17_record
                 collect_conv_layouts = v17.collect_conv_layouts
+                collect_scalar_geometries = getattr(v17, 'collect_scalar_geometries', None)
                 record_probe = getattr(v17, 'record_unified_v17_generator_probe', None)
                 attrs = ('_unified_v17_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
-                v17._attach_unified_v17_critic_hook(getattr(optimizer, 'critic', None), record)
+                critic_mod = getattr(optimizer, 'critic', None)
+                v17._attach_unified_v17_critic_hook(critic_mod, record)
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
             elif formulation == 'unified_v16':
                 import particlegan._unified_v16 as v16
                 bind = v16.bind_unified_v16_record
@@ -561,9 +588,11 @@ class ReferenceTrainer:
                     setattr(self.opt_g, attr, record)
                     if attr != '_t2_record':
                         setattr(self.prior, attr, record)
-            if primary and formulation in ('unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
+            if primary and formulation in ('unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
                 if hasattr(self.opt_g, '_conv_layouts'):
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
+                if collect_scalar_geometries is not None and hasattr(self.opt_g, '_scalar_geometries'):
+                    self.opt_g._scalar_geometries.update(collect_scalar_geometries(self._generator_layout_modules))
                 self._bind_generator_probe(record, record_probe=record_probe)
         elif formulation == 'axiom':
             from particlegan.axiom import (
@@ -607,6 +636,10 @@ class ReferenceTrainer:
             isinstance(m, (torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.dropout._DropoutNd))
             for m in probe_module.modules()
         )
+        probe_module._unified_v19_record = record
+        probe_module._unified_v19_gen_has_bn = has_bn
+        probe_module._unified_v18_record = record
+        probe_module._unified_v18_gen_has_bn = has_bn
         probe_module._unified_v17_record = record
         probe_module._unified_v17_gen_has_bn = has_bn
         probe_module._unified_v16_record = record
@@ -833,24 +866,27 @@ def _recovery_contract(trainer):
 
 
 def train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
-          stop_after_steps=None, on_event=None, preview_every=0, preview_keep=None,
-          preview_keep_source=None, preview_name=None):
+          stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
+          preview_keep_source=None, preview_name=None, init_spec=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     from .run_controller import run_train
     from .single_execution import SingleProcessExecution
     from .previews import sample_name
+    factory = SingleProcessExecution if init_spec is None else (lambda cfg: SingleProcessExecution(cfg, init_spec=init_spec))
     return run_train(config_path, run_dir, steps, checkpoint_every=checkpoint_every,
                      max_seconds=max_seconds, stop_after_steps=stop_after_steps, on_event=on_event,
                      preview_every=preview_every, preview_keep=preview_keep,
                      preview_keep_source=preview_keep_source,
                      preview_name=sample_name(preview_name),
-                     execution_factory=SingleProcessExecution)
+                     init_spec=init_spec,
+                     execution_factory=factory)
 
 
 def resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=None,
            max_seconds=None, stop_after_steps=None, on_event=None, preview_every=None, preview_keep=None,
            preview_keep_source=None, preview_name=None, steps=None, require_same_config=False,
-           allow_device_change=False, allow_batch_size_change=False):
+           allow_device_change=False, allow_batch_size_change=False,
+           allow_dependency_change=False):
     """Resume full state, allowing a longer target for constant-rate training."""
     from .run_controller import run_resume
     from .single_execution import SingleProcessExecution
@@ -860,4 +896,5 @@ def resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=None,
                       preview_keep_source=preview_keep_source, preview_name=preview_name,
                       steps=steps, require_same_config=require_same_config,
                       allow_device_change=allow_device_change, allow_batch_size_change=allow_batch_size_change,
+                      allow_dependency_change=allow_dependency_change,
                       execution_factory=SingleProcessExecution)

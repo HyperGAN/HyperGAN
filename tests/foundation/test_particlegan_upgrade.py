@@ -62,3 +62,46 @@ def test_reverse_upgrade_and_other_runtime_changes_are_not_qualified():
         validate_runtime({'particlegan': '0.5.0', 'torch': 'old'},
                          {'particlegan': '0.6.0', 'torch': 'changed'},
                          saved_implementation=saved, current_implementation=current)
+
+
+def test_allow_dependency_change_opt_in_warns_and_preserves_other_runtime_checks():
+    saved = {'particlegan._unified_v18.critic': 'aaa', 'particlegan._unified_v18.optimizer': 'bbb'}
+    current = {'particlegan._unified_v18.critic': 'ccc', 'particlegan._unified_v18.optimizer': 'bbb'}
+    # Default stays strict.
+    with pytest.raises(ValueError, match='external component or dependency changed'):
+        validate_implementation(saved, current)
+
+    # Opt-in accepts changed implementation digests and records a warning naming the changed module.
+    impl_msgs = []
+    returned = validate_implementation(saved, current, allow_dependency_change=True, warn=impl_msgs.append)
+    assert returned == impl_msgs and len(impl_msgs) == 1
+    assert 'particlegan._unified_v18.critic' in impl_msgs[0]
+    assert '--allow-dependency-change' in impl_msgs[0]
+
+    # Opt-in also accepts changed particlegan runtime version, while still rejecting torch/runtime changes.
+    rt_msgs = []
+    rt_returned = validate_runtime(
+        {'particlegan': '0.16.2', 'torch': '2.10.0'},
+        {'particlegan': '0.17.0', 'torch': '2.10.0'},
+        allow_dependency_change=True,
+        warn=rt_msgs.append,
+    )
+    assert rt_returned == rt_msgs and len(rt_msgs) == 1
+    assert 'particlegan' in rt_msgs[0]
+
+    with pytest.raises(ValueError, match='torch'):
+        validate_runtime(
+            {'particlegan': '0.16.2', 'torch': '2.10.0'},
+            {'particlegan': '0.17.0', 'torch': '2.11.0'},
+            allow_dependency_change=True,
+        )
+
+
+def test_cli_resume_parses_allow_dependency_change():
+    from hypergan.cli import _parser
+
+    p = _parser()
+    ns_default = p.parse_args(['resume', 'runs/example'])
+    assert ns_default.allow_dependency_change is False
+    ns_opt = p.parse_args(['resume', 'runs/example', '--allow-dependency-change'])
+    assert ns_opt.allow_dependency_change is True

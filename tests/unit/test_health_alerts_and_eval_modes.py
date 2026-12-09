@@ -472,7 +472,8 @@ def test_wait_while_paused_cancels_promptly_on_stop_request(tmp_path):
 
     worker = _HangingWorker()
     scheduler.worker = worker
-    scheduler.schedule()
+    if scheduler.queue_due():
+        scheduler.submit_pending()
     assert scheduler.training_paused is True
     assert manifest["evaluation_schedule"]["fid50k_train"]["training_paused"] is True
 

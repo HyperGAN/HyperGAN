@@ -307,7 +307,7 @@ def _recipe_part(config):
 
 def resolve_config(raw):
     """Resolve omitted defaults without importing or executing custom constructors."""
-    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "samplers", "format", "name_map", "checkpoints", "run", "aggregation", "_source_path"}, "configuration")
+    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "samplers", "format", "name_map", "checkpoints", "run", "aggregation", "federated", "_source_path"}, "configuration")
     raw = dict(raw)
     if "adversarial" in raw:
         raw["adversarial"] = _drop_removed_fields(raw["adversarial"], "adversarial")
@@ -342,7 +342,7 @@ def resolve_config(raw):
         elif key == "checkpoints":
             # Retention is recorded with the run, so store the normalized form.
             result[key] = normalize_checkpoint_policy(value)
-        elif key in ("adversarial_terms", "samplers", "format", "name_map", "run", "aggregation", "_source_path"):
+        elif key in ("adversarial_terms", "samplers", "format", "name_map", "run", "aggregation", "federated", "_source_path"):
             result[key] = deepcopy(value)
         elif isinstance(result[key], dict):
             extra = (
@@ -507,6 +507,9 @@ def resolve_config(raw):
             result['recipe']['num_particles'] = result['prior']['args']['num_particles']
     if 'aggregation' in result:
         _validate_config_aggregation(result['aggregation'])
+    if 'federated' in result:
+        from .federated.config import validate_federated_table
+        result['federated'] = validate_federated_table(result['federated'])
     for key in ("lr", "d_lr_mult", "prior_lr_mult"):
         _positive(result["optimizer"][key], f"optimizer.{key}")
     if result['optimizer']['implementation'] not in ('recipe', 'device_adam', 'torch_fused_adam'):
@@ -956,7 +959,7 @@ def load_config(path):
         if {"warnings", "qualification"} & raw.keys():
             # A resolved configuration: re-resolve its values, keeping the
             # retention, launch and provenance tables that config_values omits.
-            kept = {key: raw[key] for key in ("checkpoints", "run", "aggregation", "_source_path") if key in raw}
+            kept = {key: raw[key] for key in ("checkpoints", "run", "aggregation", "federated", "_source_path") if key in raw}
             raw = config_values(raw)
             raw.update(kept)
         if "extends" in raw:

@@ -277,9 +277,14 @@ class TestAdversarialSchemaAndOpsIntrospection:
         assert "non_existent_section" in envelope["error"]["message"]
 
     def test_ops_catalog_completeness_and_85_operators(self):
-        """hypergan ops indexes exactly 85 operators across categories."""
+        """hypergan ops indexes all live HNDL operators (>= 85 baseline) across categories."""
+        from hndl import Registry
+        from hypergan.hndl_augmentation import register_augmentation
+
+        expected_ops = len(list(register_augmentation(Registry.builtins()).operators))
         ops = get_operators()
-        assert len(ops) == 85, f"Expected exactly 85 operators, got {len(ops)}"
+        assert len(ops) >= 85, f"Expected at least 85 operators, got {len(ops)}"
+        assert len(ops) == expected_ops, f"Expected {expected_ops} live registry operators, got {len(ops)}"
 
         categories = {op["category"] for op in ops}
         expected_categories = {
@@ -321,7 +326,8 @@ class TestAdversarialSchemaAndOpsIntrospection:
         assert train_sec["section"] == "train"
 
         ops = hg.operators()
-        assert len(ops) == 85
+        assert len(ops) >= 85
+        assert len(ops) == len(get_operators())
 
         query_ops = hg.ops("conv")
         assert len(query_ops) > 0

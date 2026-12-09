@@ -1,5 +1,6 @@
 import { evaluationShelf } from "./evaluations.js";
 import { modelPanel } from "./model.js";
+import { buildSwarmMarkLines, mergeSwarmEvents, swarmPanel } from "./swarm.js";
 import { chartColors as colors, chartOptions, init } from "./chart.js";
 import {
   attemptsAfterLoad,
@@ -76,6 +77,10 @@ const state = {
   gapTracker: createGapTracker(),
   pendingEvalSync: false,
   streamCadence: null,
+  federated: null,
+  swarmEvents: [],
+  swarmMarkerMode: "churn",
+  federatedRequest: 0,
 };
 let requestID = 0;
 /* host.js falls back to a portable SHA-256, so a missing Web Crypto API no longer
@@ -213,6 +218,8 @@ const evaluations = evaluationShelf(api, base);
 // The inline Model & configuration section reads the recorded configuration;
 // clicking any loss series button plots it in Learning curves above.
 const model = modelPanel(api, base, { catalog: () => state.catalog, onPlot: plotMetric });
+// The Federated Swarm section tracks heterogeneous islands, guard outliers, and live heartbeats.
+const swarm = swarmPanel();
 
 function metricDefinitions() {
   return state.catalog?.metrics || {};
@@ -250,9 +257,14 @@ const PRESET_BUTTONS = [
   ["preset-losses", "losses"],
   ["preset-health", "health"],
   ["preset-diversity", "diversity"],
+  ["preset-swarm", "swarm"],
 ];
 function updatePresetButtons() {
   const defs = metricDefinitions();
+  const swarmBtn = $("preset-swarm");
+  if (swarmBtn) {
+    swarmBtn.hidden = presetMetrics("swarm", defs).length === 0;
+  }
   for (const [buttonId, presetName] of PRESET_BUTTONS) {
     const button = $(buttonId);
     if (!button) continue;
@@ -313,6 +325,11 @@ const fmt = (value) =>
     : Number(value).toLocaleString(undefined, { maximumSignificantDigits: 6 });
 const fmtInt = (value) =>
   !Number.isFinite(value) ? "—" : Math.trunc(value).toLocaleString();
+function formatFlops(value) {
+  const units = ["FLOPs", "kFLOPs", "MFLOPs", "GFLOPs", "TFLOPs", "PFLOPs", "EFLOPs", "ZFLOPs", "YFLOPs"];
+  const index = value > 0 ? Math.min(units.length - 1, Math.floor(Math.log10(value) / 3)) : 0;
+  return `${Number((value / 1000 ** index).toPrecision(3))} ${units[index]}`;
+}
 // Headline counters stay a fixed width: exact below 100k, compact above it.
 const count = (value) =>
   !Number.isFinite(value)
@@ -351,6 +368,38 @@ function isRunActive(run) {
 function updateTotalStepsSubtext(run, active) {
   const el = $("total-steps");
   if (!el) return;
+  const fed = run.federated && typeof run.federated === "object" ? run.federated : null;
+  const effSteps = fed && Number.isFinite(fed.effective_steps) ? fed.effective_steps : null;
+  const masterStep = Number.isFinite(run.steps)
+    ? run.steps
+    : fed && Number.isFinite(fed.master_step)
+      ? fed.master_step
+      : null;
+  const stopOnEff = Boolean(fed && fed.stop_on === "effective_steps" && effSteps !== null);
+  const progressStep = stopOnEff ? effSteps : masterStep;
+
+  if (fed && effSteps !== null) {
+    const parts = [];
+    if (masterStep !== null) parts.push(`Master step ${fmtInt(masterStep)}`);
+    if (Number.isFinite(run.total_steps) && run.total_steps > 0) {
+      let pct = "";
+      if (Number.isFinite(progressStep) && progressStep >= 0) {
+        const rawPct = Math.min(100, Math.max(0, (progressStep / run.total_steps) * 100));
+        const formatted =
+          rawPct >= 100 || Number.isInteger(rawPct)
+            ? `${Math.round(rawPct)}%`
+            : `${rawPct.toFixed(1)}%`;
+        pct = ` (${formatted})`;
+      }
+      parts.push(`of ${fmtInt(run.total_steps)} ${stopOnEff ? "eff " : ""}steps${pct}`);
+    }
+    if (active && Number.isFinite(run.eta_seconds) && run.eta_seconds >= 0) {
+      parts.push(`ETA ${duration(run.eta_seconds)}`);
+    }
+    el.textContent = parts.join(" · ") || "Effective federated steps";
+    return;
+  }
+
   if (Number.isFinite(run.total_steps) && run.total_steps > 0) {
     let pct = "";
     if (Number.isFinite(run.steps) && run.steps >= 0) {
@@ -466,15 +515,67 @@ function renderHealthAlerts(run) {
   }
   container.hidden = false;
 }
-function updateRun(run) {
+function applyFederatedSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  state.federated = snap;
+  if (Array.isArray(snap.recent_events)) {
+    state.swarmEvents = mergeSwarmEvents(state.swarmEvents, snap.recent_events);
+  }
+  if (state.run && snap.summary && typeof snap.summary === "object") {
+    state.run = {
+      ...state.run,
+      federated: { ...(state.run.federated || {}), ...snap.summary },
+    };
+    updateRun(state.run, { skipSwarm: true });
+  }
+  const markersControl = $("swarm-markers-control");
+  if (markersControl) markersControl.hidden = false;
+  swarm.update(state.federated, state.run, state.swarmEvents);
+  evaluations.setSwarmMarkers(state.swarmEvents, state.swarmMarkerMode);
+  if (state.ready && state.charts.size > 0) render();
+}
+async function refreshFederated() {
+  if (!state.run) return;
+  const isFed =
+    Boolean(state.run.federated) ||
+    Boolean(state.federated) ||
+    Object.keys(metricDefinitions()).some((id) => id.startsWith("federated/"));
+  if (!isFed) {
+    state.federated = null;
+    state.swarmEvents = [];
+    const markersControl = $("swarm-markers-control");
+    if (markersControl) markersControl.hidden = true;
+    swarm.update(null, state.run, []);
+    evaluations.setSwarmMarkers([], "off");
+    return;
+  }
+  const runID = state.run.run_id;
+  const req = ++state.federatedRequest;
+  try {
+    const response = await api(`${base()}/federated`);
+    if (state.run?.run_id !== runID || req !== state.federatedRequest) return;
+    applyFederatedSnapshot(response.data);
+  } catch {
+    if (state.run?.run_id === runID && state.run.federated) {
+      const markersControl = $("swarm-markers-control");
+      if (markersControl) markersControl.hidden = false;
+      swarm.update(null, state.run, state.swarmEvents);
+    }
+  }
+}
+function updateRun(run, { skipSwarm = false } = {}) {
   if (state.run && state.run.run_id !== run.run_id) {
     state.dismissedAlerts.clear();
     state.observedFid = null;
+    state.federated = null;
+    state.swarmEvents = [];
+    swarm.reset();
     clearReceiptPolls();
     disarmStop();
   }
   state.run = run;
   const active = isRunActive(run);
+  const fed = run.federated && typeof run.federated === "object" ? run.federated : null;
   evaluations.update(state.catalog, run);
   syncEvaluationsJumpAndFid();
   $("run-name").textContent =
@@ -509,30 +610,70 @@ function updateRun(run) {
     else delete evalPill.dataset.mode;
   }
 
-  // 1. One step is a completed global training update, shared by all ranks.
-  $("step").textContent = Number.isFinite(run.steps)
-    ? fmtInt(run.steps)
-    : "—";
+  // 1. One step is a completed global training update, shared by all ranks
+  // (or effective steps across master + merged workers in federated swarm mode).
+  const effSteps = fed && Number.isFinite(fed.effective_steps) ? fed.effective_steps : null;
+  const stepCardLabel = $("step-card-label");
+  if (stepCardLabel) {
+    stepCardLabel.textContent = effSteps !== null ? "Effective training steps" : "Completed training step";
+  }
+  $("step").textContent = effSteps !== null
+    ? fmtInt(effSteps)
+    : Number.isFinite(run.steps)
+      ? fmtInt(run.steps)
+      : "—";
   updateTotalStepsSubtext(run, active);
 
-  // 2. Completed global training updates per second.
+  // 2. Completed global training updates per second (or effective swarm it/s + speedup).
   const rawSps = Number.isFinite(run.steps_per_second)
     ? run.steps_per_second
     : null;
+  const effSps =
+    fed && Number.isFinite(fed.effective_steps_per_second) && fed.effective_steps_per_second > 0
+      ? fed.effective_steps_per_second
+      : null;
+  const speedup =
+    fed && Number.isFinite(fed.speedup_ratio) ? fed.speedup_ratio : null;
+  const masterSps =
+    fed && Number.isFinite(fed.master_steps_per_second)
+      ? fed.master_steps_per_second
+      : rawSps;
+  const rateCardLabel = $("steps-rate-label");
+  if (rateCardLabel) {
+    rateCardLabel.textContent = effSps !== null ? "Effective steps per second" : "Training steps per second";
+  }
   if (active) {
-    $("steps-per-second").textContent = rate(rawSps);
-    if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent = run.training_paused_for_evaluation
-        ? "Paused for active evaluation"
-        : "Completed global training updates/s";
+    if (effSps !== null) {
+      $("steps-per-second").textContent = rate(effSps);
+      if ($("steps-rate-note")) {
+        const noteParts = [
+          speedup !== null ? `${speedup.toFixed(2)}× vs master` : null,
+          masterSps !== null ? `master ${rate(masterSps)} it/s` : null,
+        ].filter(Boolean);
+        $("steps-rate-note").textContent = run.training_paused_for_evaluation
+          ? "Paused for active evaluation"
+          : noteParts.join(" · ") || "Effective swarm updates/s";
+      }
+    } else {
+      $("steps-per-second").textContent = rate(rawSps);
+      if ($("steps-rate-note")) {
+        $("steps-rate-note").textContent = run.training_paused_for_evaluation
+          ? "Paused for active evaluation"
+          : "Completed global training updates/s";
+      }
     }
   } else {
     $("steps-per-second").textContent = "—";
     if ($("steps-rate-note")) {
-      $("steps-rate-note").textContent =
-        rawSps !== null
-          ? `Last: ${rate(rawSps)} steps/s`
-          : "Run inactive";
+      if (effSps !== null) {
+        const speedupSuffix = speedup !== null ? ` (${speedup.toFixed(2)}×)` : "";
+        $("steps-rate-note").textContent = `Last: ${rate(effSps)} eff it/s${speedupSuffix}`;
+      } else {
+        $("steps-rate-note").textContent =
+          rawSps !== null
+            ? `Last: ${rate(rawSps)} steps/s`
+            : "Run inactive";
+      }
     }
   }
 
@@ -586,6 +727,13 @@ function updateRun(run) {
   // 6. Time training
   $("training-time").textContent = duration(run.training_seconds);
 
+  const flops = run.estimated_training_flops;
+  const hasFlops = Number.isInteger(flops) && flops >= 0;
+  $("training-flops").textContent = hasFlops ? formatFlops(flops) : "—";
+  $("training-flops").title = hasFlops
+    ? "Across all ranks and attempts, including replayed updates. Samples supported PyTorch operations on the first two updates and every 257 updates thereafter."
+    : "No estimate recorded";
+
   // 7. Durable checkpoint + FoldliteDB metric projection consistency
   const durable = Number.isFinite(run.last_durable_step)
     ? run.last_durable_step
@@ -612,6 +760,14 @@ function updateRun(run) {
 
   // Health & contention callouts
   renderHealthAlerts(run);
+
+  // Federated Swarm section visibility & summary sync
+  if (!skipSwarm) {
+    const hasSwarm = Boolean(fed || state.federated);
+    const markersControl = $("swarm-markers-control");
+    if (markersControl) markersControl.hidden = !hasSwarm;
+    swarm.update(state.federated, run, state.swarmEvents);
+  }
 
   $("raw-events").href = `/api/v1${base()}/events`;
   for (const id of ["action-sample", "action-checkpoint", "action-stop"]) {
@@ -866,17 +1022,23 @@ function stepLightbox(delta) {
   controller.userStepTo(next);
 }
 function renderArtifacts(artifacts) {
-  // Each card keeps what it shows until its next picture is decoded, so a
-  // re-render (a new sample arriving) never blanks an image on screen.
-  const shown = new Map(
-    [...$("artifact-items").children].map((li) => [
-      li.dataset.key,
-      li.querySelector(".sample-body"),
-    ]),
-  );
-  $("artifact-items").replaceChildren();
-  state.sampleControllers.clear();
-  const groups = sampleGroups(artifacts);
+  const list = $("artifact-items");
+  const ranked = sampleGroups(artifacts);
+  // A peer can become the newest group mid-drag. Keep existing cards in place
+  // while a slider is in use, even at the visible group limit.
+  if (list.querySelector(".sample-slider:focus, .sample-slider:active")) {
+    const order = new Map(Array.from(list.children, (card, i) => [card.dataset.key, i]));
+    ranked.sort((a, b) =>
+      (order.get(a.key) ?? MAX_SAMPLE_GROUPS) - (order.get(b.key) ?? MAX_SAMPLE_GROUPS));
+  }
+  const groups = ranked.slice(0, MAX_SAMPLE_GROUPS);
+  const visible = new Set(groups.map((group) => group.key));
+  for (const [key, controller] of state.sampleControllers) {
+    if (!visible.has(key)) {
+      controller.card.remove();
+      state.sampleControllers.delete(key);
+    }
+  }
   const emptyGuide = $("sample-empty");
   if (emptyGuide) {
     if (!groups.length) {
@@ -896,14 +1058,19 @@ function renderArtifacts(artifacts) {
     }
   }
   $("artifacts").hidden = false;
-  groups.slice(0, MAX_SAMPLE_GROUPS).forEach((group, groupIndex) => {
-    $("artifact-items").append(
-      renderSampleGroup(group, shown.get(group.key), groupIndex),
-    );
+  groups.forEach((group, groupIndex) => {
+    let controller = state.sampleControllers.get(group.key);
+    if (!controller) {
+      controller = createSampleGroup(group);
+      state.sampleControllers.set(group.key, controller);
+    }
+    controller.update(group, groupIndex);
+    const atIndex = list.children[groupIndex];
+    if (atIndex !== controller.card) list.insertBefore(controller.card, atIndex ?? null);
   });
   refreshLightbox();
 }
-function renderSampleGroup(group, shownBody, groupIndex = 0) {
+function createSampleGroup(group) {
   const li = document.createElement("li");
   li.dataset.key = group.key;
   li.dataset.sample = group.name;
@@ -917,21 +1084,8 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
   li.append(info);
   const body = document.createElement("div");
   body.className = "sample-body";
-  if (shownBody) body.append(...shownBody.childNodes);
   li.append(body);
-  const pinned = state.sampleVersions.get(group.key);
-  // No pin means "follow the latest", so a newly published sample is shown.
-  // A pin holds that exact sample; if it is gone, fall back to the latest.
-  const pinnedIndex =
-    pinned === undefined
-      ? -1
-      : group.versions.findIndex((version) => versionKey(version) === pinned);
-  if (pinned !== undefined && pinnedIndex < 0) state.sampleVersions.delete(group.key);
-  let index = pinnedIndex < 0 ? group.versions.length - 1 : pinnedIndex;
-  let slider = null;
-  let history = null;
-  let position = null;
-  let latestButton = null;
+  let index = 0;
   // Requests count slider moves; `displayed` is the newest one on screen.
   let requested = 0;
   let displayed = 0;
@@ -940,7 +1094,6 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     chosen,
     { fromSync = false, followLatest = false, prefetchRadius = IMAGE_PREFETCH } = {},
   ) {
-    if (slider) slider.value = String(chosen);
     if (followLatest || chosen === group.versions.length - 1) {
       state.sampleVersions.delete(group.key);
     } else {
@@ -956,30 +1109,41 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     syncPeerSampleGroups(group, chosen, { followLatest: isLatest });
   }
 
-  if (group.versions.length > 1) {
-    history = document.createElement("div");
-    history.className = "sample-history";
-    slider = document.createElement("input");
-    slider.type = "range";
-    slider.min = "0";
-    slider.max = String(group.versions.length - 1);
-    slider.step = "1";
-    slider.value = String(index);
-    slider.className = "sample-slider";
-    slider.setAttribute("aria-label", `${group.name} sample history`);
-    position = document.createElement("span");
-    position.className = "sample-position";
-    latestButton = document.createElement("button");
-    latestButton.type = "button";
-    latestButton.className = "secondary sample-latest";
-    latestButton.textContent = "Latest";
-    latestButton.onclick = () => userStepTo(group.versions.length - 1);
-    slider.oninput = () => userStepTo(Number(slider.value));
-    history.append(slider, position, latestButton);
-    li.append(history);
+  const history = document.createElement("div");
+  history.className = "sample-history";
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "0";
+  slider.step = "1";
+  slider.className = "sample-slider";
+  slider.setAttribute("aria-label", `${group.name} sample history`);
+  const position = document.createElement("span");
+  position.className = "sample-position";
+  const latestButton = document.createElement("button");
+  latestButton.type = "button";
+  latestButton.className = "secondary sample-latest";
+  latestButton.textContent = "Latest";
+  latestButton.onclick = () => userStepTo(group.versions.length - 1);
+  slider.oninput = () => userStepTo(Number(slider.value));
+  history.append(slider, position, latestButton);
+
+  function update(nextGroup, groupIndex) {
+    group = nextGroup;
+    const lastIndex = group.versions.length - 1;
+    slider.max = String(lastIndex);
+    if (lastIndex === 0) history.remove();
+    else if (!history.parentNode) li.append(history);
+
+    // Follow latest unless the user pinned a version that is still retained.
+    const pinned = state.sampleVersions.get(group.key);
+    const pinnedIndex = pinned === undefined ? -1 :
+      group.versions.findIndex((version) => versionKey(version) === pinned);
+    if (pinnedIndex < 0) state.sampleVersions.delete(group.key);
+    show(pinnedIndex < 0 ? lastIndex : pinnedIndex, groupIndex === 0 ? IMAGE_PREFETCH : 2);
   }
   function show(chosen, prefetchRadius = IMAGE_PREFETCH) {
     index = chosen;
+    slider.value = String(chosen);
     const version = group.versions[index];
     const { artifact } = version;
     const step = artifact.provenance?.step;
@@ -992,7 +1156,7 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     ]
       .filter(Boolean)
       .join(" · ");
-    if (position) {
+    if (history.parentNode) {
       const latest = index === group.versions.length - 1;
       position.textContent =
         `Version ${index + 1} of ${group.versions.length} · step ${fmt(step)}` +
@@ -1026,14 +1190,14 @@ function renderSampleGroup(group, shownBody, groupIndex = 0) {
     body.replaceChildren();
     body.append(sampleVersion(group, version));
   }
-  state.sampleControllers.set(group.key, {
-    group,
+  return {
+    card: li,
+    get group() { return group; },
     currentIndex: () => index,
+    update,
     setIndex,
     userStepTo,
-  });
-  show(index, groupIndex === 0 ? IMAGE_PREFETCH : 2);
-  return li;
+  };
 }
 // Decoded sample images by URL, least recently used first. Scrubbing swaps in
 // an already decoded picture, and the neighbours of the slider position are
@@ -1510,6 +1674,7 @@ async function metadata(expectedEpoch = state.epoch, prefetched = null) {
   model.invalidate();
   model.load().catch((error) => notice(error.message));
   refreshArtifacts().catch((error) => notice(error.message));
+  refreshFederated().catch(() => {});
 }
 function resolveRunId(fallbackRunId) {
   const match = location.pathname.match(/\/runs\/([^/]+)/);
@@ -1758,6 +1923,7 @@ function openStream(epoch) {
               .then(() => syncEvaluationsJumpAndFid())
               .catch((error) => notice(error.message));
             refreshArtifacts().catch((error) => notice(error.message));
+            refreshFederated().catch(() => {});
           }
         }
         if (state.ready || controlsOnly) connection("Live stream", "live");
@@ -1792,6 +1958,15 @@ function openStream(epoch) {
   stream.addEventListener("artifacts", () => {
     if (epoch === state.epoch)
       refreshArtifacts().catch((error) => notice(error.message));
+  });
+  stream.addEventListener("federated", (event) => {
+    if (epoch !== state.epoch) return;
+    try {
+      const data = parse(event);
+      applyFederatedSnapshot(data.federated || data);
+    } catch (error) {
+      notice(error.message);
+    }
   });
   stream.addEventListener("gap", (event) => {
     if (epoch !== state.epoch) return;
@@ -1856,7 +2031,9 @@ function openStream(epoch) {
         markViewUpdated();
         if (result.latestStep !== null && result.latestStep !== undefined) {
           state.run.steps = Math.max(state.run.steps || 0, result.latestStep);
-          $("step").textContent = fmtInt(state.run.steps);
+          if (!state.run.federated || !Number.isFinite(state.run.federated.effective_steps)) {
+            $("step").textContent = fmtInt(state.run.steps);
+          }
           updateTotalStepsSubtext(state.run, isRunActive(state.run));
           state.pendingEvalSync = true;
         }
@@ -2106,7 +2283,32 @@ function render() {
     card.note.textContent = alpha
       ? "EMA uses visible envelope points; raw values remain visible."
       : "";
-    card.chart.setOption(chartOptions(series, $("scale").value === "symlog"), true);
+    const allSteps = [];
+    for (const s of series) {
+      for (const pt of s.data) {
+        if (Array.isArray(pt) && Number.isFinite(pt[0])) allSteps.push(pt[0]);
+      }
+    }
+    const minStep =
+      state.stepFrom !== null
+        ? state.stepFrom
+        : allSteps.length
+          ? Math.min(...allSteps)
+          : null;
+    const maxStep =
+      state.stepTo !== null
+        ? state.stepTo
+        : allSteps.length
+          ? Math.max(...allSteps)
+          : null;
+    const markLines = buildSwarmMarkLines(state.swarmEvents, state.swarmMarkerMode, {
+      minStep,
+      maxStep,
+    });
+    card.chart.setOption(
+      chartOptions(series, $("scale").value === "symlog", { markLines }),
+      true,
+    );
   }
   const metricOrder = [...state.selected];
   const rows = [...$("values-table").children].sort(
@@ -2224,6 +2426,7 @@ $("select-defaults").onclick = () => applyPreset("defaults");
 if ($("preset-losses")) $("preset-losses").onclick = () => applyPreset("losses");
 if ($("preset-health")) $("preset-health").onclick = () => applyPreset("health");
 if ($("preset-diversity")) $("preset-diversity").onclick = () => applyPreset("diversity");
+if ($("preset-swarm")) $("preset-swarm").onclick = () => applyPreset("swarm");
 $("select-none").onclick = () => {
   state.selected.clear();
   renderCatalog();
@@ -2239,6 +2442,14 @@ $("smoothing").onchange = () => {
   syncUrlState();
   render();
 };
+if ($("swarm-markers")) {
+  state.swarmMarkerMode = $("swarm-markers").value || "churn";
+  $("swarm-markers").onchange = () => {
+    state.swarmMarkerMode = $("swarm-markers").value || "off";
+    evaluations.setSwarmMarkers(state.swarmEvents, state.swarmMarkerMode);
+    render();
+  };
+}
 $("reconnect").onclick = () =>
   state.run
     ? refreshMetadata(state.epoch)
@@ -2372,6 +2583,7 @@ window.addEventListener("pagehide", () => {
   clearReceiptPolls();
   disarmStop();
   stopStream();
+  swarm.reset();
   state.worker?.close();
 });
 window.addEventListener("popstate", () => {

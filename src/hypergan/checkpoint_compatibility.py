@@ -66,6 +66,10 @@ _ELASTIC_TOPOLOGY_RUNTIME_KEYS = frozenset({
     'threads',
 })
 
+_DEPENDENCY_RUNTIME_KEYS = frozenset({
+    'particlegan',
+})
+
 
 def _is_hardware_tolerant(path: str, *, elastic_topology: bool = False, cross_device_type: bool = False) -> bool:
     if path in HARDWARE_TOLERANCE_KEYS or path.startswith('cuda.rank_devices.'):
@@ -181,14 +185,17 @@ def _device_identity_warning(saved, differences):
 
 
 def validate_runtime(saved, current, *, warn=None, saved_implementation=None,
-                     current_implementation=None, elastic_topology=False):
+                     current_implementation=None, elastic_topology=False,
+                     allow_dependency_change=False):
     """Reject an incompatible runtime, naming every differing key path.
 
     A difference confined to HARDWARE_TOLERANCE_KEYS warns and resumes; any
-    other difference raises. Returns the warning messages; `warn`
-    takes a sink that receives each message instead of `warnings.warn`, for a
-    caller that also records them on the run. The ParticleGAN migration also
-    requires both implementation inventories and their exact audited hashes.
+    other difference raises unless explicitly allowed by ``allow_dependency_change``
+    for external dependency version keys (``_DEPENDENCY_RUNTIME_KEYS``). Returns
+    the warning messages; `warn` takes a sink that receives each message instead
+    of `warnings.warn`, for a caller that also records them on the run. The
+    ParticleGAN migration also requires both implementation inventories and their
+    exact audited hashes.
     """
     if not isinstance(saved, dict) or not isinstance(current, dict):
         raise ValueError('Invalid resume runtime metadata')
@@ -213,6 +220,10 @@ def validate_runtime(saved, current, *, warn=None, saved_implementation=None,
         and current_dev in ('cpu', 'cuda')
         and saved_dev != current_dev
     )
+    dep_diffs = [
+        difference for difference in differences
+        if allow_dependency_change and difference[0] in _DEPENDENCY_RUNTIME_KEYS
+    ]
     incompatible = [
         difference for difference in differences
         if not _is_hardware_tolerant(
@@ -220,6 +231,7 @@ def validate_runtime(saved, current, *, warn=None, saved_implementation=None,
             elastic_topology=elastic_topology,
             cross_device_type=cross_device_type,
         )
+        and not (allow_dependency_change and difference[0] in _DEPENDENCY_RUNTIME_KEYS)
     ]
     if incompatible:
         raise ValueError(
@@ -246,6 +258,12 @@ def validate_runtime(saved, current, *, warn=None, saved_implementation=None,
                 'but different hardware can select different kernels, so the continuation is '
                 'not guaranteed to match an uninterrupted run bit for bit.'
             )
+    if dep_diffs:
+        messages.append(
+            f'Resuming with changed external dependency version ({_describe(dep_diffs)}); '
+            'continuing as requested via --allow-dependency-change. '
+            'The continuation is not guaranteed to match an uninterrupted run.'
+        )
     if upgraded:
         messages.append('Resuming ParticleGAN 0.5.0 state with the audited 0.6.0 explicit-sigma '
                         'implementation; saved centers, sigma and read settings restore unchanged.')
@@ -264,7 +282,7 @@ def _particlegan_060_upgrade(saved, current):
                     for key, (old, new) in PARTICLEGAN_060_MIGRATION.items()))
 
 
-def validate_implementation(saved, current):
+def validate_implementation(saved, current, *, allow_dependency_change=False, warn=None):
     for value in (saved, current):
         if not isinstance(value, dict) or any(
                 not isinstance(key, str) or not isinstance(digest, str)
@@ -276,5 +294,18 @@ def validate_implementation(saved, current):
     left, right = external(saved), external(current)
     if _particlegan_060_upgrade(left, right):
         left.update({key: new for key, (_, new) in PARTICLEGAN_060_MIGRATION.items()})
-    if not _same(left, right):
+    if _same(left, right):
+        return []
+    if not allow_dependency_change:
         raise ValueError('Resume implementation differs from checkpoint: external component or dependency changed')
+    changed = sorted(key for key in (set(left) | set(right)) if left.get(key) != right.get(key))
+    message = (
+        f"Resuming with changed external component/dependency implementation ({', '.join(changed)}); "
+        'continuing as requested via --allow-dependency-change. '
+        'The continuation is not guaranteed to match an uninterrupted run.'
+    )
+    if warn is None:
+        warnings.warn(message, HyperGANHardwareWarning, stacklevel=2)
+    else:
+        warn(message)
+    return [message]

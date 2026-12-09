@@ -529,16 +529,34 @@ def _read_json(path):
     return json.loads(content)
 
 
-def _validate_restore_identity(saved, current, *, warn=None):
+def _validate_restore_identity(saved, current, *, warn=None, allow_dependency_change=False):
     """Accept compatible HyperGAN builds without weakening current-rank agreement."""
     if not isinstance(saved, dict):
         raise ValueError('Distributed checkpoint identity must be a dictionary')
     validate_checkpoint_compatibility(saved)
-    rt_warnings = validate_runtime(saved.get('runtime'), current['runtime'],
-                                   warn=warn,
-                                   saved_implementation=saved.get('implementation'),
-                                   current_implementation=current['implementation'])
-    validate_implementation(saved.get('implementation'), current['implementation'])
+    rt_warnings = list(
+        validate_runtime(
+            saved.get('runtime'),
+            current['runtime'],
+            warn=warn,
+            saved_implementation=saved.get('implementation'),
+            current_implementation=current['implementation'],
+            allow_dependency_change=allow_dependency_change,
+        )
+        or ()
+    )
+    if allow_dependency_change:
+        rt_warnings.extend(
+            validate_implementation(
+                saved.get('implementation'),
+                current['implementation'],
+                allow_dependency_change=True,
+                warn=warn,
+            )
+            or ()
+        )
+    else:
+        validate_implementation(saved.get('implementation'), current['implementation'])
     for identity in (saved, current):
         if (not isinstance(identity.get('config'), dict)
                 or fingerprint(identity['config']) != identity.get('config_sha256')):
@@ -709,7 +727,7 @@ def _is_same_distributed_topology(saved_identity, current_identity, saved_ranks_
     return _same_json(s_clean, c_clean)
 
 
-def _read(root, checkpoint, expected_identity, expected_run, *, warn=None):
+def _read(root, checkpoint, expected_identity, expected_run, *, warn=None, allow_dependency_change=False):
     root = Path(root)
     if root.is_symlink():
         raise ValueError('Checkpoint root must be an ordinary directory')
@@ -765,7 +783,12 @@ def _read(root, checkpoint, expected_identity, expected_run, *, warn=None):
     validate_event_boundary(root.parent, info)
     if info['run_id'] != expected_run:
         raise ValueError('Distributed checkpoint run identity differs')
-    rt_warnings = _validate_restore_identity(info['identity'], expected_identity, warn=warn)
+    rt_warnings = _validate_restore_identity(
+        info['identity'],
+        expected_identity,
+        warn=warn,
+        allow_dependency_change=allow_dependency_change,
+    )
     lineage = {key: info[key] for key in ('run_id', 'attempt_id', 'next_sample_sequence')}
     if 'request_ids' in info:
         lineage['request_ids'] = info['request_ids']
@@ -854,7 +877,7 @@ def _read(root, checkpoint, expected_identity, expected_run, *, warn=None):
     return target, info, payloads
 
 
-def _read_elastic(run_dir, checkpoint, expected_identity, expected_run, world_size):
+def _read_elastic(run_dir, checkpoint, expected_identity, expected_run, world_size, *, allow_dependency_change=False):
     """Resolve across checkpoints/ and distributed-checkpoints/; choose exact or elastic restore."""
     run_manifest_path = Path(run_dir).resolve() / 'manifest.json'
     run_manifest = _read_json(run_manifest_path) if run_manifest_path.is_file() else None
@@ -869,7 +892,12 @@ def _read_elastic(run_dir, checkpoint, expected_identity, expected_run, world_si
         if _is_same_distributed_topology(info.get('identity'), expected_identity, ranks_len, world_size):
             collected_warnings = []
             target, info, payloads, _ = _read(
-                target.parent, target, expected_identity, expected_run, warn=collected_warnings.append
+                target.parent,
+                target,
+                expected_identity,
+                expected_run,
+                warn=collected_warnings.append,
+                allow_dependency_change=allow_dependency_change,
             )
             if pointer is not None and pointer.get('step') != info['step']:
                 raise ValueError('Distributed checkpoint pointer step differs from generation')
@@ -902,8 +930,17 @@ def _read_elastic(run_dir, checkpoint, expected_identity, expected_run, world_si
         saved_implementation=saved_identity.get('implementation'),
         current_implementation=expected_identity['implementation'],
         elastic_topology=True,
+        allow_dependency_change=allow_dependency_change,
     )
-    validate_implementation(saved_identity.get('implementation'), expected_identity['implementation'])
+    if allow_dependency_change:
+        validate_implementation(
+            saved_identity.get('implementation'),
+            expected_identity['implementation'],
+            allow_dependency_change=True,
+            warn=collected_warnings.append,
+        )
+    else:
+        validate_implementation(saved_identity.get('implementation'), expected_identity['implementation'])
     saved_cfg = saved_identity.get('config')
     if not isinstance(saved_cfg, dict) or fingerprint(saved_cfg) != saved_identity.get('config_sha256'):
         raise ValueError('Checkpoint configuration fingerprint differs')
@@ -928,7 +965,8 @@ def _read_elastic(run_dir, checkpoint, expected_identity, expected_run, world_si
 
 
 def restore_distributed_checkpoint(run_dir, trainer, expected_metadata, checkpoint=None, *,
-                                   allow_elastic=False, return_warnings=False):
+                                   allow_elastic=False, return_warnings=False,
+                                   allow_dependency_change=False):
     """Validate all rank files/identities before restoring each rank's own state.
 
     When ``allow_elastic`` is False (default), the same world size and rank ownership
@@ -966,7 +1004,12 @@ def restore_distributed_checkpoint(run_dir, trainer, expected_metadata, checkpoi
         try:
             if allow_elastic:
                 mode, target, info, raw_payload, warnings_out = _read_elastic(
-                    run_dir, checkpoint, identity, expected['run_id'], world_size
+                    run_dir,
+                    checkpoint,
+                    identity,
+                    expected['run_id'],
+                    world_size,
+                    allow_dependency_change=allow_dependency_change,
                 )
                 if mode == 'exact':
                     payloads = raw_payload
@@ -980,7 +1023,13 @@ def restore_distributed_checkpoint(run_dir, trainer, expected_metadata, checkpoi
                     'error': None,
                 }
             else:
-                target, info, payloads = _read(root, checkpoint, identity, expected['run_id'])
+                target, info, payloads = _read(
+                    root,
+                    checkpoint,
+                    identity,
+                    expected['run_id'],
+                    allow_dependency_change=allow_dependency_change,
+                )
                 response[0] = {'path': str(target), 'info': info, 'mode': 'exact', 'warnings': [], 'error': None}
         except Exception as exc:
             response[0] = {'path': None, 'info': None, 'mode': None, 'warnings': [], 'error': f'{type(exc).__name__}: {exc}'}

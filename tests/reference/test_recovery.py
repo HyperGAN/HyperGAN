@@ -222,11 +222,9 @@ def test_config_and_inference_tampering_rejected_but_topology_metadata_warns(tmp
 def test_checkpoint_write_failure_keeps_last_durable_pointer(tmp_path, monkeypatch):
     config = write_default(tmp_path / 'config', device="cpu", defaults='hypergan')
     original = torch.save
-    calls = 0
     def broken(value, destination, *args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+        # Preview snapshots also call torch.save. Fail the first updated training state.
+        if 'optimizers' in value and value['step'] == 1:
             destination.write(b'partial')
             raise OSError('disk full')
         return original(value, destination, *args, **kwargs)

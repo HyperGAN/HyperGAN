@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+
+import pytest
 import torch
 
 from hypergan.config import load_config
@@ -171,8 +173,8 @@ def test_axiom_checkpoint_resume_exact_continuation(tmp_path: Path):
 
 
 def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
-    """Default preset ('particlegan' -> unified_v17) binds record, probe, thermal coordinator, and resumes bit-exact."""
-    cfg = load_config(_axiom_2d_model(defaults="particlegan"))
+    """Explicit unified_v17 preset binds record, probe, thermal coordinator, and resumes bit-exact."""
+    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v17"))
     trainer = ReferenceTrainer(cfg)
     assert trainer.recipe.name == "unified_v17"
     assert trainer.recipe.optimizer_family == "unified_v17_equil"
@@ -187,7 +189,7 @@ def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
     assert torch.isfinite(torch.tensor(row["d_loss"]))
     assert torch.isfinite(torch.tensor(row["g_loss"]))
 
-    raw_ns = _axiom_2d_model(defaults="particlegan")
+    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v17")
     raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
     raw_ns["losses"] = [
         {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
@@ -201,7 +203,7 @@ def test_unified_v17_record_binding_probe_and_resume(tmp_path: Path):
     assert trainer_ns.opt_d.record._g_probe_cache is None
 
     # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV17StepRecord.
-    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan")))
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan:unified_v17")))
     assert mc_trainer.thermal_coordinator.active is True
     rec_primary = mc_trainer.critic_optimizers["discriminator"].record
     rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
@@ -433,6 +435,182 @@ def test_axiom_bn_layout_scoping_and_g_step_bn_tracking(tmp_path: Path):
         full_dir = tmp_path / "bn_full"
         assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
         split_dir = tmp_path / "bn_split"
+        assert train(bn_cfg, split_dir, steps=4, checkpoint_every=2, stop_after_steps=2)["steps"] == 2
+        assert resume(split_dir)["status"] == "complete"
+        from hypergan.checkpoints import read_checkpoint
+        _, _, full_state = read_checkpoint(full_dir)
+        _, _, split_state = read_checkpoint(split_dir)
+        for k, v in full_state["graph"].items():
+            if isinstance(v, torch.Tensor):
+                torch.testing.assert_close(v, split_state["graph"][k], rtol=1e-6, atol=1e-6)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_unified_v18_record_binding_etc_probe_and_resume(tmp_path: Path):
+    """Opt-in preset ('particlegan:unified_v18') wires ETC hooks, record, probe, and bit-exact resume."""
+    import particlegan
+
+    if not hasattr(particlegan, "_unified_v18"):
+        pytest.skip("Installed particlegan does not expose unified_v18")
+
+    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v18"))
+    trainer = ReferenceTrainer(cfg)
+    assert trainer.recipe.name == "unified_v18"
+    assert trainer.recipe.optimizer_family == "unified_v18_equil"
+    assert trainer.recipe.effective_critic_formulation == "unified_v18"
+    rec = trainer.opt_d.record
+    assert rec is not None
+    assert trainer.gan.record is rec
+    assert trainer.spread.unified_v18_record is rec
+    assert trainer.opt_g._unified_v18_record is rec
+    assert trainer.prior._unified_v18_record is rec
+    phase_before = float(rec.etc_phase)
+    row, _ = trainer.update()
+    assert torch.isfinite(torch.tensor(row["d_loss"]))
+    assert torch.isfinite(torch.tensor(row["g_loss"]))
+    # Law 2.4 ETC must advance etc_phase during D-step and clean up transient state before returning.
+    assert float(rec.etc_phase) != phase_before
+    assert rec._etc_active is False
+    assert rec._etc_v_a is None and rec._etc_v_b is None
+
+    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v18")
+    raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
+    raw_ns["losses"] = [
+        {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
+    ]
+    trainer_ns = ReferenceTrainer(load_config(raw_ns))
+    row_ns, _ = trainer_ns.update()
+    assert torch.isfinite(torch.tensor(row_ns["d_loss"]))
+    assert torch.isfinite(torch.tensor(row_ns["g_loss"]))
+    assert trainer_ns.opt_g.probe_consumptions >= 1
+    assert trainer_ns.opt_g.last_probe_consumed is True
+    assert trainer_ns.opt_d.record._g_probe_cache is None
+    assert trainer_ns.opt_d.record._etc_active is False
+
+    # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV19StepRecord.
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan:unified_v19")))
+    assert mc_trainer.thermal_coordinator.active is True
+    rec_primary = mc_trainer.critic_optimizers["discriminator"].record
+    rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
+    rec_primary._thermal_scale = 0.25
+    rec_aux._thermal_scale = 0.80
+    assert mc_trainer.thermal_coordinator.synchronize() == 0.80
+    assert rec_primary._thermal_scale == 0.80
+    assert rec_aux._thermal_scale == 0.80
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan:unified_v18"))
+        full_dir = tmp_path / "v18_full"
+        assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
+        split_dir = tmp_path / "v18_split"
+        assert train(bn_cfg, split_dir, steps=4, checkpoint_every=2, stop_after_steps=2)["steps"] == 2
+        assert resume(split_dir)["status"] == "complete"
+        from hypergan.checkpoints import read_checkpoint
+        _, _, full_state = read_checkpoint(full_dir)
+        _, _, split_state = read_checkpoint(split_dir)
+        for k, v in full_state["graph"].items():
+            if isinstance(v, torch.Tensor):
+                torch.testing.assert_close(v, split_state["graph"][k], rtol=1e-6, atol=1e-6)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_unified_v19_record_binding_etc_single_bw_probe_and_resume(tmp_path: Path):
+    """Opt-in preset ('particlegan:unified_v19') wires ETC, Law 5 single-backward, BN probe, and bit-exact resume."""
+    import particlegan
+
+    if not hasattr(particlegan, "_unified_v19"):
+        pytest.skip("Installed particlegan does not expose unified_v19")
+
+    cfg = load_config(_axiom_2d_model(defaults="particlegan:unified_v19"))
+    trainer = ReferenceTrainer(cfg)
+    assert trainer.recipe.name == "unified_v19"
+    assert trainer.recipe.optimizer_family == "unified_v19_equil"
+    assert trainer.recipe.effective_critic_formulation == "unified_v19"
+    assert trainer.recipe.prior_regularizer == "unified_v19"
+    assert trainer.recipe.constraint_geometry_mode == "direction_blend"
+    rec = trainer.opt_d.record
+    assert rec is not None
+    assert trainer.gan.record is rec
+    assert trainer.spread.unified_v19_record is rec
+    assert trainer.opt_g._unified_v19_record is rec
+    assert trainer.prior._unified_v19_record is rec
+    assert trainer.graph.models["discriminator"]._unified_v19_record is rec
+    phase_before = float(rec.etc_phase)
+    row, _ = trainer.update()
+    assert torch.isfinite(torch.tensor(row["d_loss"]))
+    assert torch.isfinite(torch.tensor(row["g_loss"]))
+    # Law 2.4 ETC must advance etc_phase during D-step and clean up transient state before returning.
+    assert float(rec.etc_phase) != phase_before
+    assert rec._etc_active is False
+    assert rec._etc_v_a is None and rec._etc_v_b is None
+
+    # Non-pullback path must invoke Law 5 opt_g.backward_with_protected and consume secant probe.
+    raw_ns = _axiom_2d_model(defaults="particlegan:unified_v19")
+    raw_ns["prior"] = {"kind": "gaussian", "z_dim": 4}
+    raw_ns["losses"] = [
+        {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
+    ]
+    trainer_ns = ReferenceTrainer(load_config(raw_ns))
+    bw_calls_ns = 0
+    orig_bw_ns = trainer_ns.opt_g.backward_with_protected
+
+    def _spy_bw_ns(loss_gan, aux_loss=None):
+        nonlocal bw_calls_ns
+        bw_calls_ns += 1
+        return orig_bw_ns(loss_gan, aux_loss)
+
+    trainer_ns.opt_g.backward_with_protected = _spy_bw_ns
+    row_ns, _ = trainer_ns.update()
+    assert torch.isfinite(torch.tensor(row_ns["d_loss"]))
+    assert torch.isfinite(torch.tensor(row_ns["g_loss"]))
+    assert bw_calls_ns == 1
+    assert trainer_ns.opt_g.probe_consumptions >= 1
+    assert trainer_ns.opt_g.last_probe_consumed is True
+    assert trainer_ns.opt_d.record._g_probe_cache is None
+    assert trainer_ns.opt_d.record._etc_active is False
+
+    # Multi-critic coupled_max thermal coordination uses _thermal_scale on UnifiedV19StepRecord.
+    mc_trainer = ReferenceTrainer(load_config(_axiom_2d_model(multi_critic=True, defaults="particlegan:unified_v19")))
+    assert mc_trainer.thermal_coordinator.active is True
+    rec_primary = mc_trainer.critic_optimizers["discriminator"].record
+    rec_aux = mc_trainer.critic_optimizers["discriminator_aux"].record
+    rec_primary._thermal_scale = 0.25
+    rec_aux._thermal_scale = 0.80
+    assert mc_trainer.thermal_coordinator.synchronize() == 0.80
+    assert rec_primary._thermal_scale == 0.80
+    assert rec_aux._thermal_scale == 0.80
+
+    # BN-DCGAN 4D conv smoke + Law 5 single-backward + bit-exact checkpoint/resume continuation.
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        bn_cfg = load_config(_axiom_conv_model(gen_bn=True, disc_bn=True, defaults="particlegan:unified_v19"))
+        bn_trainer = ReferenceTrainer(bn_cfg)
+        assert bn_trainer.graph.models["discriminator"]._unified_v19_has_bn is True
+        assert bn_trainer._generator_probe._unified_v19_gen_has_bn is True
+        bw_calls_bn = 0
+        orig_bw_bn = bn_trainer.opt_g.backward_with_protected
+
+        def _spy_bw_bn(loss_gan, aux_loss=None):
+            nonlocal bw_calls_bn
+            bw_calls_bn += 1
+            return orig_bw_bn(loss_gan, aux_loss)
+
+        bn_trainer.opt_g.backward_with_protected = _spy_bw_bn
+        row_bn, _ = bn_trainer.update()
+        assert torch.isfinite(torch.tensor(row_bn["d_loss"]))
+        assert torch.isfinite(torch.tensor(row_bn["g_loss"]))
+        assert bw_calls_bn == 1
+        bn_trainer.opt_g.validate_state_dict(bn_trainer.opt_g.state_dict())
+        bn_trainer.opt_d.validate_state_dict(bn_trainer.opt_d.state_dict())
+
+        full_dir = tmp_path / "v19_full"
+        assert train(bn_cfg, full_dir, steps=4, checkpoint_every=4)["status"] == "complete"
+        split_dir = tmp_path / "v19_split"
         assert train(bn_cfg, split_dir, steps=4, checkpoint_every=2, stop_after_steps=2)["steps"] == 2
         assert resume(split_dir)["status"] == "complete"
         from hypergan.checkpoints import read_checkpoint

@@ -25,10 +25,11 @@ from .config import resolve_config
 from .distributed_checkpoints import (distributed_checkpoint_identity, distributed_runtime_info,
     prepare_distributed_checkpoint, restore_distributed_checkpoint)
 from .distributed_training import ReplicatedTrainer
+from .training_flops import TrainingFlopEstimate
 from .training import _recovery_contract, source_info
 from .replicated_execution import MAX_SAMPLE_COUNT
 
-MAX_INFORMATION_BYTES = 40 * 1024
+MAX_INFORMATION_BYTES = 192 * 1024
 MAX_BUNDLE_BYTES = 1024 * 1024 * 1024
 MAX_SAMPLE_BYTES = 64 * 1024 * 1024
 
@@ -90,7 +91,7 @@ def create_worker(rank, world_size, config, execution, context):
     if execution.get('nodes', 1) > 1:
         context = _node_0_context(trainer, context)
     state = {'rank': rank, 'trainer': trainer, 'batch': None, 'context': context, 'execution': execution,
-             'follower': execution.get('node_rank', 0) > 0}
+             'follower': execution.get('node_rank', 0) > 0, 'flops': TrainingFlopEstimate()}
     _maybe_record_model(state)
     return state
 
@@ -153,6 +154,28 @@ def _inference(state, payload):
         torch.set_num_threads(threads)
 
 
+def _validate_fed_attempt_path(context, raw_path, *, must_exist=False):
+    path = Path(raw_path)
+    allowed_roots = [Path(context['attempt_dir']).resolve()]
+    raw_ipc = context.get('fed_ipc_dir')
+    if isinstance(raw_ipc, str) and raw_ipc:
+        ipc_root = Path(raw_ipc)
+        if ipc_root.is_absolute() and not ipc_root.is_symlink() and ipc_root.is_dir():
+            allowed_roots.append(ipc_root.resolve())
+    if (not path.is_absolute() or path != path.resolve()
+            or path.parent.parent not in allowed_roots
+            or not path.parent.name.startswith('.fed-')
+            or not path.parent.is_dir() or path.parent.is_symlink()
+            or path.is_symlink()):
+        raise ValueError('Federated payload path differs from the current attempt')
+    if must_exist:
+        if not path.is_file():
+            raise ValueError('Federated payload file is missing')
+    elif path.exists():
+        raise ValueError('Federated payload destination already exists')
+    return path
+
+
 def handle_command(state, operation, payload):
     trainer, context = state['trainer'], state['context']
     _ready(state)
@@ -166,8 +189,8 @@ def handle_command(state, operation, payload):
         ranks_per_node = getattr(trainer, 'ranks_per_node', trainer.world_size)
         return {**_ready(state), 'identity_sha256': digest, **({'information': info} if trainer.rank % ranks_per_node == 0 else {})}
     if operation == 'update':
-        metrics, state['batch'] = trainer.update()
-        return {**_ready(state), 'metrics': metrics}
+        metrics, state['batch'] = state['flops'].update(trainer)
+        return {**_ready(state), 'metrics': metrics, 'estimated_flops': state['flops'].per_update}
     if operation == 'restore':
         path, info, state['batch'], restore_warnings = restore_distributed_checkpoint(
             context['run_dir'],
@@ -176,6 +199,7 @@ def handle_command(state, operation, payload):
             checkpoint=payload['checkpoint'],
             allow_elastic=True,
             return_warnings=True,
+            allow_dependency_change=bool(payload.get('allow_dependency_change', False)),
         )
         return {
             **_ready(state),
@@ -241,8 +265,8 @@ def handle_command(state, operation, payload):
                     or not path.parent.name.startswith('.preview-') or not path.parent.is_dir()
                     or path.parent.is_symlink() or path.exists() or path.is_symlink()):
                 raise ValueError('Preview snapshot destination or identity differs from the current attempt')
-            if state['batch'] is None:
-                raise ValueError('Preview capture requires a completed batch')
+            if state['batch'] is None and trainer.step != 0:
+                raise ValueError('Preview capture requires a completed batch after step zero')
 
         def capture():
             if state.get('follower') or state['rank']:
@@ -254,6 +278,245 @@ def handle_command(state, operation, payload):
             trainer._phase('preview snapshot validation', validate, force=True)
             descriptor = trainer._phase('preview snapshot', capture, force=True)
             return {**_ready(state), **({'snapshot': descriptor} if (not state.get('follower') and state['rank'] == 0) else {})}
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-info':
+        from .federated.island import serialize_state_spec, trainer_federated_info
+        from .federated.state import FederatedStateSpec
+        from .run_state import atomic_json
+
+        def gather_info():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            info = trainer_federated_info(trainer, spec)
+            if not state.get('follower') and state['rank'] == 0:
+                spec_path = payload.get('spec_path') if isinstance(payload, dict) else None
+                if spec_path is not None:
+                    dest = _validate_fed_attempt_path(context, spec_path, must_exist=False)
+                    atomic_json(dest, serialize_state_spec(spec))
+            return info
+
+        info = trainer._phase('federated info', gather_info, force=True)
+        trainer._agree('federated identity', (info['config_sha256'], info['frozen_sha256']), force=True)
+        return {**_ready(state), **({'fed_info': info} if (not state.get('follower') and state['rank'] == 0) else {})}
+    if operation == 'fed-extract':
+        from .federated.island import read_payload_file, write_payload_file
+        from .federated.state import FederatedStateSpec, PinnedHostBufferPool, extract_trainable_state
+
+        trainer.synchronize_replicas()
+
+        def extract():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            pinned_pool = state.get('fed_pinned_pool')
+            if pinned_pool is None:
+                pinned_pool = PinnedHostBufferPool()
+                state['fed_pinned_pool'] = pinned_pool
+            dest = _validate_fed_attempt_path(context, payload['path'], must_exist=False)
+            base_buffers = None
+            bb_path = payload.get('base_buffers_path')
+            if bb_path is not None:
+                bb_file = _validate_fed_attempt_path(context, bb_path, must_exist=True)
+                base_buffers = read_payload_file(bb_file)
+            ts = extract_trainable_state(
+                trainer,
+                spec,
+                base_buffers=base_buffers,
+                include_optimizer=bool(payload.get('include_optimizer', True)),
+                include_ema=bool(payload.get('include_ema', False)),
+                pinned_pool=pinned_pool,
+            )
+            write_payload_file(dest, ts.to_wire_dict())
+            return {'path': str(dest), 'stats': ts.stats}
+
+        extracted = trainer._phase('federated extract', extract, force=True)
+        return {**_ready(state), **(extracted if extracted is not None else {})}
+    if operation == 'fed-apply':
+        from .federated.island import apply_replicated_broadcast_state, read_payload_file
+        from .federated.state import FederatedStateSpec, TrainableState
+
+        sync_step = payload.get('sync_step')
+        sync_optimizer_mode = str(payload.get('sync_optimizer_mode', 'merge'))
+        apply_ema = bool(payload.get('apply_ema', False))
+        raw_ema_decay = payload.get('ema_update_decay')
+        ema_update_decay = None if raw_ema_decay is None else float(raw_ema_decay)
+        trainer._agree(
+            'federated apply args',
+            (sync_step, sync_optimizer_mode, apply_ema, ema_update_decay),
+            force=True,
+        )
+
+        def load_rank0():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
+            return TrainableState.from_wire_dict(read_payload_file(src))
+
+        # If replicas diverged during an interrupted local-SGD round (e.g. reconnect
+        # before sync_every_steps), synchronize local optimizer/EMA/regularizer state
+        # first so opt_sync="local" / apply_ema=False still passes strict replica checks.
+        if sync_optimizer_mode == 'local' or not apply_ema:
+            trainer.synchronize_replicas()
+
+        trainer.checkpoint_ready = False
+        try:
+            loaded_state = trainer._phase('federated apply load', load_rank0, force=True)
+            apply_replicated_broadcast_state(
+                trainer,
+                state['fed_spec'],
+                loaded_state,
+                sync_step=sync_step,
+                sync_optimizer_mode=sync_optimizer_mode,
+                apply_ema=apply_ema,
+                ema_update_decay=ema_update_decay,
+            )
+            trainer.checkpoint_ready = True
+            return _ready(state)
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-reverse-apply':
+        from .federated.island import apply_replicated_broadcast_state, read_payload_file
+        from .federated.state import FederatedStateSpec, TrainableState
+
+        sync_step = payload.get('sync_step')
+        alpha = float(payload.get('alpha', 1.0))
+        sync_optimizer_mode = str(payload.get('sync_optimizer_mode', 'local'))
+        apply_ema = bool(payload.get('apply_ema', True))
+        trainer._agree(
+            'federated reverse-apply args',
+            (sync_step, alpha, sync_optimizer_mode, apply_ema),
+            force=True,
+        )
+
+        def load_rank0_reverse():
+            spec = state.get('fed_spec')
+            if spec is None:
+                spec = FederatedStateSpec.from_trainer(trainer)
+                state['fed_spec'] = spec
+            if state.get('follower') or state['rank'] != 0:
+                return None, None
+            src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
+            bundle = read_payload_file(src)
+            if not isinstance(bundle, dict) or 'master' not in bundle or 'snap_params' not in bundle:
+                raise ValueError('Invalid fed-reverse-apply payload structure')
+            master_state = TrainableState.from_wire_dict(bundle['master'])
+            raw_snap_buffers = bundle.get('snap_buffers')
+            snap_buffers = dict(raw_snap_buffers) if isinstance(raw_snap_buffers, dict) else {}
+            snap_state = TrainableState(params=dict(bundle['snap_params']), buffers=snap_buffers)
+            return master_state, snap_state
+
+        # Synchronize intra-island replicas FIRST so local-SGD overlap work is
+        # averaged across ranks before GPU-direct reverse-merge on rank 0, and
+        # local optimizer/EMA state stays bitwise-identical across ranks.
+        if sync_optimizer_mode == 'local' or not apply_ema or alpha > 0.0:
+            trainer.synchronize_replicas()
+
+        trainer.checkpoint_ready = False
+        try:
+            master_state, snap_state = trainer._phase('federated reverse-apply load', load_rank0_reverse, force=True)
+            apply_replicated_broadcast_state(
+                trainer,
+                state['fed_spec'],
+                master_state,
+                snap_state=snap_state,
+                reverse_merge_alpha=alpha,
+                sync_step=sync_step,
+                sync_optimizer_mode=sync_optimizer_mode,
+                apply_ema=apply_ema,
+            )
+            trainer.checkpoint_ready = True
+            return _ready(state)
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-seed':
+        from .federated.island import seed_trainer_streams
+
+        worker_id = payload.get('worker_id') if isinstance(payload, dict) else None
+        if type(worker_id) is not int or worker_id < 0:
+            raise ValueError(f'fed-seed requires a non-negative integer worker_id, got {worker_id!r}')
+        stream_epoch = payload.get('stream_epoch', 0) if isinstance(payload, dict) else 0
+        if type(stream_epoch) is not int or stream_epoch < 0:
+            raise ValueError(f'fed-seed requires a non-negative integer stream_epoch, got {stream_epoch!r}')
+        trainer._agree('federated seed worker_id', (worker_id, stream_epoch), force=True)
+        trainer._phase(
+            'federated seed',
+            lambda: seed_trainer_streams(trainer, worker_id, rank=int(trainer.rank), stream_epoch=stream_epoch),
+            force=True,
+        )
+        return _ready(state)
+    if operation == 'init-transfer':
+        def validate():
+            if state.get('follower') or state['rank'] != 0:
+                return
+            path = Path(payload['receipt_path'])
+            attempt_dir = Path(context['attempt_dir']).resolve()
+            if (not path.is_absolute() or path != path.resolve()
+                    or path.name != 'receipt.json'
+                    or path.parent.parent != attempt_dir
+                    or not path.parent.name.startswith('.init-transfer-')
+                    or not path.parent.is_dir() or path.parent.is_symlink()
+                    or path.exists() or path.is_symlink()):
+                raise ValueError('Init-transfer receipt path differs from the current attempt')
+
+        def apply():
+            from .distributed_checkpoints import _rank_state, _shared_digest
+            from .run_state import atomic_json
+            from .weight_transfer import apply_init_transfer, resolve_init_source
+
+            if trainer.step != 0:
+                raise ValueError('Weight transfer is only supported at step 0')
+            rng = capture_rng()
+            streams = {name: stream.get_state() for name, stream in trainer.streams.items()}
+            try:
+                source = resolve_init_source(payload['checkpoint_path'])
+                receipt = apply_init_transfer(
+                    trainer,
+                    source,
+                    optimizer_mode=payload['optimizer_mode'],
+                    ema_mode=payload['ema_mode'],
+                    min_similarity=payload.get('min_similarity', 0.45),
+                    strict_ambiguous=bool(payload.get('strict_ambiguous', False)),
+                )
+                strategy = getattr(trainer, 'aggregation_strategy', None)
+                if strategy is not None and callable(getattr(strategy, 'initialize', None)):
+                    strategy.initialize()
+                if trainer.device.type == 'cuda':
+                    torch.cuda.synchronize(trainer.device)
+                shared_sha = _shared_digest(_rank_state(trainer, state['batch']))
+                receipt_sha = hashlib.sha256(_encoded(receipt)).hexdigest()
+                if not state.get('follower') and state['rank'] == 0:
+                    atomic_json(Path(payload['receipt_path']), receipt)
+                return shared_sha, receipt_sha
+            finally:
+                restore_rng(rng)
+                for name, value in streams.items():
+                    trainer.streams[name].set_state(value)
+
+        trainer.checkpoint_ready = False
+        try:
+            trainer._phase('init-transfer validation', validate, force=True)
+            shared_sha, receipt_sha = trainer._phase('init-transfer', apply, force=True)
+            peer_digests = trainer._exchange('init-transfer agreement', {'shared': shared_sha, 'receipt': receipt_sha})
+            if any(peer != {'shared': shared_sha, 'receipt': receipt_sha} for peer in peer_digests):
+                raise ValueError('Ranks disagree on shared numerical state or receipt after --init-from weight transfer')
+            trainer.checkpoint_ready = True
+            return {**_ready(state), 'shared_sha256': shared_sha, 'receipt_sha256': receipt_sha}
         except BaseException:
             trainer._poisoned = True
             trainer.checkpoint_ready = False

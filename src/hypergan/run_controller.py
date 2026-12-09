@@ -23,6 +23,7 @@ from .stream_cadence import (
     AdaptiveMetricCadence,
     DEFAULT_METRIC_TARGET_FPS,
     DEFAULT_SUMMARY_MIN_INTERVAL,
+    PreviewCadence,
     resolve_metric_cadence_mode,
 )
 from .previews import DEFAULT_KEEP, DEFAULT_NAME, KEEP_ALL, sample_name
@@ -50,6 +51,8 @@ class ExecutionInfo:
     # Advisory per-layer network description (model_description.record_networks),
     # written as <run>/model.json for the viewer; None when the adapter has none.
     model: dict | None = None
+    # Full audit receipt when the run was warm-started via --init-from.
+    init_transfer: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,8 @@ class Restored:
 class CompletedUpdate:
     step: int
     metrics: dict
+    estimated_flops: int | None = None
+    extra_events: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,8 +141,8 @@ def resolve_preview_keep(manifest, preview_keep=None, preview_keep_source=None):
 
 def _controls(checkpoint_every, max_seconds, stop_after_steps, preview_every=0,
               preview_keep=DEFAULT_KEEP, preview_name=DEFAULT_NAME):
-    if type(preview_every) is not int or preview_every < 0:
-        raise ValueError("preview_every must be a nonnegative integer; zero disables previews")
+    if preview_every != 'auto' and (type(preview_every) is not int or preview_every < 0):
+        raise ValueError("preview_every must be 'auto' or a nonnegative integer (zero disables periodic previews)")
     if type(preview_keep) is not int or preview_keep < KEEP_ALL:
         raise ValueError("preview_keep must be a positive integer, "
                          f"or {KEEP_ALL} to keep every preview")
@@ -368,8 +373,9 @@ def _record_launch(run_dir, attempt, config, config_path):
 
 
 def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
-          stop_after_steps=None, on_event=None, preview_every=0, preview_keep=None,
-          preview_keep_source=None, preview_name=DEFAULT_NAME, execution_factory=None):
+          stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
+          preview_keep_source=None, preview_name=DEFAULT_NAME, init_spec=None,
+          execution_factory=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     if execution_factory is None:
         raise TypeError('run_train requires an execution_factory')
@@ -424,7 +430,7 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                     'run_dir': str(run_dir), 'config': config_values(config), 'config_sha256': fingerprint(config),
                     'runtime': environment['runtime'], 'source': environment['source'], 'qualification': qualification,
                     'warnings': list(config['warnings']), 'steps': 0, 'total_steps': config['training']['steps'],
-                    'global_batch_size': config['training']['batch_size'],
+                    'global_batch_size': config['training']['batch_size'], 'estimated_training_flops': 0,
                     'training_precision': config['training']['precision'], 'resume_supported': False,
                     'last_durable_step': None, 'checkpoint_path': None, 'next_sample_sequence': 1,
                     'preview_every': preview_every, 'preview_keep': preview_keep,
@@ -434,6 +440,9 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                         ('data', config['training']['data_seed_offset']),
                         ('prior', config['training']['prior_seed_offset']), ('penalty', 3), ('noise', 5)]}}
             manifest['rng_streams']['sampling'] = config['sampling']['seed']
+            if init_spec is not None:
+                from .weight_transfer import canonical_init_provenance
+                manifest['init_from'] = canonical_init_provenance(init_spec)
             _apply_execution(manifest, descriptor)
             return execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps, on_event,
                                execution=execution, context=context)
@@ -447,7 +456,8 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
                max_seconds=None, stop_after_steps=None, on_event=None, preview_every=None,
                preview_keep=None, preview_keep_source=None, preview_name=None,
                execution_factory=None, steps=None, require_same_config=False,
-               allow_device_change=False, allow_batch_size_change=False):
+               allow_device_change=False, allow_batch_size_change=False,
+               allow_dependency_change=False):
     """Bind an in-memory candidate, then restore before publishing that attempt."""
     if execution_factory is None:
         raise TypeError('run_resume requires an execution_factory')
@@ -464,7 +474,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
         if 'execution' in manifest and not isinstance(manifest['execution'], dict):
             raise ValueError('Run manifest execution identity must be a dictionary')
         checkpoint_every = manifest.get('checkpoint_every', 1000) if checkpoint_every is None else checkpoint_every
-        preview_every = manifest.get('preview_every', 0) if preview_every is None else preview_every
+        preview_every = manifest.get('preview_every', 'auto') if preview_every is None else preview_every
         preview_keep, preview_keep_source = resolve_preview_keep(manifest, preview_keep, preview_keep_source)
         preview_name = manifest.get('preview_name') if preview_name is None else preview_name
         preview_name = sample_name(preview_name)
@@ -485,18 +495,26 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
             ):
                 raise ValueError('Training configuration differs from the original run; use a new run directory for a different configuration')
         if fingerprint(config) != manifest['config_sha256']:
+            compat = resume_compatible(
+                config,
+                manifest['config'],
+                allow_device_change=allow_device_change,
+                allow_batch_size_change=allow_batch_size_change,
+            )
             if (
-                not resume_compatible(
-                    config,
-                    manifest['config'],
-                    allow_device_change=allow_device_change,
-                    allow_batch_size_change=allow_batch_size_change,
-                )
+                not compat
                 or fingerprint(manifest['config']) != manifest['config_sha256']
             ):
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f" To warm-start a modified architecture from this run's weights, run: "
+                    f"hypergan train <new.toml> --init-from {run_dir}"
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ""
+                )
                 raise ValueError('Resume configuration differs from the original run; only an increased '
                                  'training.steps with unchanged constant learning rate (lr_floor=1), or enabling '
-                                 'pinned training-image skipping, or changing its pixel cache, is allowed')
+                                 'pinned training-image skipping, or changing its pixel cache, is allowed' + hint)
         prepare_custom(config)
         context = _candidate_attempt(run_dir, manifest['run_id'])
         execution = execution_factory(config)
@@ -517,7 +535,16 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
                 != json.dumps(saved_num, sort_keys=True, allow_nan=False)
             ):
                 raise ValueError('Resume numerical execution identity differs from the run manifest')
-            restored = execution.restore(run_dir, checkpoint, manifest['run_id'], manifest['config_sha256'])
+            if allow_dependency_change:
+                restored = execution.restore(
+                    run_dir,
+                    checkpoint,
+                    manifest['run_id'],
+                    manifest['config_sha256'],
+                    allow_dependency_change=True,
+                )
+            else:
+                restored = execution.restore(run_dir, checkpoint, manifest['run_id'], manifest['config_sha256'])
             previous_execution = copy.deepcopy(manifest.get('execution'))
             previous_device = manifest.get('config', {}).get('training', {}).get('device')
             if (
@@ -615,8 +642,11 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     _persist_attempt(context)
     index, attempt_id, attempt_dir = context.attempt_index, context.attempt_id, context.attempt_dir
     custom_metrics = ScalarMetrics(config)
-    catalog = metric_catalog(config)
-    catalog_revision = publish_catalog(run_dir, config)
+    catalog_config = config
+    if not catalog_config.get('federated') and callable(getattr(execution, 'federated_manifest_summary', None)):
+        catalog_config = dict(config, federated={'role': 'master'})
+    catalog = metric_catalog(catalog_config)
+    catalog_revision = publish_catalog(run_dir, catalog_config)
     has_train_metrics = any(
         not d['source'].startswith(('custom:', 'preview:'))
         for d in catalog['metrics'].values()
@@ -632,6 +662,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             else DEFAULT_METRIC_TARGET_FPS
         ),
     )
+    preview_cadence = PreviewCadence(manifest['preview_every'])
     throughput = Throughput()
     global_batch_size = config['training']['batch_size']
     # Cumulative training time continues across attempts; only the wall clock
@@ -777,6 +808,11 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             return
         manifest['seconds'] = now - started
         manifest['training_seconds'] = training_seconds(now)
+        fed_summary_fn = getattr(execution, 'federated_manifest_summary', None)
+        if callable(fed_summary_fn):
+            fed_summary = fed_summary_fn()
+            if fed_summary is not None:
+                manifest['federated'] = _json_value(fed_summary)
         journal.publish(manifest, wait=wait)
         last_published = now
 
@@ -811,6 +847,31 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         manifest.setdefault('initial_source', _json_value(manifest.get('source', {})))
         manifest.setdefault('initial_source_origin', 'run-start')
         _record_model(run_dir, info.model)
+        init_transfer_summary = None
+        if getattr(info, 'init_transfer', None) is not None:
+            from .weight_transfer import INIT_TRANSFER_FILENAME, compact_init_summary
+            receipt_data = _json_value(info.init_transfer)
+            atomic_json(run_dir / INIT_TRANSFER_FILENAME, receipt_data)
+            init_transfer_summary = compact_init_summary(receipt_data)
+            src_info = receipt_data.get('source') or {}
+            opt_info = receipt_data.get('options') or {}
+            existing_init = manifest.get('init_from') if isinstance(manifest.get('init_from'), dict) else {}
+            manifest['init_from'] = {
+                'checkpoint_path': existing_init.get('checkpoint_path', src_info.get('checkpoint_path')),
+                'source_kind': existing_init.get('source_kind', src_info.get('source_kind')),
+                'source_run_id': existing_init.get('source_run_id', src_info.get('source_run_id')),
+                'source_slug': existing_init.get('source_slug', src_info.get('source_slug')),
+                'source_step': existing_init.get('source_step', src_info.get('source_step')),
+                'source_state_sha256': existing_init.get('source_state_sha256', src_info.get('source_state_sha256')),
+                'optimizer_mode': existing_init.get('optimizer_mode', opt_info.get('optimizer_mode')),
+                'ema_mode': existing_init.get('ema_mode', opt_info.get('ema_mode')),
+                'strict_ambiguous': bool(existing_init.get('strict_ambiguous', opt_info.get('strict_ambiguous', False))),
+                'receipt_path': INIT_TRANSFER_FILENAME,
+                'summary': init_transfer_summary,
+            }
+            for warn_msg in receipt_data.get('warnings') or ():
+                if warn_msg not in manifest['warnings']:
+                    manifest['warnings'].append(warn_msg)
         from .interval_evaluation import IntervalEvaluations
         def evaluation_event(event, **values):
             nonlocal custom_publications
@@ -1155,15 +1216,34 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 if stop_err:
                     observer_error('manual_stop', stop_err)
 
+        def wait_for_observations(*, preview, metrics=()):
+            def pending():
+                return ((preview and getattr(execution, 'preview_busy', False))
+                        or custom_metrics.has_pending(metrics))
+
+            # Keep stop requests responsive while this boundary's observations finish.
+            while pending():
+                if is_stopping() or (max_seconds is not None and time.monotonic() - started >= max_seconds):
+                    return False
+                if collect_preview() is not None and getattr(execution, 'preview_busy', False):
+                    execution.abort_previews()
+                collect_custom()
+                poll_requests()
+                if pending():
+                    time.sleep(.01)
+            return not is_stopping()
+
         publish()  # A start/resume observer can immediately submit an attempt-bound request.
         parent = manifest.get('recovery_parent')
+        start_extra = {'init_transfer': init_transfer_summary} if (not parent and init_transfer_summary is not None) else {}
         emit('resume' if parent else 'start', config_sha256=fingerprint(config),
              observation_sha256=manifest['observation_sha256'],
              warnings=list(manifest.get('resume_warnings', [])),
              parent_attempt_id=parent['attempt_id'] if parent else None,
              restored_step=parent['step'] if parent else 0,
              checkpoint_id=parent['checkpoint_id'] if parent else None,
-             checkpoint_sha256=parent['checkpoint_sha256'] if parent else None)
+             checkpoint_sha256=parent['checkpoint_sha256'] if parent else None,
+             **start_extra)
         if manifest['last_durable_step'] is None or (
                 manifest.get('resumed_from') and not _resume_point_is_current(manifest)):
             # Accepting an older recovery point must also move the default pointer,
@@ -1172,6 +1252,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             # would only write an identical copy.
             checkpoint_now()
         publish()
+        if manifest['steps'] == 0 and not any(p['step'] == 0 for p in manifest.get('previews', [])):
+            preview_now()
         poll_requests(force=True)
         custom_metrics.start()
         write_summary_json(run_dir, manifest)
@@ -1179,6 +1261,8 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         last_summary_write = 0.0
         pending_summary_metrics = None
         while manifest['steps'] < config['training']['steps']:
+            if getattr(execution, 'training_complete', False):
+                break
             if stop is not None and stop.reason:
                 manifest['stop_reason'] = stop.reason
                 break
@@ -1199,6 +1283,12 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             step_seconds = time.monotonic() - update_started
             row = completed.metrics
             attempt_steps += 1
+            # Count work performed, including replay after an older checkpoint.
+            # A missing attempt estimate leaves the lifetime total unknown.
+            if completed.estimated_flops is None:
+                manifest.pop('estimated_training_flops', None)
+            elif 'estimated_training_flops' in manifest:
+                manifest['estimated_training_flops'] += completed.estimated_flops
             manifest['steps'] = completed.step
             durable = manifest['last_durable_step']
             manifest['possible_lost_steps'] = manifest['steps'] - durable if durable is not None else manifest['steps']
@@ -1214,6 +1304,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             manifest.update(samples_seen=progress['samples_seen'], training_seconds=progress['training_seconds'])
             is_attempt_final = (
                 completed.step >= config['training']['steps']
+                or bool(getattr(execution, 'training_complete', False))
                 or (stop_after_steps is not None and attempt_steps >= stop_after_steps)
             )
             decision = metric_cadence.observe_and_decide(
@@ -1269,6 +1360,23 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                                 warnings.warn(f'Run event observer failed: {exc}', RuntimeWarning)
                             except Warning:
                                 pass
+            for extra_item in getattr(completed, 'extra_events', ()) or ():
+                if not isinstance(extra_item, dict):
+                    continue
+                extra_event_name = extra_item.get('event')
+                if not isinstance(extra_event_name, str) or not extra_event_name:
+                    continue
+                extra_step = extra_item.get('step')
+                extra_step = extra_step if type(extra_step) is int and extra_step >= 0 else None
+                extra_payload = {
+                    k: v
+                    for k, v in extra_item.items()
+                    if k not in (
+                        'event', 'step', 'schema_version', 'run_id', 'stream_id',
+                        'stream_generation', 'catalog', 'attempt_id', 'sequence', 'seconds',
+                    )
+                }
+                emit(extra_event_name, _step=extra_step, **extra_payload)
             if publication == 'sampled':
                 now_summary = time.monotonic()
                 if (
@@ -1286,7 +1394,19 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                 checkpoint_now()
             poll_requests(force=periodic_checkpoint)
             if not is_stopping():
-                evaluations.schedule()
+                evaluation_ready = evaluations.queue_due()
+                preview_due = preview_cadence.due(completed.step, step_seconds)
+                if preview_due and (not evaluation_ready or wait_for_observations(preview=True)):
+                    preview_now()
+                if evaluation_ready:
+                    queued = [name for name, status in custom_statuses.items() if status['status'] == 'queued']
+                    if wait_for_observations(preview=preview_due, metrics=queued):
+                        if pending_summary_metrics is not None:
+                            write_summary_json(run_dir, manifest, metrics=pending_summary_metrics)
+                            pending_summary_metrics = None
+                            last_summary_write = time.monotonic()
+                        publish()
+                        evaluations.submit_pending()
                 if evaluations.training_paused:
                     publish()
                     def _pause_tick(*, progress_changed=False):
@@ -1297,8 +1417,6 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                         on_tick=_pause_tick,
                     )
                     publish(wait=False)
-            if not is_stopping() and manifest['preview_every'] and manifest['steps'] % manifest['preview_every'] == 0:
-                preview_now()
             publish(wait=False)
         evaluations.close(stop_requested=is_stopping)
         collect_custom(final=True)
@@ -1328,7 +1446,13 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             artifacts = execution.inference(bundle_dir, identity)
             manifest.update(bundle_path=str(artifacts.bundle_path), sample_path=str(artifacts.sample_path))
         shutdown()
-        manifest['status'] = 'complete' if manifest['steps'] == config['training']['steps'] else 'stopped'
+        completed_training = (
+            manifest['steps'] == config['training']['steps']
+            or (bool(getattr(execution, 'training_complete', False))
+                and not is_stopping()
+                and not manifest.get('stop_reason'))
+        )
+        manifest['status'] = 'complete' if completed_training else 'stopped'
         publish()
         emit(manifest['status'], stop_reason=manifest['stop_reason'], checkpoint_path=manifest['checkpoint_path'])
         write_summary_json(run_dir, manifest, metrics=pending_summary_metrics, status=manifest['status'])

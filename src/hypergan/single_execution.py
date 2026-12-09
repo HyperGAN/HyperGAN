@@ -24,6 +24,7 @@ from .config import config_values, fingerprint, resume_compatible
 from .metrics import validate_update_scalars
 from .main_guard import require_main_guard
 from .run_controller import ArtifactResult, CompletedUpdate, ExecutionInfo, FatalExecutionError, PreviewResult, Restored
+from .training_flops import TrainingFlopEstimate
 from .training import ReferenceTrainer, _implementation, _recovery_contract, apply_backend_policy, runtime_info, source_info
 from .recipes import execution_device
 
@@ -31,12 +32,14 @@ from .recipes import execution_device
 class SingleProcessExecution:
     supports_elastic_resume = True
 
-    def __init__(self, config):
+    def __init__(self, config, *, init_spec=None):
         self._config = config
+        self._init_spec = dict(init_spec) if init_spec is not None else None
         apply_backend_policy(config)
         self._device = execution_device(config['training']['device'])
         self._trainer = None
         self._last_batch = None
+        self._flops = TrainingFlopEstimate()
         self._previous_threads = None
         self._previous_device = None
         self._ready = False
@@ -74,7 +77,21 @@ class SingleProcessExecution:
         self._open()
         rng = capture_rng()
         streams = {name: value.get_state() for name, value in self._trainer.streams.items()}
+        init_receipt = None
         try:
+            if self._init_spec is not None:
+                from .weight_transfer import apply_init_transfer, resolve_init_source
+                source = resolve_init_source(self._init_spec['checkpoint_path'])
+                init_receipt = apply_init_transfer(
+                    self._trainer,
+                    source,
+                    optimizer_mode=self._init_spec['optimizer_mode'],
+                    ema_mode=self._init_spec['ema_mode'],
+                    min_similarity=self._init_spec.get('min_similarity', 0.45),
+                    strict_ambiguous=bool(self._init_spec.get('strict_ambiguous', False)),
+                )
+                if self._device.type == 'cuda':
+                    torch.cuda.synchronize(self._device)
             contract, reasons = _recovery_contract(self._trainer)
             metadata = {'config': config_values(self._config), 'config_sha256': fingerprint(self._config),
                         'runtime': runtime_info(self._trainer.device), 'data_contract': contract,
@@ -87,7 +104,7 @@ class SingleProcessExecution:
         return ExecutionInfo(step=self._trainer.step, data_identity=contract['identity'],
                              recovery_reasons=reasons, checkpoint_metadata=metadata,
                              environment={'runtime': runtime_info(self._trainer.device), 'source': source_info(self._config)},
-                             model=self._model_description())
+                             model=self._model_description(), init_transfer=init_receipt)
 
     def _model_description(self):
         from .model_description import record_networks
@@ -98,7 +115,7 @@ class SingleProcessExecution:
             warnings.warn(f'Network description unavailable: {exc}', RuntimeWarning)
             return None
 
-    def restore(self, run_dir, checkpoint, run_id, config_sha256):
+    def restore(self, run_dir, checkpoint, run_id, config_sha256, *, allow_dependency_change=False):
         import json
         manifest_path = Path(run_dir) / 'manifest.json'
         run_manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
@@ -126,23 +143,33 @@ class SingleProcessExecution:
 
         if fingerprint(self._config) != config_sha256:
             saved = json.loads((Path(run_dir) / 'manifest.json').read_text())['config']
-            if (
-                not resume_compatible(
-                    self._config, saved, allow_device_change=True, allow_batch_size_change=True
+            compat = resume_compatible(
+                self._config, saved, allow_device_change=True, allow_batch_size_change=True
+            )
+            if not compat or fingerprint(saved) != config_sha256:
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f' To warm-start a modified architecture from this run\'s weights, run: '
+                    f'hypergan train <new.toml> --init-from {run_dir}'
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ''
                 )
-                or fingerprint(saved) != config_sha256
-            ):
-                raise ValueError('Resume configuration differs from the run manifest')
+                raise ValueError('Resume configuration differs from the run manifest' + hint)
         if fingerprint(self._config) != identity['config_sha256']:
-            if (
-                not resume_compatible(
-                    self._config, identity['config'], allow_device_change=True, allow_batch_size_change=True
+            compat = resume_compatible(
+                self._config, identity['config'], allow_device_change=True, allow_batch_size_change=True
+            )
+            if not compat or fingerprint(identity['config']) != identity['config_sha256']:
+                diffs = getattr(compat, 'differences', ())
+                hint = (
+                    f' To warm-start a modified architecture from this run\'s weights, run: '
+                    f'hypergan train <new.toml> --init-from {run_dir}'
+                    if any(d == 'components' or d.startswith('components.') for d in diffs)
+                    else ''
                 )
-                or fingerprint(identity['config']) != identity['config_sha256']
-            ):
                 raise ValueError('Resume configuration differs from checkpoint; only an increased '
                                  'training.steps with unchanged constant learning rate (lr_floor=1), or enabling '
-                                 'pinned training-image skipping, or changing its pixel cache, is allowed')
+                                 'pinned training-image skipping, or changing its pixel cache, is allowed' + hint)
         apply_backend_policy(self._config)
         self._pin_threads()
         # Warns on stderr as it is detected; the controller also records them on
@@ -165,8 +192,10 @@ class SingleProcessExecution:
                 identity['runtime'],
                 current_runtime,
                 elastic_topology=is_cross_topology,
+                allow_dependency_change=allow_dependency_change,
                 **migration,
             )
+            or ()
         )
         self._open()
         contract, reasons = _recovery_contract(self._trainer)
@@ -177,7 +206,17 @@ class SingleProcessExecution:
             saved = identity['data_contract'] if isinstance(identity['data_contract'], dict) else {}
             raise ValueError('Resume data identity or state protocol differs from checkpoint'
                              + identity_change_hint(saved.get('identity'), contract['identity']))
-        validate_implementation(identity['implementation'], _implementation(self._trainer))
+        if allow_dependency_change:
+            runtime_warnings.extend(
+                validate_implementation(
+                    identity['implementation'],
+                    _implementation(self._trainer),
+                    allow_dependency_change=True,
+                )
+                or ()
+            )
+        else:
+            validate_implementation(identity['implementation'], _implementation(self._trainer))
         self._ready = False
         if is_cross_topology:
             self._last_batch = restore_trainer_cross_topology(self._trainer, state, rank=0, world_size=1)
@@ -201,10 +240,10 @@ class SingleProcessExecution:
     def update(self):
         self._boundary()
         self._ready = False
-        row, self._last_batch = self._trainer.update()
+        row, self._last_batch = self._flops.update(self._trainer)
         validate_update_scalars(row, len(self._config["objectives"]))
         self._ready = True
-        return CompletedUpdate(step=self._trainer.step, metrics=row)
+        return CompletedUpdate(step=self._trainer.step, metrics=row, estimated_flops=self._flops.per_update)
 
     def checkpoint(self, run_dir, metadata):
         self._boundary()

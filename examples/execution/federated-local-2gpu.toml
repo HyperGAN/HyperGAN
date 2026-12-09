@@ -1,0 +1,23 @@
+# Local 2-GPU asynchronous federated training over real loopback TCP.
+# Spawns two isolated OS processes (GPU 0 Master, GPU 1 Worker) mirroring
+# multi-machine training rather than running a single synchronous NCCL group.
+schema_version = 1
+
+[execution]
+name = "cuda-replicated-nccl"
+world_size = 2
+accumulation_steps = 1
+
+[preflight]
+timeout = 60
+collective_timeout = 15
+
+[federated]
+role = "local"
+islands = ["0", "1"]
+warmup_steps = 200
+sync_every_steps = 100
+stagger_offset = 25
+cooldown_steps = 100
+merge_rule = "delta_sgd"
+sync_optimizer_state = "merge"

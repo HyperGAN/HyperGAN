@@ -401,6 +401,12 @@ class CLIProgress:
             is_best = event.get('best', False)
             best_tag = " (new best!)" if is_best else ""
             self.output.stderr.write(f"[EVAL] step {step_str}: {metric_id} = {val_str}{best_tag}\n")
+        elif event.get('event') == 'start':
+            init_transfer = event.get('init_transfer')
+            if isinstance(init_transfer, dict):
+                from .weight_transfer import format_init_transfer_summary
+                self.output.stderr.write(format_init_transfer_summary(init_transfer) + '\n')
+            self.output.stderr.write(f"start at step {event.get('step', '?')}\n")
         else:
             message = event.get('error') or event.get('reason') or event.get('stop_reason')
             self.output.stderr.write(f"{event.get('event', 'status')} at step {event.get('step', '?')}" +

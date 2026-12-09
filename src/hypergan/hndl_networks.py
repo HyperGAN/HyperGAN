@@ -29,7 +29,7 @@ def _resolve_runtime_parameters(parameters):
 class _AutocastAwareCheck:
     """Allow PyTorch autocast floating-point dtype promotions during HNDL validation.
 
-    ``hndl 0.13.0`` validates every node port against ``self._runtime_dtype``
+    ``hndl`` (0.13.0–0.16.0) validates every node port against ``self._runtime_dtype``
     (FP32 master weights) on the first call for an autocast signature, which
     rejects BF16/FP16 activations legally produced under ``torch.autocast``.
     When autocast is disabled, behavior is delegated unchanged; when autocast is

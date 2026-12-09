@@ -258,7 +258,10 @@ def test_tail_checkpoint_persists_in_private_cache_and_revalidates_on_reopen(tmp
         try:
             tr1, pr1 = await wait_caught_up(svc1)
             assert tr1.sequence == 11 and pr1.sequence == 11
-            await asyncio.sleep(0.05)
+            for _ in range(500):
+                if len(list(cache_dir.rglob("_tail/*.json"))) == 2:
+                    break
+                await asyncio.sleep(0.01)
         finally:
             await svc1.close()
 

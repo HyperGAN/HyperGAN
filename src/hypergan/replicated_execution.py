@@ -13,10 +13,13 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import queue
+import shutil
 import tempfile
 import time
+import uuid
 import warnings
 
 from .bounded_observer import AsyncBoundedObserver, BoundedObserver, _create_callback
@@ -29,6 +32,24 @@ from .execution_profiles import experimental_features, load_execution_profile, v
 from .run_controller import ArtifactResult, CompletedUpdate, ExecutionInfo, FatalExecutionError, ObserverError, PreviewResult, Restored
 
 MAX_SAMPLE_COUNT = 1024
+_FED_SHM_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+
+def _select_shm_fed_ipc_dir(candidate: Path) -> Path | None:
+    shm_root = Path('/dev/shm')
+    try:
+        if not shm_root.is_dir() or shm_root.is_symlink():
+            return None
+        if not os.access(shm_root, os.W_OK | os.X_OK):
+            return None
+        if shutil.disk_usage(shm_root).free < _FED_SHM_MIN_FREE_BYTES:
+            return None
+        candidate.mkdir(mode=0o700, parents=False, exist_ok=True)
+        if candidate.is_symlink() or not candidate.is_dir():
+            return None
+        return candidate.resolve()
+    except OSError:
+        return None
 
 
 def _deliver_replicated_callback(state, operation, payload):
@@ -202,11 +223,11 @@ def _policy(profile, values):
 
 
 class ReplicatedExecutionFactory:
-    def __init__(self, profile, *, service_policy=None):
-        self.profile, self.service_policy = profile, service_policy
+    def __init__(self, profile, *, service_policy=None, init_spec=None):
+        self.profile, self.service_policy, self.init_spec = profile, service_policy, init_spec
 
     def __call__(self, config):
-        return ReplicatedExecution(config, self.profile, service_policy=self.service_policy)
+        return ReplicatedExecution(config, self.profile, service_policy=self.service_policy, init_spec=self.init_spec)
 
 
 class ReplicatedExecution:
@@ -219,8 +240,9 @@ class ReplicatedExecution:
         return {'runtime': {'device': 'cuda' if cuda else 'cpu', 'backend': 'nccl' if cuda else 'gloo', 'runtime_checked': False},
                 'source': {'runtime_checked': False}}
 
-    def __init__(self, config, profile, *, service_policy=None):
+    def __init__(self, config, profile, *, service_policy=None, init_spec=None):
         self.config = config
+        self.init_spec = dict(init_spec) if init_spec is not None else None
         if config['sampling']['count'] > MAX_SAMPLE_COUNT:
             raise ValueError(f'Replicated final inference sample count exceeds {MAX_SAMPLE_COUNT}; no samples were truncated')
         self.profile = _profile(profile, config)
@@ -231,6 +253,7 @@ class ReplicatedExecution:
         self.observer = None
         self._observation_stop_requested = None
         self._previews = None
+        self._fed_ipc_dir = None
 
     def configure_attempt(self, context, *, preview_every, on_event):
         if self.context is not None:
@@ -246,10 +269,18 @@ class ReplicatedExecution:
             if isinstance(self.observer, AsyncBoundedObserver):
                 self.observer.start()
         self.context = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(context).items()}
+        self.context['fed_ipc_dir'] = str(Path('/dev/shm') / f'hypergan-fed-ipc-{os.getpid()}-{uuid.uuid4().hex[:10]}')
         return {'execution': self.profile['execution'], 'service_policy': self.policy}
+
+    def _cleanup_fed_ipc_dir(self):
+        ipc_dir = self._fed_ipc_dir
+        self._fed_ipc_dir = None
+        if ipc_dir is not None:
+            shutil.rmtree(ipc_dir, ignore_errors=True)
 
     def _fail(self, error):
         self._poisoned = True
+        self._cleanup_fed_ipc_dir()
         if self.service is not None:
             self.service._abort_preserving(error)
         if isinstance(error, (KeyboardInterrupt, SystemExit, FatalExecutionError)):
@@ -325,10 +356,44 @@ class ReplicatedExecution:
     def start(self):
         self._open()
         info = self.information
+        init_receipt = None
+        if self.init_spec is not None:
+            attempt_dir = Path(self.context['attempt_dir']).resolve()
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.init-transfer-', dir=attempt_dir) as tmp:
+                receipt_path = Path(tmp) / 'receipt.json'
+                payload = {
+                    'checkpoint_path': self.init_spec['checkpoint_path'],
+                    'optimizer_mode': self.init_spec['optimizer_mode'],
+                    'ema_mode': self.init_spec['ema_mode'],
+                    'min_similarity': self.init_spec.get('min_similarity', 0.45),
+                    'strict_ambiguous': bool(self.init_spec.get('strict_ambiguous', False)),
+                    'receipt_path': str(receipt_path),
+                }
+                results = self._results(self._command('init-transfer', payload), expected_step=0)
+                try:
+                    shared_sha = results[0].get('shared_sha256')
+                    receipt_sha = results[0].get('receipt_sha256')
+                    if not isinstance(shared_sha, str) or not isinstance(receipt_sha, str):
+                        raise ValueError('Invalid init-transfer result digests from workers')
+                    if any(
+                        item.get('shared_sha256') != shared_sha or item.get('receipt_sha256') != receipt_sha
+                        for item in results
+                    ):
+                        raise ValueError('Ranks disagree on shared state or receipt after --init-from weight transfer')
+                    self.service.assert_healthy()
+                    if not receipt_path.is_file():
+                        raise ValueError('Rank 0 did not write init-transfer receipt')
+                    init_receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+                    if hashlib.sha256(_encoded(init_receipt)).hexdigest() != receipt_sha:
+                        raise ValueError('Init-transfer receipt digest mismatch')
+                except BaseException as error:
+                    self._fail(error)
         return ExecutionInfo(step=self.step, data_identity=info['data_identity'],
-            recovery_reasons=info['recovery_reasons'], checkpoint_metadata={}, environment=info['environment'])
+            recovery_reasons=info['recovery_reasons'], checkpoint_metadata={}, environment=info['environment'],
+            init_transfer=init_receipt)
 
-    def restore(self, run_dir, checkpoint, run_id, config_sha256):
+    def restore(self, run_dir, checkpoint, run_id, config_sha256, *, allow_dependency_change=False):
         if str(Path(run_dir).resolve()) != self.context['run_dir'] or run_id != self.context['run_id']:
             raise ValueError('Restore run differs from the configured attempt')
         if fingerprint(self.config) != config_sha256:
@@ -344,7 +409,10 @@ class ReplicatedExecution:
         self._open()
         if self.information['recovery_reasons']:
             raise ValueError('Recovery unsupported: ' + '; '.join(self.information['recovery_reasons']))
-        results = self._results(self._command('restore', {'checkpoint': str(checkpoint) if checkpoint is not None else None}))
+        restore_payload = {'checkpoint': str(checkpoint) if checkpoint is not None else None}
+        if allow_dependency_change:
+            restore_payload['allow_dependency_change'] = True
+        results = self._results(self._command('restore', restore_payload))
         try:
             if any(_encoded(item) != _encoded(results[0]) for item in results):
                 raise ValueError('Ranks disagree on restored checkpoint')
@@ -376,7 +444,7 @@ class ReplicatedExecution:
             validate_update_scalars(metrics, len(self.config['objectives']))
             self.step += 1
             self._inference_available = results[0]['inference_available']
-            return CompletedUpdate(step=self.step, metrics=metrics)
+            return CompletedUpdate(step=self.step, metrics=metrics, estimated_flops=results[0].get('estimated_flops'))
         except BaseException as error:
             self._fail(error)
 
@@ -408,6 +476,155 @@ class ReplicatedExecution:
             self.service.assert_healthy()
             return self.authority.commit(receipt, expected_command_sequence=sequence,
                                          expected_event_boundary=metadata.get('event_boundary'))
+        except BaseException as error:
+            self._fail(error)
+
+    def _fed_attempt_dir(self):
+        if self.context is None:
+            raise ValueError('Configure an immutable attempt before running federated operations')
+        raw_ipc = self.context.get('fed_ipc_dir')
+        if isinstance(raw_ipc, str) and raw_ipc:
+            if self._fed_ipc_dir is not None and self._fed_ipc_dir.is_dir() and not self._fed_ipc_dir.is_symlink():
+                try:
+                    if shutil.disk_usage(self._fed_ipc_dir).free >= _FED_SHM_MIN_FREE_BYTES:
+                        return self._fed_ipc_dir
+                except OSError:
+                    pass
+            selected = _select_shm_fed_ipc_dir(Path(raw_ipc))
+            if selected is not None:
+                self._fed_ipc_dir = selected
+                return selected
+        attempt_dir = Path(self.context['attempt_dir']).resolve()
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        return attempt_dir
+
+    def fed_info(self):
+        """Query federated handshake digests, accounting stats, and state spec from rank 0."""
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-info-', dir=attempt_dir) as tmp:
+            spec_path = Path(tmp) / 'spec.json'
+            results = self._results(self._command('fed-info', {'spec_path': str(spec_path)}), expected_step=self.step)
+            try:
+                self.service.assert_healthy()
+                info = dict(results[0]['fed_info'])
+                spec_dict = json.loads(spec_path.read_text(encoding='utf-8')) if spec_path.is_file() else None
+                return info, spec_dict
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_extract(self, *, base_buffers=None, include_optimizer=True, include_ema=False):
+        """Extract strictly trainable state from rank 0 via zero-pickle attempt-local file."""
+        from .federated.island import read_payload_file, write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-extract-', dir=attempt_dir) as tmp:
+            out_path = Path(tmp) / 'state.hgfd'
+            payload = {
+                'path': str(out_path),
+                'include_optimizer': bool(include_optimizer),
+                'include_ema': bool(include_ema),
+                'base_buffers_path': None,
+            }
+            if base_buffers is not None:
+                bb_path = Path(tmp) / 'base_buffers.hgfd'
+                write_payload_file(bb_path, base_buffers)
+                payload['base_buffers_path'] = str(bb_path)
+            results = self._results(self._command('fed-extract', payload), expected_step=self.step)
+            try:
+                self.service.assert_healthy()
+                if results[0].get('path') != str(out_path) or not out_path.is_file():
+                    raise ValueError('Replicated federated extract did not produce expected payload file')
+                return read_payload_file(out_path)
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_apply(
+        self,
+        state_wire_dict,
+        *,
+        sync_step=None,
+        sync_optimizer_mode='merge',
+        apply_ema=False,
+        ema_update_decay=None,
+    ):
+        """Apply a TrainableState wire dict on rank 0 and broadcast bit-identically across island ranks."""
+        from .federated.island import write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        expected_step = int(sync_step) if sync_step is not None else self.step
+        with tempfile.TemporaryDirectory(prefix='.fed-apply-', dir=attempt_dir) as tmp:
+            in_path = Path(tmp) / 'state.hgfd'
+            write_payload_file(in_path, state_wire_dict)
+            results = self._results(
+                self._command('fed-apply', {
+                    'path': str(in_path),
+                    'sync_step': None if sync_step is None else int(sync_step),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                    'ema_update_decay': None if ema_update_decay is None else float(ema_update_decay),
+                }),
+                expected_step=expected_step,
+            )
+            try:
+                self.service.assert_healthy()
+                self.step = int(results[0]['step'])
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_reverse_apply(
+        self,
+        master_wire_dict,
+        snap_params,
+        *,
+        snap_buffers=None,
+        alpha=1.0,
+        sync_step=None,
+        sync_optimizer_mode='local',
+        apply_ema=True,
+    ):
+        """Compute GPU-direct reverse-merge on rank 0 and broadcast bit-identically across island ranks."""
+        from .federated.island import write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        expected_step = int(sync_step) if sync_step is not None else self.step
+        with tempfile.TemporaryDirectory(prefix='.fed-reverse-apply-', dir=attempt_dir) as tmp:
+            in_path = Path(tmp) / 'reverse_apply.hgfd'
+            write_payload_file(
+                in_path,
+                {
+                    'master': master_wire_dict,
+                    'snap_params': dict(snap_params),
+                    'snap_buffers': {} if snap_buffers is None else dict(snap_buffers),
+                    'alpha': float(alpha),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                },
+            )
+            results = self._results(
+                self._command('fed-reverse-apply', {
+                    'path': str(in_path),
+                    'alpha': float(alpha),
+                    'sync_step': None if sync_step is None else int(sync_step),
+                    'sync_optimizer_mode': str(sync_optimizer_mode),
+                    'apply_ema': bool(apply_ema),
+                }),
+                expected_step=expected_step,
+            )
+            try:
+                self.service.assert_healthy()
+                self.step = int(results[0]['step'])
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_seed(self, worker_id, *, stream_epoch=0):
+        """Deterministically seed all island ranks for federated ``worker_id``."""
+        if type(worker_id) is not int or worker_id < 0:
+            raise ValueError(f'worker_id must be a non-negative integer, got {worker_id!r}')
+        if type(stream_epoch) is not int or stream_epoch < 0:
+            raise ValueError(f'stream_epoch must be a non-negative integer, got {stream_epoch!r}')
+        self._results(
+            self._command('fed-seed', {'worker_id': int(worker_id), 'stream_epoch': int(stream_epoch)}),
+            expected_step=self.step,
+        )
+        try:
+            self.service.assert_healthy()
         except BaseException as error:
             self._fail(error)
 
@@ -626,14 +843,15 @@ class ReplicatedExecution:
                 else:
                     self.service.close()
         finally:
+            self._cleanup_fed_ipc_dir()
             if self.authority is not None:
                 self.authority.close()
 
 
 def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
               checkpoint_every=1000, max_seconds=None, stop_after_steps=None,
-              on_event=None, preview_every=0, preview_keep=None, preview_keep_source=None,
-              preview_name=None):
+              on_event=None, preview_every='auto', preview_keep=None, preview_keep_source=None,
+              preview_name=None, init_spec=None):
     """Internal shared-controller training; numerical imports remain in workers."""
     config = _normalize_runner_config(config_path)
     resolved_profile = _resolve_profile(profile, config)
@@ -648,7 +866,8 @@ def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
         preview_every=preview_every, preview_keep=preview_keep,
         preview_keep_source=preview_keep_source,
         preview_name=sample_name(preview_name),
-        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy))
+        init_spec=init_spec,
+        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy, init_spec=init_spec))
 
 
 def run_follower(config, run_dir, steps=None, *, profile, service_policy=None,
@@ -690,7 +909,8 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
                checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                on_event=None, preview_every=None, preview_keep=None, preview_keep_source=None,
                preview_name=None, steps=None, require_same_config=False,
-               allow_device_change=False, allow_batch_size_change=False):
+               allow_device_change=False, allow_batch_size_change=False,
+               allow_dependency_change=False):
     """Internal replicated resume supporting fixed-topology and elastic cross-topology migration."""
     manifest = json.loads((Path(run_dir) / 'manifest.json').read_text()) if (Path(run_dir) / 'manifest.json').exists() else {}
     if profile is None:
@@ -712,4 +932,5 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
         preview_keep_source=preview_keep_source, preview_name=preview_name,
         steps=steps, require_same_config=require_same_config,
         allow_device_change=allow_device_change, allow_batch_size_change=allow_batch_size_change,
+        allow_dependency_change=allow_dependency_change,
         execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy))

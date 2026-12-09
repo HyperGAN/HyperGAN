@@ -182,17 +182,18 @@ def _index(run):
 def test_observation_preserves_full_state_and_resume_preview_identity(tmp_path):
     driver, config = _setup(tmp_path)
     _run(driver, config, tmp_path / 'plain', tmp_path / 'plain-pids', 'plain')
+    assert [row['step'] for row in _index(tmp_path / 'plain')] == [0]
     full = _run(driver, config, tmp_path / 'observed', tmp_path / 'observed-pids', 'observed')
     assert not full['observation_errors']
     assert full['progress_observation']['accepted'] == full['progress_observation']['completed']
     assert not full['progress_observation']['pending']
     events = [json.loads(line) for line in (tmp_path/'observed/events.jsonl').read_text().splitlines()]
     assert [row['delivery'] for row in events if row['event']=='observer_status'] == [full['progress_observation']]
-    assert all(1 <= row['step'] <= 4 for row in _index(tmp_path / 'observed'))
+    assert all(0 <= row['step'] <= 4 for row in _index(tmp_path / 'observed'))
     _equal_runs(tmp_path / 'plain', tmp_path / 'observed')
     stopped = _run(driver, config, tmp_path / 'split', tmp_path / 'stop-pids', 'split')
     prior = _index(tmp_path / 'split')
-    assert prior and all(1 <= row['step'] <= 2 for row in prior)
+    assert prior and all(0 <= row['step'] <= 2 for row in prior)
     first_sequence = max(row['identity']['sample_sequence'] for row in prior)
     old_final = _base._artifacts(stopped)
     resumed = _run(driver, config, tmp_path / 'split', tmp_path / 'resume-pids', 'resume')

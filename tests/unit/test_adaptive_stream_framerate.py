@@ -17,6 +17,7 @@ from hypergan.stream_cadence import (
     MAX_BATCH_BYTES,
     AdaptiveMetricCadence,
     AdaptiveStreamPacer,
+    PreviewCadence,
     build_frame_batch,
     resolve_metric_cadence_mode,
 )
@@ -33,6 +34,13 @@ class FakeClock:
     def advance(self, dt: float) -> float:
         self.now += float(dt)
         return self.now
+
+
+def test_auto_previews_follow_measured_training_time_across_speed_changes():
+    cadence = PreviewCadence('auto')
+    durations = [0.125] * 80 + [1.0] * 10 + [8.0] * 2
+    samples = [step for step, seconds in enumerate(durations, 1) if cadence.due(step, seconds)]
+    assert samples == [40, 80, 85, 90, 91, 92]
 
 
 def test_adaptive_metric_cadence_fast_burst_throttles_to_target_fps():

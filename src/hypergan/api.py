@@ -272,6 +272,7 @@ class RunHandle:
         self._thread = thread
         self._run = run
         self._exc: Exception | None = None
+        self._result: Any = None
 
     @property
     def run(self) -> Run:
@@ -296,6 +297,9 @@ class RunHandle:
                 raise TimeoutError(f"Training did not complete within {timeout}s")
         if self._exc is not None:
             raise self._exc
+        if not (self.run_dir / "manifest.json").is_file() and isinstance(self._result, dict):
+            self._run = Run(self.run_dir, self._result)
+            return self._run
         self._run = open_run(self.run_dir)
         return self._run
 
@@ -1139,6 +1143,9 @@ def _default_run_dir(model_obj, name=None):
 
 def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service_policy=None,
             devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
+            federated=None,
+            init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint',
+            init_strict_ambiguous=False,
             checkpoint_every=None, max_seconds=None, stop_after_steps=None,
             preview_every=None, previews=None, preview_keep=None, preview_keep_source=None,
             preview_name=None, **extra):
@@ -1169,7 +1176,10 @@ def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service
         return _prepare_train(lowered, target, steps=steps, profile=profile,
                               service_policy=service_policy, devices=devices, device=device,
                               nodes=nodes, node_rank=node_rank, rendezvous=rendezvous,
-                              strategy=strategy, sync_every=sync_every,
+                              strategy=strategy, sync_every=sync_every, federated=federated,
+                              init_from=init_from, init_checkpoint=init_checkpoint,
+                              init_optimizers=init_optimizers, init_ema=init_ema,
+                              init_strict_ambiguous=init_strict_ambiguous,
                               checkpoint_every=checkpoint_every,
                               max_seconds=max_seconds, stop_after_steps=stop_after_steps,
                               preview_every=pe, preview_keep=preview_keep,
@@ -1306,7 +1316,7 @@ def _load_stored_run_model(run_path: Path):
 def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
                    profile=None, service_policy=None, devices=None, device=None,
                    nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-                   checkpoint_every=None, max_seconds=None, stop_after_steps=None,
+                   federated=None, checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                    preview_every=None, previews=None, preview_keep=None, preview_keep_source=None,
                    preview_name=None, sets=None, overrides=None, **extra):
     """Validate and prepare a run resumption, returning a PreparedExecution."""
@@ -1355,9 +1365,10 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
     return _prepare_resume(run_path, checkpoint=checkpoint, config_path=config_path, steps=steps,
                            _allow_device_change=allow_device_change,
                            _allow_batch_size_change=allow_batch_size_change,
+                           allow_dependency_change=bool(extra.pop('allow_dependency_change', False)),
                            profile=profile, service_policy=service_policy, devices=devices, device=device,
                            nodes=nodes, node_rank=node_rank, rendezvous=rendezvous,
-                           strategy=strategy, sync_every=sync_every,
+                           strategy=strategy, sync_every=sync_every, federated=federated,
                            checkpoint_every=checkpoint_every, max_seconds=max_seconds,
                            stop_after_steps=stop_after_steps, preview_every=pe,
                            preview_keep=preview_keep, preview_keep_source=preview_keep_source,
@@ -1366,6 +1377,8 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
 
 def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
           profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
+          federated=None,
+          init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
           on_event=None, **controls) -> Run:
     """Train (or continue, if ``run_dir`` exists) and return the ``Run``.
 
@@ -1376,24 +1389,38 @@ def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_
     pe = preview_every if preview_every is not None else previews
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
+                   federated=federated,
+                   init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
+                   init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
                    checkpoint_every=checkpoint_every, preview_every=pe, **controls)
-    prep.run(on_event=on_event)
+    result = prep.run(on_event=on_event)
+    if (
+        getattr(prep, "federated", None) is not None
+        and not (prep.run_dir / "manifest.json").is_file()
+        and isinstance(result, dict)
+    ):
+        return Run(prep.run_dir, result)
     return open_run(prep.run_dir)
 
 
 def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
            profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
+           federated=None,
+           init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
            on_event=None, **controls) -> RunHandle:
     """Launch a training run asynchronously in a background thread and return a RunHandle."""
     pe = preview_every if preview_every is not None else previews
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
+                   federated=federated,
+                   init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
+                   init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
                    checkpoint_every=checkpoint_every, preview_every=pe, **controls)
     handle = RunHandle(run_dir=prep.run_dir, thread=None)
 
     def _worker():
         try:
-            prep.run(on_event=on_event)
+            handle._result = prep.run(on_event=on_event)
         except Exception as exc:
             handle._exc = exc
 
@@ -1404,11 +1431,18 @@ def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview
     return handle
 
 
-def resume(run, model=None, *, steps=None, devices=None, device=None, on_event=None, **controls) -> Run:
+def resume(run, model=None, *, steps=None, devices=None, device=None, federated=None, on_event=None, **controls) -> Run:
     """Continue a run from its latest checkpoint (optionally with changed observation settings)."""
     run = _run(run)
-    prep = prepare_resume(run.path, model=model, steps=steps, devices=devices, device=device, **controls)
-    prep.run(on_event=on_event)
+    prep = prepare_resume(run.path, model=model, steps=steps, devices=devices, device=device,
+                          federated=federated, **controls)
+    result = prep.run(on_event=on_event)
+    if (
+        getattr(prep, "federated", None) is not None
+        and not (run.path / "manifest.json").is_file()
+        and isinstance(result, dict)
+    ):
+        return Run(run.path, result)
     return open_run(run.path)
 
 
@@ -2941,7 +2975,7 @@ def schema(section=None):
 
 
 def operators(query=None):
-    """Return catalog of all 85 HNDL operators, optionally filtered by search query."""
+    """Return catalog of all 89 HNDL operators, optionally filtered by search query."""
     from .ops_info import get_operators
     return get_operators(query)
 

@@ -1,5 +1,6 @@
 """Two ParticleGAN critics with one learned MoG and one joint generator update."""
 import json
+import contextlib
 from unittest.mock import patch
 
 import pytest
@@ -80,8 +81,15 @@ def test_independent_critic_updates_and_joint_generator_objective(model):
                 return value
             return generator_loss
 
+        protected_bw_fn = getattr(trainer.opt_g, 'backward_with_protected', None)
+        protected_ctx = (
+            patch.object(trainer.opt_g, 'backward_with_protected', wraps=protected_bw_fn)
+            if callable(protected_bw_fn)
+            else contextlib.nullcontext(None)
+        )
         with (patch('particlegan.optim.constraint_geometry.constraint_geometry_backward',
                     wraps=constraint_geometry_backward) as backward,
+              protected_ctx as protected_backward,
               patch.object(dx.gan, 'g_loss', watch(dx.gan.g_loss)),
               patch.object(dm.gan, 'g_loss', watch(dm.gan.g_loss)),
               patch.object(opt_x, 'step', wraps=opt_x.step) as step_x,
@@ -92,7 +100,7 @@ def test_independent_critic_updates_and_joint_generator_objective(model):
             prior_before = trainer.prior.z.detach().clone()
             row, _ = trainer.update()
         assert step_x.call_count == step_m.call_count == step_g.call_count == reg.call_count == draw.call_count == 1
-        assert backward.call_count == 1
+        assert backward.call_count + (protected_backward.call_count if protected_backward is not None else 0) == 1
         assert len(mask_draws) == 1
         assert torch.equal(mask_draws[0], data_draws[0])
         assert not torch.equal(trainer.prior.z, prior_before)

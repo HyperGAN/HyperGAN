@@ -32,11 +32,11 @@ if modal.is_local():
     WHEEL_SHA256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
     PARTICLEGAN_SOURCE = os.environ.get(
         'PARTICLEGAN_SOURCE',
-        'particlegan>=0.16.0,<0.17',
+        'particlegan>=0.17.0,<0.18',
     )
     image = (modal.Image.debian_slim(python_version='3.12')
              .apt_install('git')
-             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.12.0,<1',
+             .pip_install('torch==2.14.0', 'numpy>=1.26,<3', 'hndl>=0.16.0,<1',
                           PARTICLEGAN_SOURCE, 'foldlitedb>=0.5.2,<0.6')
              .add_local_file(wheel, remote_path=f'/opt/wheels/{wheel.name}', copy=True)
              .run_commands(f'python -m pip install --no-deps /opt/wheels/{wheel.name}')

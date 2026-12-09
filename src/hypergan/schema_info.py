@@ -1,6 +1,27 @@
 """Schema introspection for hypergan-model/1 specification."""
 from typing import Any, Dict, Optional
 
+from .federated.config import (
+    DEFAULT_LOCAL_BIND,
+    DEFAULT_MASTER_BIND,
+    DEFAULT_TOKEN_ENV,
+    EMA_MODES,
+    MERGE_RULES,
+    OPT_SYNC_MODES,
+    QUORUM_AGGREGATORS,
+    ROLES,
+    STALENESS_MODES,
+    STEP_SCALE_MODES,
+    STOP_ON_MODES,
+    TLS_MODES,
+    TRANSPORTS,
+    WIRE_COMPRESSIONS,
+    WIRE_DTYPES,
+    FederatedConfig,
+)
+
+_FED_DEFAULTS = FederatedConfig()
+
 
 MODEL_SCHEMA: Dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28,7 +49,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
         "defaults": {
             "type": "string",
             "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
-            "choices": ["particlegan", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
+            "choices": ["particlegan", "particlegan:unified_v19", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
             "default": "hypergan",
         },
         "extends": {
@@ -416,9 +437,10 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer",
-                    "description": "Default step interval between preview grid renders (0 disables).",
-                    "default": 0,
+                    "type": ["integer", "string"],
+                    "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
+                    "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
+                    "default": "auto",
                 },
                 "progress_every": {
                     "type": "integer",
@@ -506,9 +528,10 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "default": 1000,
                 },
                 "preview_every": {
-                    "type": "integer",
-                    "description": "Step interval between preview PNG image tile generations.",
-                    "default": 0,
+                    "type": ["integer", "string"],
+                    "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
+                    "description": "After step 0, sample about every 5 seconds of training (auto), every N updates, or only on demand (0).",
+                    "default": "auto",
                 },
                 "progress_every": {
                     "type": "integer",
@@ -564,6 +587,341 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "number",
                     "description": "Outer Nesterov momentum factor in [0.0, 1.0).",
                     "default": 0.0,
+                },
+            },
+        },
+        "federated": {
+            "type": "object",
+            "description": "Hierarchical asynchronous federated training topology, outer-merge rule, staleness damping, and wire transport settings.",
+            "fields": {
+                "role": {
+                    "type": "string",
+                    "description": "Node role in the federated topology: 'master' parameter server, 'worker' island connecting to a master, or 'local' single-host multi-island launcher.",
+                    "choices": list(ROLES),
+                    "default": _FED_DEFAULTS.role,
+                },
+                "bind": {
+                    "type": "string",
+                    "description": f"Host:port listen address for master or local orchestrator (defaults to '{DEFAULT_MASTER_BIND}' for role='master' and '{DEFAULT_LOCAL_BIND}' for role='local'; unused for worker).",
+                },
+                "master": {
+                    "type": "string",
+                    "description": "Master TCP/TLS/QUIC endpoint URI ('tcp://<host>:<port>', 'tls://<host>:<port>[?pin=sha256:<64hex>]', or 'quic://<host>:<port>[?pin=sha256:<64hex>]', port 1-65535). Required when role='worker'.",
+                },
+                "token": {
+                    "type": "string",
+                    "description": f"Optional shared authentication token for master/worker handshake; falls back to the {DEFAULT_TOKEN_ENV} environment variable when omitted.",
+                },
+                "islands": {
+                    "type": ["array", "string"],
+                    "description": "Local multi-island device grouping for role='local' (at least 2 islands), e.g. ['0', '1'], ['0,1', '2,3'], ['cpu', 'cpu'], or ';'-separated string '0,1;2,3'.",
+                    "default": [],
+                },
+                "node_id": {
+                    "type": "integer",
+                    "description": "Optional explicit positive integer worker identifier (assigned automatically by the master when omitted).",
+                },
+                "warmup_steps": {
+                    "type": "integer",
+                    "description": "Number of initial master-only training steps (>= 0) executed before publishing active state so worker islands begin syncing.",
+                    "default": _FED_DEFAULTS.warmup_steps,
+                },
+                "sync_every_steps": {
+                    "type": "integer",
+                    "description": "Number of local training steps each island executes between federated parameter synchronizations (>= 1).",
+                    "default": _FED_DEFAULTS.sync_every_steps,
+                },
+                "stagger_offset": {
+                    "type": "integer",
+                    "description": "Optional per-worker step offset (>= 0) to stagger initial sync bursts across islands.",
+                    "default": _FED_DEFAULTS.stagger_offset,
+                },
+                "cooldown_steps": {
+                    "type": "integer",
+                    "description": "Number of final master-only refinement steps (>= 0) executed after federated merging completes.",
+                    "default": _FED_DEFAULTS.cooldown_steps,
+                },
+                "stop_on": {
+                    "type": "string",
+                    "description": "Global stopping criterion: 'effective_steps' (sum of synchronized island steps) or 'master_steps' (master merge/step counter).",
+                    "choices": list(STOP_ON_MODES),
+                    "default": _FED_DEFAULTS.stop_on,
+                },
+                "merge_rule": {
+                    "type": "string",
+                    "description": "Master outer-update merge rule applied to incoming island deltas or weights (custom rules may also be registered programmatically).",
+                    "choices": list(MERGE_RULES),
+                    "default": _FED_DEFAULTS.merge_rule,
+                },
+                "outer_lr": {
+                    "type": "number",
+                    "description": "Outer learning rate (> 0) scaling federated parameter deltas on the master.",
+                    "default": _FED_DEFAULTS.outer_lr,
+                },
+                "outer_momentum": {
+                    "type": "number",
+                    "description": "Outer momentum factor in [0.0, 1.0) for delayed_nesterov (default: 0.9) and quorum_diloco (default: 0.0 for GAN minimax saddle-point stability; set explicitly to enable Nesterov momentum).",
+                    "default": _FED_DEFAULTS.outer_momentum,
+                },
+                "mix_alpha": {
+                    "type": "number",
+                    "description": "Convex mixing coefficient in (0.0, 1.0] for weight_average merges.",
+                    "default": _FED_DEFAULTS.mix_alpha,
+                },
+                "staleness_decay": {
+                    "type": "string",
+                    "description": "Staleness weighting schedule for asynchronous updates based on master-version lag.",
+                    "choices": list(STALENESS_MODES),
+                    "default": _FED_DEFAULTS.staleness_decay,
+                },
+                "staleness_exponent": {
+                    "type": "number",
+                    "description": "Non-negative decay exponent (>= 0.0) used by polynomial staleness damping.",
+                    "default": _FED_DEFAULTS.staleness_exponent,
+                },
+                "staleness_hinge": {
+                    "type": "integer",
+                    "description": "Lag threshold in master versions (>= 0) before hinge staleness damping begins.",
+                    "default": _FED_DEFAULTS.staleness_hinge,
+                },
+                "quorum": {
+                    "type": "integer",
+                    "description": "Minimum number of worker updates (>= 1) accumulated before applying a quorum merge.",
+                    "default": _FED_DEFAULTS.quorum,
+                },
+                "quorum_grace_seconds": {
+                    "type": "number",
+                    "description": "Grace window in seconds (>= 0.0) to wait for straggling updates once quorum thresholds engage.",
+                    "default": _FED_DEFAULTS.quorum_grace_seconds,
+                },
+                "sync_optimizer_state": {
+                    "type": "string",
+                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v19/unified_v18 feedback controllers strictly Master-owned.",
+                    "choices": list(OPT_SYNC_MODES),
+                    "default": _FED_DEFAULTS.sync_optimizer_state,
+                },
+                "ema_mode": {
+                    "type": "string",
+                    "description": "How inference EMA generator weights are maintained ('master' updated centrally, or 'merge' averaged from islands).",
+                    "choices": list(EMA_MODES),
+                    "default": _FED_DEFAULTS.ema_mode,
+                },
+                "wire_dtype": {
+                    "type": "string",
+                    "description": "Tensor precision used when serializing parameter deltas, outbound snapshots, EMA weights, and multi-element (>= 64 elements) floating optimizer moments over the network (scalars, step counters, and positive/simplex vectors stay float32; master merges stay float32/float64).",
+                    "choices": list(WIRE_DTYPES),
+                    "default": _FED_DEFAULTS.wire_dtype,
+                },
+                "max_delta_norm": {
+                    "type": "number",
+                    "description": "Maximum global L2 norm for clipping incoming island parameter deltas (>= 0.0; 0.0 disables clipping).",
+                    "default": _FED_DEFAULTS.max_delta_norm,
+                },
+                "step_scale_deltas": {
+                    "type": "boolean",
+                    "description": "Whether to normalize incoming island deltas by local step counts relative to sync_every_steps.",
+                    "default": _FED_DEFAULTS.step_scale_deltas,
+                },
+                "connect_timeout": {
+                    "type": "number",
+                    "description": "TCP connection/handshake timeout in seconds (> 0.0).",
+                    "default": _FED_DEFAULTS.connect_timeout,
+                },
+                "sync_timeout": {
+                    "type": "number",
+                    "description": "RPC request/response timeout in seconds (> 0.0) for parameter synchronization.",
+                    "default": _FED_DEFAULTS.sync_timeout,
+                },
+                "max_payload_bytes": {
+                    "type": "integer",
+                    "description": "Maximum allowed serialized wire frame size in bytes (>= 1).",
+                    "default": _FED_DEFAULTS.max_payload_bytes,
+                },
+                "fail_on_worker_error": {
+                    "type": "boolean",
+                    "description": "Whether the master/local orchestrator immediately aborts the run when a worker island fails.",
+                    "default": _FED_DEFAULTS.fail_on_worker_error,
+                },
+                "heartbeat_interval": {
+                    "type": "number",
+                    "description": "Worker heartbeat cadence in seconds (> 0.0; must be strictly less than worker_lease_seconds).",
+                    "default": _FED_DEFAULTS.heartbeat_interval,
+                },
+                "worker_lease_seconds": {
+                    "type": "number",
+                    "description": "Master lease expiry window in seconds (> heartbeat_interval) before silent workers transition to dropped.",
+                    "default": _FED_DEFAULTS.worker_lease_seconds,
+                },
+                "reconnect_max_seconds": {
+                    "type": "number",
+                    "description": "Maximum total seconds (>= 0.0) a worker retries transient disconnects with jittered backoff before exiting (0 disables retries).",
+                    "default": _FED_DEFAULTS.reconnect_max_seconds,
+                },
+                "reconnect_max_backoff": {
+                    "type": "number",
+                    "description": "Per-attempt ceiling in seconds (> 0.0) for worker exponential reconnect backoff.",
+                    "default": _FED_DEFAULTS.reconnect_max_backoff,
+                },
+                "preemption_flush_timeout": {
+                    "type": "number",
+                    "description": "Maximum seconds (> 0.0) allowed for a worker's SIGTERM/spot-preemption partial-round final flush.",
+                    "default": _FED_DEFAULTS.preemption_flush_timeout,
+                },
+                "min_flush_steps": {
+                    "type": "integer",
+                    "description": "Minimum local steps (>= 1) completed mid-round before a preempted worker attempts a final partial-round flush.",
+                    "default": _FED_DEFAULTS.min_flush_steps,
+                },
+                "max_snapshot_lag": {
+                    "type": "integer",
+                    "description": "Maximum master-step lag (>= 0) tolerated before a newly joining worker triggers a fresh master snapshot refresh.",
+                    "default": _FED_DEFAULTS.max_snapshot_lag,
+                },
+                "max_connections": {
+                    "type": "integer",
+                    "description": "Maximum concurrent TCP/TLS worker connections (>= 1) served by the master coordinator.",
+                    "default": _FED_DEFAULTS.max_connections,
+                },
+                "max_concurrent_transfers": {
+                    "type": "integer",
+                    "description": "Maximum concurrent large outbound snapshot/state transfers (>= 1) serialized by the master coordinator to prevent uplink thundering-herd starvation.",
+                    "default": _FED_DEFAULTS.max_concurrent_transfers,
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional human-readable worker label shown in master logs and Swarm Observatory roster.",
+                },
+                "max_round_seconds": {
+                    "type": "number",
+                    "description": "Optional wall-clock cap in seconds (>= 0.0) per worker local round for heterogeneous GPUs (0.0 disables time capping).",
+                    "default": _FED_DEFAULTS.max_round_seconds,
+                },
+                "min_round_steps": {
+                    "type": "integer",
+                    "description": "Minimum local steps (>= 1) a worker completes before max_round_seconds can end a round early.",
+                    "default": _FED_DEFAULTS.min_round_steps,
+                },
+                "step_scale_mode": {
+                    "type": "string",
+                    "description": "Work-conserving delta scaling mode for partial/heterogeneous rounds ('auto', 'linear', 'sqrt', or 'none'). 'auto' selects 'sqrt' when max_round_seconds > 0 and 'linear' otherwise.",
+                    "choices": list(STEP_SCALE_MODES),
+                    "default": _FED_DEFAULTS.step_scale_mode,
+                },
+                "allow_heterogeneous_batch_size": {
+                    "type": "boolean",
+                    "description": "Whether workers with a different local batch size than master may join under 3-tier contracts.",
+                    "default": _FED_DEFAULTS.allow_heterogeneous_batch_size,
+                },
+                "allow_heterogeneous_precision": {
+                    "type": "boolean",
+                    "description": "Whether workers with a different training precision (e.g. float32 vs bf16_channels_last) may join under 3-tier contracts.",
+                    "default": _FED_DEFAULTS.allow_heterogeneous_precision,
+                },
+                "strict_config_parity": {
+                    "type": "boolean",
+                    "description": "Whether master enforces strict legacy config_sha256 parity instead of 3-tier heterogeneous model/data/frozen contracts.",
+                    "default": _FED_DEFAULTS.strict_config_parity,
+                },
+                "outlier_mad_sigma": {
+                    "type": "number",
+                    "description": "Per-component rolling log-MAD z-score threshold (>= 0.0) to hard-reject delta norm outliers (0.0 disables).",
+                    "default": _FED_DEFAULTS.outlier_mad_sigma,
+                },
+                "outlier_soft_sigma": {
+                    "type": "number",
+                    "description": "Per-component rolling log-MAD z-score threshold (>= 0.0) to soft-clip elevated delta norms (0.0 disables).",
+                    "default": _FED_DEFAULTS.outlier_soft_sigma,
+                },
+                "max_gp_spike_ratio": {
+                    "type": "number",
+                    "description": "Maximum allowed worker gp_mean / max(master_ema_gp, 1.0) ratio (>= 0.0) before pre-unpack rejection (with a 10x single-step gp_max catastrophic ceiling; falls back to gp_max when gp_mean is absent; 0.0 disables).",
+                    "default": _FED_DEFAULTS.max_gp_spike_ratio,
+                },
+                "worker_strike_limit": {
+                    "type": "integer",
+                    "description": "Consecutive rejection strike limit (>= 0) before master auto-quarantines a flaky/Byzantine worker (0 disables quarantine).",
+                    "default": _FED_DEFAULTS.worker_strike_limit,
+                },
+                "quorum_aggregator": {
+                    "type": "string",
+                    "description": "Batch aggregation rule for quorum_diloco ('mean' or 'trimmed_mean', which drops the highest-norm outlier when batch size >= 3).",
+                    "choices": list(QUORUM_AGGREGATORS),
+                    "default": _FED_DEFAULTS.quorum_aggregator,
+                },
+                "tls": {
+                    "type": "string",
+                    "description": "Coordinator TLS transport mode: 'off' (plain TCP), 'auto' (ephemeral self-signed cert + SHA-256 pin), or 'cert' (explicit PEM cert/key).",
+                    "choices": list(TLS_MODES),
+                    "default": _FED_DEFAULTS.tls,
+                },
+                "tls_cert": {
+                    "type": "string",
+                    "description": "Path to PEM TLS certificate file (required when tls='cert').",
+                },
+                "tls_key": {
+                    "type": "string",
+                    "description": "Path to PEM TLS private key file (required when tls='cert').",
+                },
+                "tls_pin": {
+                    "type": "string",
+                    "description": "Expected master TLS certificate DER SHA-256 pin ('sha256:<64hex>') verified in constant time by workers before sending auth tokens.",
+                },
+                "async_sync": {
+                    "type": "boolean",
+                    "description": "Enable zero-stall asynchronous sync overlap on workers: snapshots trainable state asynchronously and keeps stepping on GPU while syncing in the background, then reverse-merges overlap progress when the Master reply arrives.",
+                    "default": _FED_DEFAULTS.async_sync,
+                },
+                "reverse_merge_alpha": {
+                    "type": "number",
+                    "description": "Carry-over weight in [0.0, 1.0] for async overlap reverse-merge: theta_new = theta_master + alpha * (theta_cur - theta_snap). Set 1.0 for full carry-over or 0.0 to hard-reset to Master weights.",
+                    "default": _FED_DEFAULTS.reverse_merge_alpha,
+                },
+                "max_overlap_steps": {
+                    "type": "integer",
+                    "description": "Maximum local GPU training steps allowed while an async sync RPC is in flight (>= 0; 0 defaults to the round target steps, i.e. at most 1 round in flight).",
+                    "default": _FED_DEFAULTS.max_overlap_steps,
+                },
+                "quorum_cosine_min": {
+                    "type": "number",
+                    "description": "Minimum leave-one-out cosine similarity in [-1.0, 1.0] required by quorum_diloco trimmed_mean when K >= 3 to reject anti-aligned sign-flip Byzantine updates (<= -1.0 disables).",
+                    "default": _FED_DEFAULTS.quorum_cosine_min,
+                },
+                "quorum_min_trimmed": {
+                    "type": "integer",
+                    "description": "Minimum batch size (>= 1) required for full trimmed_mean protection; smaller grace-flushed batches apply unproven-worker trust capping and tighter MAD clipping.",
+                    "default": _FED_DEFAULTS.quorum_min_trimmed,
+                },
+                "quorum_grace_adaptive": {
+                    "type": "boolean",
+                    "description": "Dynamically scale quorum_grace_seconds from rolling median inter-arrival times of accepted syncs.",
+                    "default": _FED_DEFAULTS.quorum_grace_adaptive,
+                },
+                "delta_reply_ring_size": {
+                    "type": "integer",
+                    "description": "Number of recent weights-only Master state versions retained in memory for compact Master-to-Worker delta replies (>= 0; 0 disables delta replies).",
+                    "default": _FED_DEFAULTS.delta_reply_ring_size,
+                },
+                "wire_compression": {
+                    "type": "string",
+                    "description": "Lossless wire payload compression codec for federated RPC frames ('none', 'auto', 'zstd', or 'zlib').",
+                    "choices": list(WIRE_COMPRESSIONS),
+                    "default": _FED_DEFAULTS.wire_compression,
+                },
+                "transport": {
+                    "type": "string",
+                    "description": "Federated coordinator wire transport protocol: 'tcp' (default), 'quic' (UDP/QUIC with TLS 1.3), or 'dual' (TCP + QUIC listeners).",
+                    "choices": list(TRANSPORTS),
+                    "default": _FED_DEFAULTS.transport,
+                },
+                "quic_streams": {
+                    "type": "integer",
+                    "description": "Number of parallel QUIC data streams per transfer in [1, 16] when transport uses QUIC.",
+                    "default": _FED_DEFAULTS.quic_streams,
+                },
+                "quic_fallback": {
+                    "type": "boolean",
+                    "description": "Allow workers connecting via quic:// to fall back cleanly to tls:// TCP if UDP/QUIC is blocked by network firewalls.",
+                    "default": _FED_DEFAULTS.quic_fallback,
                 },
             },
         },

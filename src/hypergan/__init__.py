@@ -4,9 +4,10 @@ Training dependencies are loaded only when a training or sampling API is used.
 """
 from typing import TYPE_CHECKING
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 if TYPE_CHECKING:
+    from . import federated as federated
     from . import metrics as metrics
     from .api import (
         Audio as Audio,

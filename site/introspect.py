@@ -259,10 +259,11 @@ _CLI_GROUPS: list[tuple[str, str, str, list[str]]] = [
     (
         "training-lifecycle",
         "Training & Lifecycle",
-        "Launch, resume, checkpoint, tag, gracefully stop, and remove training runs.",
+        "Launch, resume, join federated swarms, checkpoint, tag, gracefully stop, and remove training runs.",
         [
             "train",
             "resume",
+            "join",
             "stop",
             "checkpoint",
             "checkpoints",

@@ -567,3 +567,126 @@ def test_bf16_detached_real_score_preserves_axiom_transport_capture():
 
     assert len(captured_32) == 4 and all(captured_32), f"missed 32x32 captures: {captured_32}"
     assert len(transport_32) == 2, f"expected 2 32x32 AxiomTransportLoss calls, got {len(transport_32)}"
+
+
+@pytest.mark.parametrize("preset", ["particlegan:unified_v17", "particlegan:unified_v18", "particlegan:unified_v19"])
+def test_unified_v17_bf16_attention_uses_exact_fwad_fp32_readout_and_scalar_geometries(preset):
+    """Verify HyperGAN wires unified_v17/v18/v19 scalar geometries, FP32 readout guard, ETC, Law 5, and exact fwAD on SpatialAttention."""
+    import importlib
+
+    suffix = preset.split(":", 1)[1]
+    try:
+        mod = importlib.import_module(f"particlegan._{suffix}")
+    except ImportError:
+        pytest.skip(f"ParticleGAN build does not expose {suffix}")
+
+    if not hasattr(mod, "collect_scalar_geometries"):
+        pytest.skip(f"ParticleGAN build does not expose collect_scalar_geometries / attention fwAD for {suffix}")
+
+    raw = {
+        "format": "hypergan-model/1",
+        "name": f"bf16-sagan-fwad-{suffix}-test",
+        "defaults": preset,
+        "data": {"factory": f"{__name__}:_SyntheticImages", "args": {"channels": 3, "size": 16}},
+        "prior": {"kind": "particles", "z_dim": 16, "num_particles": 64},
+        "networks": {
+            "generator": {
+                "role": "generator",
+                "inputs": {"z": "latent"},
+                "input_shape": ["B", 16],
+                "output_shape": ["B", 3, 16, 16],
+                "source": """
+h = linear(x, 512, name="g_fc")
+h = reshape(h, 32, 4, 4)
+b = conv(h, 32, kernel_size=3, padding=1, name="g_b")
+b = learned_scale(b, init_value=0.1, name="g_ls")
+h = add(h, b)
+h = upsample(h, 2, mode="nearest")
+h = spatial_attention(h, reduction=4, name="g_sa")
+h = upsample(h, 2, mode="nearest")
+h = conv(h, 3, kernel_size=3, padding=1, name="g_rgb")
+out = tanh(h)
+""",
+            },
+            "discriminator": {
+                "role": "critic",
+                "inputs": {"x": "candidate"},
+                "input_shape": ["B", 3, 16, 16],
+                "output_shape": ["B", 1],
+                "source": """
+h = conv(x, 32, kernel_size=3, stride=2, padding=1, name="d_c1")
+b = conv(h, 32, kernel_size=3, padding=1, name="d_b")
+b = learned_scale(b, init_value=0.1, name="d_ls")
+h = add(h, b)
+h = spatial_attention(h, reduction=4, name="d_sa")
+h = global_avg_pool(h)
+out = linear(h, 1, name="d_score")
+""",
+            },
+        },
+        "losses": [
+            {"type": "adversarial", "critic": "discriminator", "weight": 1.0, "penalty": 1.0},
+            {"type": "prior"},
+        ],
+        "train": {
+            "steps": 3,
+            "batch_size": 8,
+            "seed": 0,
+            "device": "cuda:0",
+            "precision": "bf16_channels_last",
+            "initialization": "constructor",
+        },
+    }
+    cfg = load_config(raw)
+    trainer = ReferenceTrainer(cfg)
+
+    # 1. Scalar geometries populated for BOTH generator and critic numel==1 multiplicative gains.
+    g_ls_gamma = trainer.graph.models["generator"].network.nodes.n_g_ls.gamma
+    d_ls_gamma = trainer.graph.models["discriminator"].network.nodes.n_d_ls.gamma
+    assert id(g_ls_gamma) in trainer.opt_g._scalar_geometries
+    assert id(d_ls_gamma) in trainer.opt_d._scalar_geometries
+
+    # 2. FP32 readout guard attached to scalar critic head.
+    d_score = trainer.graph.models["discriminator"].network.nodes.n_d_score
+    assert type(d_score.forward).__name__ == "_FP32ReadoutForward"
+
+    # 3. SpatialAttention critic trains via exact fwAD with zero secant fallback.
+    reg = trainer.penalty.regularizer
+    fwad_calls = 0
+    secant_calls = 0
+    orig_fwad = reg._eval_fwad_debiased_sq
+    orig_secant = reg._eval_secant_debiased_sq
+
+    def _spy_fwad(*args, **kwargs):
+        nonlocal fwad_calls
+        fwad_calls += 1
+        return orig_fwad(*args, **kwargs)
+
+    def _spy_secant(*args, **kwargs):
+        nonlocal secant_calls
+        secant_calls += 1
+        return orig_secant(*args, **kwargs)
+
+    reg._eval_fwad_debiased_sq = _spy_fwad
+    reg._eval_secant_debiased_sq = _spy_secant
+    bw_calls = 0
+    if suffix == "unified_v19":
+        orig_bw = trainer.opt_g.backward_with_protected
+
+        def _spy_bw(loss_gan, aux_loss=None):
+            nonlocal bw_calls
+            bw_calls += 1
+            return orig_bw(loss_gan, aux_loss)
+
+        trainer.opt_g.backward_with_protected = _spy_bw
+    phase_before = float(getattr(trainer.opt_d.record, "etc_phase", 0.0))
+    for _ in range(3):
+        row, _ = trainer.update()
+        assert all(math.isfinite(row[k]) for k in ("d_loss", "g_loss", "gradient_penalty"))
+    assert fwad_calls > 0 and secant_calls == 0
+    assert not getattr(reg, "_fwad_unsupported", set())
+    if suffix in ("unified_v18", "unified_v19"):
+        assert float(trainer.opt_d.record.etc_phase) != phase_before
+        assert trainer.opt_d.record._etc_active is False
+    if suffix == "unified_v19":
+        assert bw_calls == 3

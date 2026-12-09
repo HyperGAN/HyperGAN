@@ -21,7 +21,7 @@ import time
 import traceback
 
 
-MAX_FRAME_BYTES = 65536
+MAX_FRAME_BYTES = 256 * 1024
 # Experimental multi-node: follower nodes mirror node 0's command stream, which
 # global rank 0 publishes in the process group's TCP store before each command.
 FOLLOW_OPERATION = 'follow-node-0'

@@ -24,6 +24,7 @@ from .training import NOISE_SEED_OFFSET, ReferenceTrainer, ScoredCritic, noise_l
 from .objective_program import (
     _bound_scores,
     _clear_discrete_prior_step,
+    _generator_backward,
     _prepare_discrete_prior_step,
     _rhbi_generator_context,
     _rhbi_simplex_loss,
@@ -773,6 +774,14 @@ class ReplicatedTrainer(ReferenceTrainer):
     def _is_unified_v17_record(rec):
         return rec is not None and getattr(type(rec), '__module__', '').startswith('particlegan._unified_v17')
 
+    @staticmethod
+    def _is_unified_v18_record(rec):
+        return rec is not None and getattr(type(rec), '__module__', '').startswith('particlegan._unified_v18')
+
+    @staticmethod
+    def _is_unified_v19_record(rec):
+        return rec is not None and getattr(type(rec), '__module__', '').startswith('particlegan._unified_v19')
+
     @classmethod
     def _is_unified_v15_term(cls, term):
         gan = getattr(term, 'gan', None)
@@ -807,6 +816,28 @@ class ReplicatedTrainer(ReferenceTrainer):
         )
 
     @classmethod
+    def _is_unified_v18_term(cls, term):
+        gan = getattr(term, 'gan', None)
+        if gan is None:
+            return False
+        return (
+            cls._is_unified_v18_record(getattr(gan, 'record', None))
+            or getattr(type(gan), '__module__', '').startswith('particlegan._unified_v18')
+            or type(gan).__name__ == 'UnifiedV18GANLoss'
+        )
+
+    @classmethod
+    def _is_unified_v19_term(cls, term):
+        gan = getattr(term, 'gan', None)
+        if gan is None:
+            return False
+        return (
+            cls._is_unified_v19_record(getattr(gan, 'record', None))
+            or getattr(type(gan), '__module__', '').startswith('particlegan._unified_v19')
+            or type(gan).__name__ == 'UnifiedV19GANLoss'
+        )
+
+    @classmethod
     def _is_highres_image_term(cls, term, sample):
         if not (isinstance(sample, torch.Tensor) and sample.ndim >= 2 and sample.shape[0] > 0 and len(term.routes) == 1):
             return False
@@ -815,6 +846,8 @@ class ReplicatedTrainer(ReferenceTrainer):
             or cls._is_unified_v15_term(term)
             or cls._is_unified_v16_term(term)
             or cls._is_unified_v17_term(term)
+            or cls._is_unified_v18_term(term)
+            or cls._is_unified_v19_term(term)
         )
         limit = (4096 if sample.ndim >= 4 else 1024) if is_v15_or_axiom else 1024
         return int(sample[0].numel()) > limit
@@ -1037,6 +1070,12 @@ class ReplicatedTrainer(ReferenceTrainer):
     def _probe_budget_for_record(self, rec, b_global, elem_dim):
         if hasattr(rec, 'chart_state') and hasattr(rec, 'thermal_scale'):
             return min(b_global, max(1, min(32, 1024 // max(1, elem_dim))))
+        if self._is_unified_v19_record(rec):
+            from particlegan._unified_v19.critic import _probe_batch_count
+            return _probe_batch_count(b_global, elem_dim)
+        if self._is_unified_v18_record(rec):
+            from particlegan._unified_v18.critic import _probe_batch_count
+            return _probe_batch_count(b_global, elem_dim)
         if self._is_unified_v17_record(rec):
             from particlegan._unified_v17.critic import _probe_batch_count
             return _probe_batch_count(b_global, elem_dim)
@@ -1071,7 +1110,11 @@ class ReplicatedTrainer(ReferenceTrainer):
         if not probes or self.world_size <= 1 or not getattr(self.aggregation_strategy, 'reduces_gradients', False):
             return
         select_v15 = None
-        if self._is_unified_v17_record(rec):
+        if self._is_unified_v19_record(rec):
+            from particlegan._unified_v19.critic import _select_probe_indices as select_v15
+        elif self._is_unified_v18_record(rec):
+            from particlegan._unified_v18.critic import _select_probe_indices as select_v15
+        elif self._is_unified_v17_record(rec):
             from particlegan._unified_v17.critic import _select_probe_indices as select_v15
         elif self._is_unified_v16_record(rec):
             from particlegan._unified_v16.critic import _select_probe_indices as select_v15
@@ -1121,7 +1164,13 @@ class ReplicatedTrainer(ReferenceTrainer):
         b_p = self._probe_budget_for_record(rec, b_gathered, out_dim)
         gy_all = self._all_gather_coupled(y_pre.detach())
         p_idx = None
-        if self._is_unified_v17_record(rec) and b_p < int(gy_all.shape[0]):
+        if self._is_unified_v19_record(rec) and b_p < int(gy_all.shape[0]):
+            from particlegan._unified_v19.critic import _select_probe_indices
+            p_idx = _select_probe_indices(gy_all, int(gy_all.shape[0]), b_p)
+        elif self._is_unified_v18_record(rec) and b_p < int(gy_all.shape[0]):
+            from particlegan._unified_v18.critic import _select_probe_indices
+            p_idx = _select_probe_indices(gy_all, int(gy_all.shape[0]), b_p)
+        elif self._is_unified_v17_record(rec) and b_p < int(gy_all.shape[0]):
             from particlegan._unified_v17.critic import _select_probe_indices
             p_idx = _select_probe_indices(gy_all, int(gy_all.shape[0]), b_p)
         elif self._is_unified_v16_record(rec) and b_p < int(gy_all.shape[0]):
@@ -1674,7 +1723,6 @@ class ReplicatedTrainer(ReferenceTrainer):
                         objective_losses.append(term_spec['weight'] * value)
                     return prior_loss, simplex_loss, objective_losses
 
-                from particlegan.optim.constraint_geometry import constraint_geometry_backward
                 coupled_g = bool(
                     getattr(self.aggregation_strategy, 'reduces_gradients', False)
                     and any(self._uses_coupled_generator_loss(term, self._term_real_sample(term.generator_phase, gen_context)) for term in terms)
@@ -1726,7 +1774,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                         if set_rows is not None and gen_selected is not None and self.program.prior_parameters:
                             set_rows(self.prior.z, gen_selected)
                         self._phase('generator loss', lambda: self._finite_loss(g_loss))
-                        self._phase('generator backward', lambda: constraint_geometry_backward(g_loss, self.opt_g, (g_adversarial_weighted,)))
+                        self._phase(
+                            'generator backward',
+                            lambda: _generator_backward(
+                                self, g_loss, g_adversarial_weighted, prior_loss, simplex_loss, objective_losses
+                            ),
+                        )
                 else:
                     simplex_real_local = gen_real if (effective_simplex and rhbi_mod is not None) else None
                     with self._folded('generator backward'):
@@ -1741,7 +1794,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                         if set_rows is not None and gen_selected is not None and self.program.prior_parameters:
                             set_rows(self.prior.z, gen_selected)
                         self._phase('generator loss', lambda: self._finite_loss(g_loss))
-                        self._phase('generator backward', lambda: constraint_geometry_backward(g_loss, self.opt_g, (g_adversarial_weighted,)))
+                        self._phase(
+                            'generator backward',
+                            lambda: _generator_backward(
+                                self, g_loss, g_adversarial_weighted, prior_loss, simplex_loss, objective_losses
+                            ),
+                        )
 
                 self._reduce_protected(self.opt_g)
 

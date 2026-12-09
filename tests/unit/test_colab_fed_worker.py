@@ -945,3 +945,106 @@ def test_cli_main_dry_run_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert "--async-sync" in doc["workers"][0]["join_argv"]
     assert "--stop-after-steps" in doc["workers"][0]["join_argv"]
 
+
+def test_build_cache_bundle_tar_follows_symlinks_and_validates(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real-src"
+    (real_dir / "pkg").mkdir(parents=True)
+    (real_dir / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    real_weights = tmp_path / "real-weights.pth"
+    real_weights.write_bytes(b"weights-payload")
+
+    link_dir = tmp_path / "dinov3-source"
+    link_dir.symlink_to(real_dir)
+    link_weights = tmp_path / "dinov3.pth"
+    link_weights.symlink_to(real_weights)
+
+    tar_path = tmp_path / "bundle.tar"
+    meta = cfw.build_cache_bundle_tar([link_dir, link_weights], tar_path)
+    assert meta["entries"] == ["dinov3-source", "dinov3.pth"]
+    assert meta["bytes"] > 0
+    with tarfile.open(tar_path, "r") as tf:
+        names = set(tf.getnames())
+        assert "dinov3-source/pkg/mod.py" in names
+        assert "dinov3.pth" in names
+        for member in tf.getmembers():
+            assert not member.issym()
+
+    with pytest.raises(FileNotFoundError, match="--cache-upload"):
+        cfw.normalize_cache_uploads([tmp_path / "does-not-exist"])
+
+    dup_dir = tmp_path / "other"
+    dup_dir.mkdir()
+    (dup_dir / "dinov3.pth").write_bytes(b"dup")
+    with pytest.raises(ValueError, match="Duplicate --cache-upload"):
+        cfw.normalize_cache_uploads([link_weights, dup_dir / "dinov3.pth"])
+
+
+def test_upload_and_extract_tar_uses_no_same_owner_and_cleans_remote_tar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cfw._remote_shell_path_expr("~/.hypergan/cache") == '"$HOME"/.hypergan/cache'
+    assert cfw._remote_shell_path_expr("/opt/cache") == "/opt/cache"
+
+    local_tar = tmp_path / "hgfed-cache-test.tar"
+    local_tar.write_bytes(b"tar-bytes")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> tuple[int, str]:
+        calls.append(list(cmd))
+        return 0, ""
+
+    monkeypatch.setattr(cfw, "run_with_hard_timeout", fake_run)
+    sup = cfw.ReverseTunnelSupervisor(
+        colab_bin="/fake/colab",
+        cfg_path=tmp_path / "w.colab.json",
+        session_name="hgfed-cache",
+        ssh_priv_key=tmp_path / "id",
+        ssh_pub_key=tmp_path / "id.pub",
+        ctl_path=tmp_path / "ctl",
+        master_host="127.0.0.1",
+        master_port=29600,
+        remote_port=29600,
+        log_fn=lambda _msg: None,
+        log_file=tmp_path / "w.log",
+    )
+    rc, out, method = sup.upload_and_extract_tar(local_tar, "~/.hypergan/cache")
+    assert rc == 0
+    assert out == ""
+    assert method == "scp_controlmaster"
+    assert any(c[0] == "scp" and str(local_tar) in c for c in calls)
+    extract_cmds = [c[-1] for c in calls if c[0] == "ssh" and "tar --no-same-owner" in c[-1]]
+    assert len(extract_cmds) == 1
+    assert '"$HOME"/.hypergan/cache' in extract_cmds[0]
+    assert "trap cleanup_tar EXIT" in extract_cmds[0]
+
+
+def test_cli_dry_run_surfaces_repeatable_cache_uploads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wheels_dir = tmp_path / "wheels"
+    wheels_dir.mkdir()
+    (wheels_dir / "hypergan-2.3.0-py3-none-any.whl").write_bytes(b"w")
+    w_file = tmp_path / "weights.pth"
+    w_file.write_bytes(b"pt")
+    src_dir = tmp_path / "dinov3-source"
+    src_dir.mkdir()
+
+    rc = cfw.main(
+        [
+            "--workers",
+            "2",
+            "--wheels-dir",
+            str(wheels_dir),
+            "--cache-upload",
+            str(w_file),
+            "--cache-upload",
+            str(src_dir),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["cache_uploads"] == [str(w_file), str(src_dir)]
+
+

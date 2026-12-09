@@ -4,6 +4,9 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add `--cache-upload` pretrained asset & checkout staging to the Colab federated worker bridge (`scripts/colab_fed_worker.py`, `tests/unit/test_colab_fed_worker.py`).**
+  - Added repeatable `--cache-upload PATH` (`normalize_cache_uploads`, `build_cache_bundle_tar`, and `ReverseTunnelSupervisor.upload_and_extract_tar`) to pre-pack symlink-dereferenced local weights and pinned Git source checkouts (e.g. `~/.hypergan/cache/dinov3-source` and DINOv3 ViT-S/16 weights) into a single shared `.tar` bundle uploaded over the multiplexed ControlMaster `scp -O` channel and extracted into `$HOME/.hypergan/cache` with `--no-same-owner`, keeping remote Git verification clean and deleting temporary stage archives on exit.
+
 - **Add `benchmarks/whitepaper/cifar10-dcgan-nonorm-relu-v19.toml` zero-normalization plain-ReLU+Tanh DCGAN `unified_v19` benchmark config (`benchmarks/whitepaper/`, `tests/unit/test_whitepaper_benchmark_configs.py`).**
 
 - **Add crash-proof Google Colab GPU federated worker bridge (`scripts/colab_fed_worker.py`, `tests/unit/test_colab_fed_worker.py`).**

@@ -1060,5 +1060,3 @@ def test_cli_dry_run_surfaces_repeatable_cache_uploads(
     assert rc == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["cache_uploads"] == [str(w_file), str(src_dir)]
-
-

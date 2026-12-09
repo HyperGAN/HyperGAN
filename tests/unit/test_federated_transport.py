@@ -2883,6 +2883,3 @@ def test_coordinator_per_version_snapshot_cache_packs_once_and_invalidates(
             s2.close()
 
     assert _capture_wire(prepacked_header, snap_obj.blob) == _capture_wire(plain_header, snap_obj.blob)
-
-
-

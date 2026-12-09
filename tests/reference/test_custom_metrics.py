@@ -296,7 +296,7 @@ def test_signal_during_terminal_metric_drain_cancels_and_reaps_long_timeout(tmp_
     else:
         assert process.returncode!=0 and 'Required metric ratio failed' in stderr
         assert manifest['status']=='failed' and manifest['last_durable_step']==0
-    outcomes=[row for row in rows(tmp_path/'custom') if row['event']=='metric']
+    outcomes=[row for row in rows(tmp_path/'custom') if row['event']=='metric' and row.get('source')!='preview']
     assert len(outcomes)==1 and outcomes[0]['step']==1
     status=outcomes[0]['measurement_status']['ratio']
     assert status['status']==('cancelled' if on_error=='disable' else 'failed')

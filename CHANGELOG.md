@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add `benchmarks/whitepaper/cifar10-dcgan-nonorm-relu-v20.toml` zero-normalization plain-ReLU+Tanh DCGAN `unified_v20` benchmark config (`benchmarks/whitepaper/`, `tests/unit/test_whitepaper_benchmark_configs.py`).**
+
 - **Add first-class ParticleGAN `unified_v20` integration and CIFAR-10 Radford BN-DCGAN `v20` benchmark config (`src/hypergan/`, `src/hypergan/federated/state.py`, `benchmarks/whitepaper/cifar10-dcgan-bn-v20.toml`, `tests/`).**
   - Wired `"unified_v20"` / `"unified_v20_equil"` across `training.py` (`bind_unified_v20_record`, `_attach_unified_v20_critic_hook`, `collect_conv_layouts`, `collect_scalar_geometries`, generator BN/secant probe), `objective_program.py` (ETC prepare/clear, `unified_v20_pullback_step`, Law 5 single-backward `backward_with_protected`), `distributed_training.py`, `aggregation.py` (DDP sync for `s6_sig_ub`/host scalar moments, `_h1_*`/`_ema_pullback_L`/`_g_probe_arc`/`_h6_adabb_boost`, rank-0 lockstep broadcast of `d_action_acc`/`d_amort_count`, and `_v20_g_peak_ref`), `execution_profiles.py`, `weight_transfer.py`, and `schema_info.py`.
   - Hardened federated `unified_v20` state transfer (`federated/state.py`): preserved native `torch.bfloat16` storage dtype for `h1_m_buf` across all wire dtypes (`_PRESERVE_BF16_WIRE_KEYS`), kept `unified_v20_equil`/`unified_v20`/H1/H6/H5 keys Master-owned in `moments_only`, clamped `h6_adabb_boost` to `[1.0, 16.0]`, `h1_ema_c1`/`h1_ema_cema` to `[-1.0, 1.0]`, and `h1_m_sc`/`h1_v_rms` non-negative, added `benchmarks/whitepaper/cifar10-dcgan-bn-v20.toml`, and verified with whitepaper & federated round-trip unit tests.

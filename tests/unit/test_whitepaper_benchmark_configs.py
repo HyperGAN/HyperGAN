@@ -53,6 +53,7 @@ V19_FILES = [
 ]
 V20_FILES = [
     "cifar10-dcgan-bn-v20.toml",
+    "cifar10-dcgan-nonorm-relu-v20.toml",
 ]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
@@ -159,6 +160,7 @@ def test_v19_dcgan_whitepaper_config_resolves_recipe(v19_name: str):
     "v19_name,v20_name,expected_ema",
     [
         ("cifar10-dcgan-bn-v19.toml", "cifar10-dcgan-bn-v20.toml", 0.995),
+        ("cifar10-dcgan-nonorm-relu-v19.toml", "cifar10-dcgan-nonorm-relu-v20.toml", None),
     ],
 )
 def test_v20_dcgan_whitepaper_config_toml_parity(v19_name: str, v20_name: str, expected_ema: float | None):

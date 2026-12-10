@@ -77,6 +77,23 @@ from hypergan.training import ReferenceTrainer
 # ==============================================================================
 
 
+def _has_unified_v20() -> bool:
+    try:
+        import particlegan
+
+        if not (
+            hasattr(particlegan, "UnifiedV20Optimizer")
+            and hasattr(particlegan, "UnifiedV20PriorRegularizer")
+        ):
+            return False
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v20")
+        return True
+    except Exception:
+        return False
+
+
 def _has_unified_v19() -> bool:
     try:
         import particlegan
@@ -103,6 +120,11 @@ def _has_unified_v18() -> bool:
     except Exception:
         return False
 
+
+_requires_unified_v20 = pytest.mark.skipif(
+    not _has_unified_v20(),
+    reason="particlegan:unified_v20 is not available in installed particlegan",
+)
 
 _requires_unified_v19 = pytest.mark.skipif(
     not _has_unified_v19(),
@@ -404,6 +426,92 @@ def test_unified_v19_state_roundtrip_all_modes_and_wire_dtypes(
         assert ns.optimizers[0]["unified_v19_equil"] == base_state.optimizers[0]["unified_v19_equil"]
 
     # Apply merged state to a fresh ReferenceTrainer, validate strict state_dict schemas, and run update()!
+    probe = ReferenceTrainer(cfg)
+    apply_trainable_state(probe, spec, ns, sync_step=5, sync_optimizer_mode=opt_mode, apply_ema=True)
+    for opt in probe.optimizers:
+        if hasattr(opt, "validate_state_dict"):
+            opt.validate_state_dict(opt.state_dict())
+    probe.update()
+
+
+@_requires_unified_v20
+@pytest.mark.parametrize("wire_dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize("opt_mode", ["local", "moments_only", "merge"])
+def test_unified_v20_state_roundtrip_all_modes_and_wire_dtypes(
+    wire_dtype: str,
+    opt_mode: str,
+) -> None:
+    """Verify UnifiedV20Optimizer (incl. BF16 h1_m_buf, h6_adabb_boost, d_action_acc) round-trip."""
+    cfg = _make_dcgan_bn_config("particlegan:unified_v20", num_particles=32, z_dim=8, batch_size=8, seed=202)
+    master = ReferenceTrainer(cfg)
+    worker = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master)
+
+    for _ in range(3):
+        master.update()
+    base_state = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    assert base_state.optimizers is not None
+    assert base_state.prior_regularizer is not None
+    assert "unified_v20_equil" in base_state.optimizers[0]
+    assert "unified_v20" in base_state.optimizers[1]["regularizer"]["record"]
+
+    apply_trainable_state(worker, spec, base_state, sync_step=master.step, sync_optimizer_mode="master", apply_ema=True)
+    for _ in range(2):
+        worker.update()
+
+    worker_state = extract_trainable_state(worker, spec, include_optimizer=True, include_ema=True)
+    assert worker_state.optimizers is not None
+    # Inject boundary controller values that would fail strict validate_state_dict without clamps.
+    for opt_sd in worker_state.optimizers:
+        opt_sd["unified_v20_equil"]["critic_flip_gain"] = 0.0
+        opt_sd["unified_v20_equil"]["ds_drop"] = 0.0
+        opt_sd["unified_v20_equil"]["h6_adabb_boost"] = 0.25
+        opt_sd["unified_v20_equil"]["h1_ema_c1"] = 5.0
+    worker_state.optimizers[1]["regularizer"]["record"]["unified_v20"]["ema_margin"] = 42.0
+
+    delta = compute_delta(worker_state, base_state, spec, wire_dtype=wire_dtype)
+    meta_d, blob_d = pack_payload(delta.to_wire_dict())
+    unpacked_delta = TrainableDelta.from_wire_dict(unpack_payload(meta_d["payload"], meta_d["tensors"], blob_d))
+
+    # Verify any h1_m_buf tensor stayed torch.bfloat16 after wire pack/unpack (never upcast to fp32!).
+    for opt_sd in unpacked_delta.optimizers or []:
+        for p_st in (opt_sd.get("state") or {}).values():
+            if isinstance(p_st, dict) and "h1_m_buf" in p_st:
+                assert p_st["h1_m_buf"].dtype == torch.bfloat16
+
+    rule = DeltaSGDMergeRule(
+        outer_lr=0.6,
+        staleness_decay="constant",
+        sync_optimizer_state=opt_mode,
+        ema_mode="merge",
+        opt_blend_cap=0.15,
+    )
+    out = rule.merge(
+        base_state,
+        WorkerSubmission(worker_id=1, base_version=0, local_steps=2, payload_kind="delta", payload=unpacked_delta),
+        spec,
+        master_version=0,
+    )
+    assert out.accepted and out.new_state is not None
+    ns = out.new_state
+    assert ns.optimizers is not None
+
+    if opt_mode == "moments_only":
+        _assert_nested_equal(ns.optimizers[0]["unified_v20_equil"], base_state.optimizers[0]["unified_v20_equil"], "opt0.v20_equil")
+        _assert_nested_equal(ns.optimizers[1]["unified_v20_equil"], base_state.optimizers[1]["unified_v20_equil"], "opt1.v20_equil")
+        _assert_nested_equal(
+            ns.optimizers[1]["regularizer"]["record"]["unified_v20"],
+            base_state.optimizers[1]["regularizer"]["record"]["unified_v20"],
+            "opt1.record.v20",
+        )
+    elif opt_mode == "merge":
+        for opt_sd in ns.optimizers:
+            eq = opt_sd["unified_v20_equil"]
+            assert 0.0 < float(eq["critic_flip_gain"]) <= 1.0
+            assert 0.0 < float(eq["ds_drop"]) <= 1.0
+            assert 1.0 <= float(eq["h6_adabb_boost"]) <= 16.0
+            assert -1.0 <= float(eq["h1_ema_c1"]) <= 1.0
+
     probe = ReferenceTrainer(cfg)
     apply_trainable_state(probe, spec, ns, sync_step=5, sync_optimizer_mode=opt_mode, apply_ema=True)
     for opt in probe.optimizers:

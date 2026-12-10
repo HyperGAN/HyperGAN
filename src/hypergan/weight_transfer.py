@@ -33,6 +33,7 @@ VALID_EMA_MODES = ("checkpoint", "live")
 DEFAULT_MIN_SIMILARITY = 0.45
 
 _UNIFIED_RECORD_PACKET_KEYS = (
+    "unified_v20",
     "unified_v19",
     "unified_v18",
     "unified_v17",
@@ -1599,7 +1600,10 @@ def _transfer_optimizers(
                 opt_g = getattr(trainer, "opt_g", None)
                 if live_record is not None and opt_g is not None and hasattr(opt_g, "_g_peak_ref"):
                     rec_mod = getattr(type(live_record), "__module__", "")
-                    if hasattr(live_record, "_v19_g_peak_ref") or rec_mod.startswith("particlegan._unified_v19"):
+                    if hasattr(live_record, "_v20_g_peak_ref") or rec_mod.startswith("particlegan._unified_v20"):
+                        live_record._v20_g_peak_ref = float(opt_g._g_peak_ref)
+                        live_record._v20_g_peak_ref_t = None
+                    elif hasattr(live_record, "_v19_g_peak_ref") or rec_mod.startswith("particlegan._unified_v19"):
                         live_record._v19_g_peak_ref = float(opt_g._g_peak_ref)
                         live_record._v19_g_peak_ref_t = None
                     elif hasattr(live_record, "_v18_g_peak_ref") or rec_mod.startswith("particlegan._unified_v18"):

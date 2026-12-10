@@ -103,6 +103,8 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
 # strictly Master-owned in ``moments_only`` mode while Adam/preconditioner
 # moment tensors and masked prior rows still blend.
 _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "unified_v20_equil",
+    "unified_v20",
     "unified_v19_equil",
     "unified_v19",
     "unified_v18_equil",
@@ -135,6 +137,15 @@ _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "ema_flip_cos",
     "_ema_flip_cos",
     "prev_flip_sketch",
+    "h1_prev_sketch",
+    "h1_ema_sketch",
+    "h1_ema_c1",
+    "h1_ema_cema",
+    "ema_pullback_L",
+    "g_probe_arc",
+    "h6_adabb_boost",
+    "d_action_acc",
+    "d_amort_count",
     "constraint_geometry",
     "proto_c",
     "proto_var",
@@ -168,6 +179,9 @@ _FLOAT_RANGE_CLAMPS: dict[str, tuple[float, float]] = {
     "p_mem": (0.0, 1.0),
     "ema_flip_cos": (-1.0, 1.0),
     "_ema_flip_cos": (-1.0, 1.0),
+    "h1_ema_c1": (-1.0, 1.0),
+    "h1_ema_cema": (-1.0, 1.0),
+    "h6_adabb_boost": (1.0, 16.0),
     "ema_step_cos": (-1.0, 1.0),
     "ema_rt": (-1.0, 1.0),
     "log2_damp": (-10.0, 0.0),
@@ -206,6 +220,10 @@ _NONNEGATIVE_FLOAT_SUBSTRINGS: tuple[str, ...] = (
     "ema_grad_sq",
     "max_derivative",
     "retained_norm",
+    "d_action",
+    "pullback",
+    "probe_arc",
+    "s6_sig_ub",
 )
 
 _POSITIVE_TENSOR_KEYS: frozenset[str] = frozenset({
@@ -227,6 +245,8 @@ _NONNEGATIVE_TENSOR_KEYS: frozenset[str] = frozenset({
     "v_rms",
     "v_scale",
     "m_scale",
+    "h1_m_sc",
+    "h1_v_rms",
     "exp_avg_sq",
 })
 
@@ -489,6 +509,9 @@ _WIRE_OPT_CAST_MIN_NUMEL: int = 64
 _PRESERVE_FP32_WIRE_KEYS: frozenset[str] = (
     _POSITIVE_TENSOR_KEYS | _SIMPLEX_TENSOR_KEYS | _SPD_COV_TENSOR_KEYS
 )
+_PRESERVE_BF16_WIRE_KEYS: frozenset[str] = frozenset({
+    "h1_m_buf",
+})
 _FP32_WIRE_NORM_NAME_TOKENS: frozenset[str] = frozenset({
     "bn",
     "ln",
@@ -599,7 +622,7 @@ def _cast_nested_moments_for_wire(
         if (
             obj.is_floating_point()
             and int(obj.numel()) >= min_numel
-            and (key is None or key not in _PRESERVE_FP32_WIRE_KEYS)
+            and (key is None or (key not in _PRESERVE_FP32_WIRE_KEYS and key not in _PRESERVE_BF16_WIRE_KEYS))
         ):
             return _cast_tensor_for_wire(obj, target_dtype)
         return obj.detach().to(device="cpu").contiguous()
@@ -625,17 +648,19 @@ def _upcast_nested_from_wire(obj: Any, wire_dtype_name: str) -> Any:
         return obj
     wire_torch_dt = WIRE_DTYPE_MAP[wire_dtype_name]
 
-    def _walk(val: Any) -> Any:
+    def _walk(val: Any, *, key: str | None = None) -> Any:
         if isinstance(val, torch.Tensor):
+            if key is not None and key in _PRESERVE_BF16_WIRE_KEYS:
+                return val.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
             if val.dtype == wire_torch_dt:
                 return val.detach().to(device="cpu", dtype=torch.float32).contiguous()
             return val
         if isinstance(val, dict):
-            return {k: _walk(v) for k, v in val.items()}
+            return {k: _walk(v, key=k if isinstance(k, str) else None) for k, v in val.items()}
         if isinstance(val, list):
-            return [_walk(v) for v in val]
+            return [_walk(v, key=key) for v in val]
         if isinstance(val, tuple):
-            return tuple(_walk(v) for v in val)
+            return tuple(_walk(v, key=key) for v in val)
         return val
 
     return _walk(obj)

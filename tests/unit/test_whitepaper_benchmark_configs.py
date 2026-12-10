@@ -51,6 +51,9 @@ V19_FILES = [
     "cifar10-dcgan-bn-v19.toml",
     "cifar10-dcgan-nonorm-relu-v19.toml",
 ]
+V20_FILES = [
+    "cifar10-dcgan-bn-v20.toml",
+]
 
 FORBIDDEN_V12_TRAIN_OVERRIDES = {
     "lr",
@@ -92,7 +95,7 @@ def _load_prep_module():
 
 def test_expected_whitepaper_config_inventory():
     actual = sorted(p.name for p in BENCH_DIR.glob("*.toml"))
-    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES + V19_FILES)
+    assert actual == sorted(PAIRED_FILES + V17_FILES + V18_FILES + V19_FILES + V20_FILES)
 
 
 @pytest.mark.parametrize(
@@ -149,6 +152,62 @@ def test_v19_dcgan_whitepaper_config_resolves_recipe(v19_name: str):
     assert recipe.optimizer_family == "unified_v19_equil"
     assert recipe.effective_critic_formulation == "unified_v19"
     assert recipe.prior_regularizer == "unified_v19"
+    assert recipe.constraint_geometry_mode == "direction_blend"
+
+
+@pytest.mark.parametrize(
+    "v19_name,v20_name,expected_ema",
+    [
+        ("cifar10-dcgan-bn-v19.toml", "cifar10-dcgan-bn-v20.toml", 0.995),
+    ],
+)
+def test_v20_dcgan_whitepaper_config_toml_parity(v19_name: str, v20_name: str, expected_ema: float | None):
+    """Each v20 DCGAN config is byte-identical in architecture/protocol to v19 with zero overrides."""
+    raw_v19 = _load_raw(v19_name)
+    raw_v20 = _load_raw(v20_name)
+
+    assert raw_v20["format"] == "hypergan-model/1"
+    assert raw_v20["name"] == f"whitepaper/{v20_name[:-5]}"
+    assert raw_v20["defaults"] == "particlegan:unified_v20"
+    assert "recipe" not in raw_v20
+    assert "penalty" not in raw_v20
+    leaked = set(raw_v20["train"]) & (FORBIDDEN_V12_TRAIN_OVERRIDES - {"ema"})
+    assert not leaked, f"{v20_name} must have zero optimizer/recipe overrides, found: {sorted(leaked)}"
+    assert raw_v20["train"].get("ema") == expected_ema
+    assert raw_v20["networks"] == raw_v19["networks"]
+    assert raw_v20["data"] == raw_v19["data"]
+    assert raw_v20["prior"] == raw_v19["prior"]
+    assert raw_v20["losses"] == raw_v19["losses"]
+    assert raw_v20["train"] == raw_v19["train"]
+    assert raw_v20["evaluations"] == raw_v19["evaluations"]
+
+
+@pytest.mark.parametrize("v20_name", V20_FILES)
+def test_v20_dcgan_whitepaper_config_resolves_recipe(v20_name: str):
+    """Validate and resolve v20 DCGAN whitepaper configs when particlegan exposes unified_v20."""
+    from hypergan.particlegan_integration import particlegan_recipe_fields
+
+    try:
+        particlegan_recipe_fields("unified_v20")
+    except Exception:
+        pytest.skip("Installed particlegan does not expose unified_v20 preset")
+
+    resolved = load_config(BENCH_DIR / v20_name)
+    assert set(resolved["components"].keys()) == {"generator", "discriminator"}
+    for role_name in ("generator", "discriminator"):
+        assert resolved["components"][role_name]["factory"] == "hndl"
+
+    from hypergan.hndl_networks import HNDLNetwork
+
+    for role_name in ("generator", "discriminator"):
+        net = HNDLNetwork(**resolved["components"][role_name]["args"])
+        assert sum(p.numel() for p in net.parameters()) > 100_000
+
+    recipe = particlegan_recipe(resolved)
+    assert recipe.name == "unified_v20"
+    assert recipe.optimizer_family == "unified_v20_equil"
+    assert recipe.effective_critic_formulation == "unified_v20"
+    assert recipe.prior_regularizer == "unified_v20"
     assert recipe.constraint_geometry_mode == "direction_blend"
 
 

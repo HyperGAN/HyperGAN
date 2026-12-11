@@ -577,13 +577,54 @@ def batch_diversity_ratio(fake_samples, real_samples):
 
 
 class _PullbackGeneratorView:
-    """Iterable view over compiled generator parameters for ParticleGAN pullback steps."""
+    """Persistent adapter exposing compiled generator parameters and modules to ParticleGAN pullback steps."""
 
-    def __init__(self, parameters):
+    def __init__(self, parameters, modules=(), *, probe_module=None):
         self._parameters = tuple(parameters)
+        self._modules = tuple(modules)
+        self._probe_module = probe_module
+        if probe_module is not None:
+            self._unified_v20_gen_has_bn = getattr(probe_module, "_unified_v20_gen_has_bn", None)
+            self._particlegan_bf16_autocast = getattr(probe_module, "_particlegan_bf16_autocast", False)
+            self._unified_v20_gen_hook_registered = True
+
+    @property
+    def training(self):
+        if self._probe_module is not None:
+            return self._probe_module.has_training_component()
+        return any(getattr(m, "training", False) for m in self._modules)
+
+    def eval(self):
+        if self._probe_module is not None:
+            self._probe_module.eval()
+        for root in self._modules:
+            root.eval()
+        return self
+
+    def train(self, mode=True):
+        if self._probe_module is not None:
+            self._probe_module.train(mode)
+        for root in self._modules:
+            root.train(mode)
+        return self
+
+    def __call__(self, *args, **kwargs):
+        if self._probe_module is None:
+            raise TypeError("Pullback generator view has no callable probe module")
+        return self._probe_module(*args, **kwargs)
 
     def parameters(self):
         return iter(self._parameters)
+
+    def modules(self):
+        seen = set()
+        roots = (self._probe_module, *self._modules) if self._probe_module is not None else self._modules
+        for root in roots:
+            for mod in root.modules():
+                mid = id(mod)
+                if mid not in seen:
+                    seen.add(mid)
+                    yield mod
 
 
 class _PullbackPolicyShim:
@@ -612,7 +653,21 @@ class _PullbackTrainerAdapter:
         self.loss = term.gan
         self.opt_d = trainer.opt_d
         self.opt_g = trainer.opt_g
-        self.G = _PullbackGeneratorView(trainer.program.generator_parameters)
+        g_view = getattr(trainer, "_pullback_generator_view", None)
+        expected_params = tuple(trainer.program.generator_parameters)
+        probe_module = getattr(trainer, "_generator_probe", None)
+        if (
+            g_view is None
+            or g_view._parameters != expected_params
+            or g_view._probe_module is not probe_module
+        ):
+            gen_modules = getattr(trainer, "_generator_layout_modules", ())
+            if not gen_modules and hasattr(trainer, "graph"):
+                critic_mods = {id(t.module) for t in trainer.program.adversarial_terms}
+                gen_modules = tuple(m for m in trainer.graph.models.values() if id(m) not in critic_mods)
+            g_view = _PullbackGeneratorView(expected_params, gen_modules, probe_module=probe_module)
+            trainer._pullback_generator_view = g_view
+        self.G = g_view
         self.policy = _PullbackPolicyShim(after_backward=after_backward)
         self._prior_penalty = bool(getattr(trainer.prior, "has_regularization", False))
         self._gradient_response = None

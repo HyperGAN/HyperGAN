@@ -1891,7 +1891,9 @@ def _adopt_worker_leaf(
     """Adopt an entry that exists in worker state but was not yet initialized on master."""
     if isinstance(worker_val, torch.Tensor):
         w_cpu = worker_val.detach().to(device="cpu").contiguous()
-        if w_cpu.dtype in (torch.bfloat16, torch.float16):
+        if key in _PRESERVE_BF16_WIRE_KEYS:
+            w_cpu = w_cpu.to(dtype=torch.bfloat16)
+        elif w_cpu.dtype in (torch.bfloat16, torch.float16):
             w_cpu = w_cpu.to(dtype=torch.float32)
         if (
             allow_row_mask

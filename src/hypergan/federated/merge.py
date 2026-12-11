@@ -32,6 +32,7 @@ from .state import (
     TrainableState,
     _NON_PARTICLE_SUBTREE_KEYS,
     _NON_PARTICLE_TENSOR_KEYS,
+    _PRESERVE_BF16_WIRE_KEYS,
     _normalize_row_indices,
     _to_cpu_clone,
     merge_nested_state,
@@ -682,11 +683,12 @@ def _combine_worker_nested_batch(
 
         if isinstance(tensor_ref, torch.Tensor):
             ref_cpu = tensor_ref.detach().to(device="cpu").contiguous()
-            out_dtype = (
-                ref_cpu.dtype
-                if isinstance(m_val, torch.Tensor) or ref_cpu.dtype not in (torch.bfloat16, torch.float16)
-                else torch.float32
-            )
+            if key in _PRESERVE_BF16_WIRE_KEYS:
+                out_dtype = torch.bfloat16
+            elif isinstance(m_val, torch.Tensor) or ref_cpu.dtype not in (torch.bfloat16, torch.float16):
+                out_dtype = ref_cpu.dtype
+            else:
+                out_dtype = torch.float32
             matching = [
                 (v.detach().to(device="cpu").contiguous(), w, tidx)
                 for v, w, tidx in non_none

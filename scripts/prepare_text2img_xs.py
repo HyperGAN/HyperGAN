@@ -68,16 +68,29 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_jev_prompt(caption: str, num_img_tokens: int, img_pad: str = "<|image_pad|>") -> str:
-    state = {"task": "text_to_image_match"}
+def build_jev_prompt(caption: str, num_img_tokens: int, img_pad: str = "<|image_pad|>", prompt_style: str = "match") -> str:
     vision = f"<|vision_start|>{img_pad * num_img_tokens}<|vision_end|>"
-    user = (
-        f"Context: {json.dumps(state, ensure_ascii=False)}\n\n"
-        f'Question: Does this image accurately match the description "{caption}"?\n'
-        "A. Yes\n"
-        "B. No\n"
-        "Answer with one option letter only."
-    )
+    if prompt_style == "match":
+        state = {"task": "text_to_image_match"}
+        user = (
+            f"Context: {json.dumps(state, ensure_ascii=False)}\n\n"
+            f'Question: Does this image accurately match the description "{caption}"?\n'
+            "A. Yes\n"
+            "B. No\n"
+            "Answer with one option letter only."
+        )
+    elif prompt_style == "3way":
+        state = {"task": "gan_critic_evaluation"}
+        user = (
+            f"Context: {json.dumps(state, ensure_ascii=False)}\n\n"
+            f'Question: Classify this image against the target description "{caption}".\n'
+            "A. Sharp, realistic natural photograph matching the description\n"
+            "B. Blurry, distorted, or synthetic generated image\n"
+            "C. Realistic photograph that does not match the description\n"
+            "Answer with one option letter only."
+        )
+    else:
+        raise ValueError(f"Unknown prompt_style={prompt_style!r}; expected 'match' or '3way'")
     return (
         f"<|im_start|>system\n{JEV_SYSTEM_PROMPT}<|im_end|>\n"
         f"<|im_start|>user\n{vision}{user}<|im_end|>\n"
@@ -378,6 +391,84 @@ def build_caches(root: Path, image_size: int = 128, jev_size: int = 128, device:
     print(f"  Saved {jev_cache_path} ({input_ids.nbytes/1e6:.1f} MB) in {time.perf_counter()-t0:.1f}s.")
 
 
+def build_jev_token_cache(
+    root: Path,
+    jev_size: int = 128,
+    max_caption_tokens: int = 40,
+    prompt_style: str = "match",
+) -> Path:
+    pairs_path = root / "pairs.csv"
+    eval_prompts_path = root / "eval_prompts.csv"
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pairs_sha = sha256_file(pairs_path)
+    eval_sha = sha256_file(eval_prompts_path) if eval_prompts_path.exists() else ""
+
+    with pairs_path.open("r", newline="", encoding="utf-8") as f:
+        captions = [r["caption"].strip() for r in csv.DictReader(f)]
+    eval_caps = []
+    if eval_prompts_path.exists():
+        with eval_prompts_path.open("r", newline="", encoding="utf-8") as f:
+            eval_caps = [r["caption"].strip() for r in csv.DictReader(f)]
+
+    print(f"\nPretokenizing {len(captions)} Jev prompts (@ {jev_size}x{jev_size}, style={prompt_style!r}) ...")
+    t0 = time.perf_counter()
+    jev_proc = AutoProcessor.from_pretrained(JEV_MODEL_ID)
+    tok = jev_proc.tokenizer
+    img_pad = tok.image_token if hasattr(tok, "image_token") else "<|image_pad|>"
+    img_token_id = int(tok.convert_tokens_to_ids(img_pad))
+    pad_token_id = int(tok.pad_token_id)
+    num_img_tokens = (jev_size // 32) ** 2
+
+    truncated_caps = []
+    cap_lens = []
+    clipped_count = 0
+    for c in captions:
+        c_ids = tok.encode(c, add_special_tokens=False)
+        cap_lens.append(len(c_ids))
+        if len(c_ids) > max_caption_tokens:
+            c = tok.decode(c_ids[:max_caption_tokens], skip_special_tokens=True).strip()
+            clipped_count += 1
+        truncated_caps.append(c)
+
+    cap_lens_arr = np.asarray(cap_lens)
+    print(f"  Caption token lengths: p50={int(np.percentile(cap_lens_arr, 50))}, p95={int(np.percentile(cap_lens_arr, 95))}, "
+          f"p99={int(np.percentile(cap_lens_arr, 99))}, max={int(cap_lens_arr.max())}, clipped(>{max_caption_tokens})={clipped_count}")
+
+    all_prompts = [build_jev_prompt(c, num_img_tokens, img_pad, prompt_style=prompt_style) for c in truncated_caps]
+    orig_side = tok.padding_side
+    tok.padding_side = "left"
+    enc = tok(all_prompts, padding=True, return_tensors="pt")
+    eval_prompts_txt = [build_jev_prompt(c, num_img_tokens, img_pad, prompt_style=prompt_style) for c in eval_caps]
+    eval_enc = tok(eval_prompts_txt, padding="max_length", max_length=enc["input_ids"].shape[1], truncation=True, return_tensors="pt") if eval_prompts_txt else None
+    tok.padding_side = orig_side
+
+    input_ids = enc["input_ids"].to(torch.int32)
+    attention_mask = enc["attention_mask"].to(torch.uint8)
+    print(f"  Left-padded Jev tensor shape: {tuple(input_ids.shape)} (T_max={input_ids.shape[1]}, num_img_tokens={num_img_tokens})")
+
+    suffix = "" if prompt_style == "match" else f"_{prompt_style}"
+    jev_cache_path = cache_dir / f"jev_0.8b_{jev_size}{suffix}.pt"
+    torch.save({
+        "schema_version": 1,
+        "model_id": JEV_MODEL_ID,
+        "prompt_style": prompt_style,
+        "pairs_sha256": pairs_sha,
+        "eval_sha256": eval_sha,
+        "jev_size": jev_size,
+        "num_img_tokens": num_img_tokens,
+        "img_token_id": img_token_id,
+        "pad_token_id": pad_token_id,
+        "t_max": int(input_ids.shape[1]),
+        "input_ids_i32": input_ids,
+        "attention_mask_u8": attention_mask,
+        "eval_input_ids_i32": eval_enc["input_ids"].to(torch.int32) if eval_enc is not None else torch.zeros((0, input_ids.shape[1]), dtype=torch.int32),
+        "eval_attention_mask_u8": eval_enc["attention_mask"].to(torch.uint8) if eval_enc is not None else torch.zeros((0, input_ids.shape[1]), dtype=torch.uint8),
+    }, jev_cache_path)
+    print(f"  Saved {jev_cache_path} ({input_ids.nbytes/1e6:.1f} MB) in {time.perf_counter()-t0:.1f}s.")
+    return jev_cache_path
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path("/nvme/data/text-to-image/xs"))
@@ -385,10 +476,21 @@ def main():
     parser.add_argument("--jev-size", type=int, default=128)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--max-caption-tokens", type=int, default=40)
+    parser.add_argument("--jev-prompt-style", type=str, default="match", choices=("match", "3way"))
     parser.add_argument("--rebuild-cache-only", action="store_true")
+    parser.add_argument("--jev-cache-only", action="store_true")
     args = parser.parse_args()
 
     args.root.mkdir(parents=True, exist_ok=True)
+    if args.jev_cache_only:
+        build_jev_token_cache(
+            args.root,
+            jev_size=args.jev_size,
+            max_caption_tokens=args.max_caption_tokens,
+            prompt_style=args.jev_prompt_style,
+        )
+        print("\nDone! Jev cache ready at:", args.root)
+        return
     if not args.rebuild_cache_only:
         materialize_flowers_csv(args.root)
     build_caches(
@@ -398,6 +500,13 @@ def main():
         device=args.device,
         max_caption_tokens=args.max_caption_tokens,
     )
+    if args.jev_prompt_style != "match":
+        build_jev_token_cache(
+            args.root,
+            jev_size=args.jev_size,
+            max_caption_tokens=args.max_caption_tokens,
+            prompt_style=args.jev_prompt_style,
+        )
     print("\nDone! Dataset ready at:", args.root)
 
 

@@ -25,13 +25,16 @@ from transformers import AutoModel, AutoTokenizer
 from hypergan.artifacts import _restore_buffers
 from hypergan.config import resolve_config
 from hypergan.recipes import ComponentGraph, make_prior
-from hypergan.text2img import SIGLIP2_MODEL_ID, _slerp
+from hypergan.text2img import SIGLIP2_MODEL_ID, _compute_train_text_mean, _slerp
 
 
 def find_latest_bundle_or_checkpoint(run_dir: Path) -> Path:
     bundles = sorted(run_dir.glob("bundles/step*/model.pt"))
     if bundles:
         return bundles[-1]
+    ckpts = sorted(run_dir.glob("checkpoints/*/state.pt"))
+    if ckpts:
+        return ckpts[-1]
     ckpts = sorted(run_dir.glob("checkpoints/step*.pt"))
     if ckpts:
         return ckpts[-1]
@@ -39,7 +42,7 @@ def find_latest_bundle_or_checkpoint(run_dir: Path) -> Path:
 
 
 def load_ema_generator(path: Path, device: torch.device):
-    saved = torch.load(path, map_location="cpu", weights_only=True)
+    saved = torch.load(path, map_location="cpu", weights_only=False)
     kind = saved.get("kind")
     if kind == "ema-inference":
         config = resolve_config(saved["config"])
@@ -55,11 +58,22 @@ def load_ema_generator(path: Path, device: torch.device):
         config = resolve_config(saved["config"])
         comp_specs = {"generator": config["components"]["generator"]}
         graph = ComponentGraph(comp_specs).float().eval().requires_grad_(False)
-        graph.models["generator"].load_state_dict(saved["ema_graph"]["generator"])
+        ema_g = saved["ema_graph"]
+        if "generator" in ema_g and isinstance(ema_g["generator"], dict):
+            graph.models["generator"].load_state_dict(ema_g["generator"])
+        else:
+            graph.models["generator"].load_state_dict({
+                k.replace("models.generator.", "", 1): v
+                for k, v in ema_g.items()
+                if k.startswith("models.generator.")
+            })
         prior = make_prior(config["prior"], device="cpu", recipe=config.get("recipe")).float().eval().requires_grad_(False)
         prior.load_state_dict(saved["ema_prior"])
         step = int(saved.get("step", 0))
-    return graph.models["generator"].to(device), prior.to(device), step
+    data_args = (config.get("data") or {}).get("args") or {}
+    center_text = bool(data_args.get("center_text", False))
+    data_root = Path(data_args.get("root", "/nvme/data/text-to-image/xs"))
+    return graph.models["generator"].to(device), prior.to(device), step, center_text, data_root
 
 
 def tensor_to_pil(x: torch.Tensor) -> Image.Image:
@@ -98,10 +112,10 @@ def main():
 
     device = torch.device(args.device)
     ckpt_path = args.checkpoint or find_latest_bundle_or_checkpoint(args.run)
-    gen, prior, step = load_ema_generator(ckpt_path, device)
+    gen, prior, step, center_text, data_root = load_ema_generator(ckpt_path, device)
     out_dir = args.out or (args.run / f"probe_step_{step:07d}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Loaded EMA generator from {ckpt_path} (step={step}) onto {device}")
+    print(f"Loaded EMA generator from {ckpt_path} (step={step}, center_text={center_text}) onto {device}")
 
     if args.prompts:
         prompts = list(args.prompts)
@@ -118,7 +132,12 @@ def main():
     siglip = AutoModel.from_pretrained(SIGLIP2_MODEL_ID, dtype=torch.float32).to(device).eval()
 
     enc = tok(prompts, padding="max_length", max_length=64, truncation=True, return_tensors="pt").to(device)
-    text_embs = F.normalize(siglip.text_model(**enc).pooler_output.float(), dim=-1)  # [P, 768]
+    text_embs_raw = F.normalize(siglip.text_model(**enc).pooler_output.float(), dim=-1)  # [P, 768]
+    if center_text:
+        train_mean = _compute_train_text_mean(data_root, image_size=128).to(device)
+        text_embs_cond = F.normalize(text_embs_raw - train_mean, dim=-1)
+    else:
+        text_embs_cond = text_embs_raw
 
     # Hook MoE routers to measure entropy, dead experts, and prompt-vs-spatial routing variance
     moe_gate_records: dict[str, list[torch.Tensor]] = {}
@@ -145,13 +164,14 @@ def main():
     cos_matched_list = []
 
     for p_idx in range(len(prompts)):
-        t_rep = text_embs[p_idx:p_idx + 1].expand(args.n_seeds, -1)
-        imgs = gen(z=z_fixed, text=t_rep)  # [S, 3, 128, 128]
+        t_cond = text_embs_cond[p_idx:p_idx + 1].expand(args.n_seeds, -1)
+        t_raw = text_embs_raw[p_idx:p_idx + 1].expand(args.n_seeds, -1)
+        imgs = gen(z=z_fixed, text=t_cond)  # [S, 3, 128, 128]
         imgs_224 = F.interpolate(imgs.clamp(-1, 1), size=(224, 224), mode="bilinear", align_corners=False)
         v_emb = F.normalize(siglip.vision_model(pixel_values=imgs_224).pooler_output.float(), dim=-1)  # [S, 768]
         all_gen_v.append(v_emb.mean(dim=0, keepdim=True))
 
-        cos_matched_list.append((v_emb * t_rep).sum(dim=-1).mean().item())
+        cos_matched_list.append((v_emb * t_raw).sum(dim=-1).mean().item())
         sim_mat = v_emb @ v_emb.T
         triu = torch.triu(torch.ones_like(sim_mat, dtype=torch.bool), diagonal=1)
         intra_prompt_dists.append((1.0 - sim_mat[triu]).mean().item())
@@ -172,32 +192,32 @@ def main():
         slerp_labels = [f"t={i/(n_steps-1):.2f}" for i in range(n_steps)]
         for s_idx in range(n_steps):
             t_val = s_idx / float(n_steps - 1)
-            e_interp = _slerp(text_embs[0:1], text_embs[1:2], t_val).expand(len(slerp_rows), -1)
+            e_interp = _slerp(text_embs_cond[0:1], text_embs_cond[1:2], t_val).expand(len(slerp_rows), -1)
             imgs = gen(z=z_fixed[:len(slerp_rows)], text=e_interp)
             for r in range(len(slerp_rows)):
                 slerp_rows[r].append(tensor_to_pil(imgs[r]))
         save_labeled_grid(slerp_rows, slerp_labels, out_dir / "slerp_grid.png")
 
-    # 3. Quantitative alignment & R@1 across the prompt bank
+    # 3. Quantitative alignment & R@1 across the prompt bank (raw SigLIP2 cosine space)
     V_mean = F.normalize(torch.cat(all_gen_v, dim=0), dim=-1)  # [P, 768]
-    sim_pt = V_mean @ text_embs.T  # [P, P]
+    sim_pt = V_mean @ text_embs_raw.T  # [P, P]
     r1 = (sim_pt.argmax(dim=-1) == torch.arange(len(prompts), device=device)).float().mean().item()
     diag = sim_pt.diag()
     off_mask = ~torch.eye(len(prompts), dtype=torch.bool, device=device)
     margin = (diag.mean() - sim_pt[off_mask].mean()).item() if len(prompts) > 1 else 0.0
 
-    # 4. MoE Health summary (entropy, dead experts, prompt vs spatial variance)
+    # 4. MoE Health summary (top-2 entropy, dead experts, prompt vs spatial variance)
     moe_report = {}
     for mname, chunks in moe_gate_records.items():
-        # chunks: list of P tensors each [S, T, E]
-        logits = torch.stack(chunks, dim=0)  # [P, S, T, E]
-        probs = torch.sigmoid(logits)
-        probs = probs / (probs.sum(dim=-1, keepdim=True) + 1e-8)
-        E = probs.shape[-1]
-        mean_usage = probs.mean(dim=(0, 1, 2))  # [E]
-        entropy = float((-(mean_usage * (mean_usage + 1e-12).log()).sum() / math.log(E)).item())
-        dead = int((mean_usage < 0.01).sum().item())
-        # Decompose routing variance across prompts vs spatial tokens vs seeds
+        logits = torch.stack(chunks, dim=0).reshape(len(prompts), args.n_seeds, -1, chunks[0].shape[-1])
+        E = logits.shape[-1]
+        scores = torch.sigmoid(logits)
+        topk_idx = scores.topk(min(2, E), dim=-1).indices
+        usage = torch.bincount(topk_idx.reshape(-1), minlength=E).float()
+        usage = usage / (usage.sum() + 1e-8)
+        entropy = float((-(usage * (usage + 1e-12).log()).sum() / math.log(E)).item())
+        dead = int((usage < 0.01).sum().item())
+        probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-8)
         total_var = float(probs.var(dim=(0, 1, 2)).mean().item())
         prompt_var = float(probs.mean(dim=(1, 2)).var(dim=0).mean().item())
         spatial_var = float(probs.mean(dim=(0, 1)).var(dim=0).mean().item())

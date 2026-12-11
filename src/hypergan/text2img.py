@@ -75,6 +75,17 @@ def diff_patchify_qwen35(
     return flatten_patches, image_grid_thw
 
 
+def _compute_train_text_mean(root: Path, image_size: int = 128) -> torch.Tensor:
+    """Compute mean SigLIP2 pooled embedding over split=='train' rows only (zero val leakage)."""
+    cache_dir = root / "cache"
+    img_cache = torch.load(cache_dir / f"images_{image_size}.pt", map_location="cpu", weights_only=False)
+    sig_cache = torch.load(cache_dir / "siglip2_base_p16_224.pt", map_location="cpu", weights_only=False)
+    train_mask = torch.tensor([sp == "train" for sp in img_cache["row_splits"]], dtype=torch.bool)
+    if not bool(train_mask.any()):
+        raise ValueError("Cannot compute train text mean: no split=='train' rows found")
+    return sig_cache["pooled_fp16"][train_mask].to(torch.float32).mean(dim=0, keepdim=True)
+
+
 class TextImagePairData:
     """CSV + precomputed tensor cache loader returning strictly batched tensors.
 
@@ -96,6 +107,8 @@ class TextImagePairData:
         horizontal_flip: bool = True,
         include_jev: bool = True,
         include_wrong_real: bool = True,
+        jev_prompt_style: str = "match",
+        center_text: bool = False,
     ):
         if split not in {"train", "val"}:
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
@@ -103,6 +116,8 @@ class TextImagePairData:
             raise ValueError(f"sampling must be 'random' or 'sequential', got {sampling!r}")
         if type(horizontal_flip) is not bool:
             raise ValueError("horizontal_flip must be boolean")
+        if jev_prompt_style not in {"match", "3way"}:
+            raise ValueError(f"jev_prompt_style must be 'match' or '3way', got {jev_prompt_style!r}")
 
         self.root = Path(root).expanduser().resolve()
         self.split = split
@@ -112,6 +127,8 @@ class TextImagePairData:
         self.horizontal_flip = horizontal_flip
         self.include_jev = bool(include_jev)
         self.include_wrong_real = bool(include_wrong_real)
+        self.jev_prompt_style = str(jev_prompt_style)
+        self.center_text = bool(center_text)
 
         pairs_path = self.root / "pairs.csv"
         if not pairs_path.is_file():
@@ -132,7 +149,15 @@ class TextImagePairData:
         self.flat_rows_by_image: torch.Tensor = img_cache["flat_rows_by_image"].to(torch.int64)
         self.image_row_starts: torch.Tensor = img_cache["image_row_starts"].to(torch.int64)
         self.image_row_counts: torch.Tensor = img_cache["image_row_counts"].to(torch.int64)
-        self.pooled_fp16: torch.Tensor = sig_cache["pooled_fp16"].contiguous()
+
+        raw_pooled = sig_cache["pooled_fp16"].contiguous()
+        if self.center_text:
+            train_mask = torch.tensor([sp == "train" for sp in img_cache["row_splits"]], dtype=torch.bool)
+            train_mean = raw_pooled[train_mask].to(torch.float32).mean(dim=0, keepdim=True)
+            centered = F.normalize(raw_pooled.to(torch.float32) - train_mean, dim=-1)
+            self.pooled_fp16: torch.Tensor = centered.to(torch.float16).contiguous()
+        else:
+            self.pooled_fp16 = raw_pooled
 
         unique_splits = img_cache["unique_splits"]
         self.split_image_ids = torch.tensor(
@@ -146,9 +171,10 @@ class TextImagePairData:
         self.jev_t_max: int = 0
         self.jev_img_token_id: int = 0
         if self.include_jev:
-            jev_cache = torch.load(cache_dir / f"jev_0.8b_{self.jev_size}.pt", map_location="cpu", weights_only=False)
+            suffix = "" if self.jev_prompt_style == "match" else f"_{self.jev_prompt_style}"
+            jev_cache = torch.load(cache_dir / f"jev_0.8b_{self.jev_size}{suffix}.pt", map_location="cpu", weights_only=False)
             if jev_cache["pairs_sha256"] != self.pairs_sha256:
-                raise ValueError("Jev token cache pairs_sha256 mismatch; rerun prepare_text2img_xs.py --rebuild-cache-only")
+                raise ValueError("Jev token cache pairs_sha256 mismatch; rerun prepare_text2img_xs.py --jev-cache-only")
             self.jev_ids_i32 = jev_cache["input_ids_i32"].contiguous()
             self.jev_mask_u8 = jev_cache["attention_mask_u8"].contiguous()
             self.jev_t_max = int(jev_cache["t_max"])
@@ -249,7 +275,7 @@ class TextImagePairData:
         self.cursor = state["cursor"]
 
     def resume_identity(self) -> dict[str, Any]:
-        return {
+        ident: dict[str, Any] = {
             "dataset": "TextImagePairData",
             "pairs_sha256": self.pairs_sha256,
             "split": self.split,
@@ -263,6 +289,11 @@ class TextImagePairData:
             "siglip2_model": SIGLIP2_MODEL_ID,
             "jev_model": JEV_MODEL_ID if self.include_jev else None,
         }
+        if self.jev_prompt_style != "match":
+            ident["jev_prompt_style"] = self.jev_prompt_style
+        if self.center_text:
+            ident["center_text"] = True
+        return ident
 
 
 def _slerp(v0: torch.Tensor, v1: torch.Tensor, t: float) -> torch.Tensor:
@@ -287,20 +318,31 @@ class FixedPromptConditioner(nn.Module):
         prompt_name: str = "red",
         end_prompt_name: str | None = None,
         cols: int = 4,
+        center_text: bool = False,
+        image_size: int = 128,
     ):
         super().__init__()
-        cache_path = Path(root).expanduser().resolve() / "cache" / "siglip2_base_p16_224.pt"
+        root_path = Path(root).expanduser().resolve()
+        cache_path = root_path / "cache" / "siglip2_base_p16_224.pt"
         sig_cache = torch.load(cache_path, map_location="cpu", weights_only=False)
         preview_map = sig_cache["preview_prompts"]
         if prompt_name not in preview_map:
             raise ValueError(f"Unknown preview prompt {prompt_name!r}; available: {sorted(preview_map)}")
-        emb0 = F.normalize(preview_map[prompt_name]["pooled"].float().reshape(1, -1), dim=-1)
+        train_mean = _compute_train_text_mean(root_path, image_size=int(image_size)) if center_text else None
+
+        def _prep(raw_vec: torch.Tensor) -> torch.Tensor:
+            v = F.normalize(raw_vec.float().reshape(1, -1), dim=-1)
+            if train_mean is not None:
+                v = F.normalize(v - train_mean, dim=-1)
+            return v
+
+        emb0 = _prep(preview_map[prompt_name]["pooled"])
         self.register_buffer("emb0", emb0)
         self.cols = int(cols)
         if end_prompt_name is not None:
             if end_prompt_name not in preview_map:
                 raise ValueError(f"Unknown end preview prompt {end_prompt_name!r}; available: {sorted(preview_map)}")
-            emb1 = F.normalize(preview_map[end_prompt_name]["pooled"].float().reshape(1, -1), dim=-1)
+            emb1 = _prep(preview_map[end_prompt_name]["pooled"])
             self.register_buffer("emb1", emb1)
             self.mode = "slerp"
         else:
@@ -589,6 +631,7 @@ class TextImageEvalSuite:
         jev_size: int = 128,
         retrieval_bank: int = 64,
         include_jev: bool = True,
+        include_jev3: bool = False,
     ):
         self.root = str(Path(root).expanduser().resolve())
         self.split = str(split)
@@ -598,6 +641,7 @@ class TextImageEvalSuite:
         self.jev_size = int(jev_size)
         self.retrieval_bank = int(retrieval_bank)
         self.include_jev = bool(include_jev)
+        self.include_jev3 = bool(include_jev3)
 
     def describe(self) -> dict[str, Any]:
         outputs: dict[str, dict[str, str]] = {
@@ -653,6 +697,27 @@ class TextImageEvalSuite:
                     "description": "Reference upper bound: zero-shot Jev-Vision-0.8B P(Yes) on real val images.",
                 },
             })
+        if self.include_jev3:
+            outputs.update({
+                "jev3_p_real_match": {
+                    "label": "Jev3 P(Real+Match) Gen",
+                    "unit": "prob",
+                    "direction": "maximize",
+                    "description": "3-way Jev P(A: sharp realistic photograph matching description) on generated val images.",
+                },
+                "jev3_p_synth": {
+                    "label": "Jev3 P(Synth/Blurry) Gen",
+                    "unit": "prob",
+                    "direction": "minimize",
+                    "description": "3-way Jev P(B: blurry, distorted, or synthetic generated image) on generated val images.",
+                },
+                "jev3_p_real_match_real": {
+                    "label": "Jev3 P(Real+Match) Real",
+                    "unit": "prob",
+                    "direction": "maximize",
+                    "description": "Reference upper bound: 3-way Jev P(A) on real val images.",
+                },
+            })
         return {"kind": "scalars", "outputs": outputs}
 
     def evaluate(self, *, batches, context) -> dict[str, float]:
@@ -676,9 +741,17 @@ class TextImageEvalSuite:
             all_jev_ids = jev_cache["input_ids_i32"][canonical_rows].to(torch.int64)
             all_jev_mask = jev_cache["attention_mask_u8"][canonical_rows].to(torch.int64)
 
+        all_jev3_ids = None
+        all_jev3_mask = None
+        if self.include_jev3:
+            jev3_cache = torch.load(cache_dir / f"jev_0.8b_{self.jev_size}_3way.pt", map_location="cpu", weights_only=False)
+            all_jev3_ids = jev3_cache["input_ids_i32"][canonical_rows].to(torch.int64)
+            all_jev3_mask = jev3_cache["attention_mask_u8"][canonical_rows].to(torch.int64)
+
         siglip = None
         jev = None
         w_ab = None
+        w_abc = None
         img_token_id = None
         current_device = None
 
@@ -689,6 +762,9 @@ class TextImageEvalSuite:
         jev_p_gen_list: list[float] = []
         jev_p_wrong_list: list[float] = []
         jev_p_real_list: list[float] = []
+        jev3_pa_gen_list: list[float] = []
+        jev3_pb_gen_list: list[float] = []
+        jev3_pa_real_list: list[float] = []
         cursor = 0
 
         with torch.inference_mode():
@@ -703,14 +779,16 @@ class TextImageEvalSuite:
                     siglip_full = AutoModel.from_pretrained(self.siglip2_model_id, dtype=torch.float32)
                     siglip = siglip_full.vision_model.to(current_device).eval().requires_grad_(False)
                     del siglip_full
-                    if self.include_jev:
+                    if self.include_jev or self.include_jev3:
                         proc = AutoProcessor.from_pretrained(self.jev_model_id)
                         id_a = proc.tokenizer.encode("A", add_special_tokens=False)[-1]
                         id_b = proc.tokenizer.encode("B", add_special_tokens=False)[-1]
+                        id_c = proc.tokenizer.encode("C", add_special_tokens=False)[-1]
                         jev_full = Qwen3_5ForConditionalGeneration.from_pretrained(
                             self.jev_model_id, dtype=torch.bfloat16, attn_implementation="sdpa"
                         )
                         w_ab = jev_full.lm_head.weight[[id_a, id_b]].detach().to(current_device, torch.float32)
+                        w_abc = jev_full.lm_head.weight[[id_a, id_b, id_c]].detach().to(current_device, torch.float32)
                         img_token_id = int(jev_full.config.image_token_id)
                         jev = jev_full.model.to(current_device, torch.bfloat16).eval().requires_grad_(False)
                         del jev_full
@@ -725,40 +803,58 @@ class TextImageEvalSuite:
                 real_img_embs.append(v_ref.cpu())
                 txt_embs.append(txt)
 
-                if self.include_jev and jev is not None and w_ab is not None and all_jev_ids is not None and all_jev_mask is not None:
-                    ids = all_jev_ids[cursor:cursor + bsz].to(current_device)
-                    mask = all_jev_mask[cursor:cursor + bsz].to(current_device)
-                    active_cols = mask.any(dim=0)
-                    if bool(active_cols.any()):
-                        first_active = int(active_cols.nonzero(as_tuple=False)[0].item())
-                        if first_active > 0:
-                            ids = ids[:, first_active:]
-                            mask = mask[:, first_active:]
-                    shift = max(1, bsz // 2)
-                    ids_wrong = torch.roll(ids, shifts=shift, dims=0)
-                    mask_wrong = torch.roll(mask, shifts=shift, dims=0)
-
+                if (self.include_jev or self.include_jev3) and jev is not None:
                     gen_j = gen.float().clamp(-1.0, 1.0)
                     ref_j = ref.float().clamp(-1.0, 1.0)
                     if gen_j.shape[-2:] != (self.jev_size, self.jev_size):
                         gen_j = F.interpolate(gen_j, size=(self.jev_size, self.jev_size), mode="bilinear", align_corners=False)
                         ref_j = F.interpolate(ref_j, size=(self.jev_size, self.jev_size), mode="bilinear", align_corners=False)
-
                     pv_g, thw_g = diff_patchify_qwen35(gen_j.to(torch.bfloat16))
                     pv_r, thw_r = diff_patchify_qwen35(ref_j.to(torch.bfloat16))
-                    mm_ok = (ids == img_token_id).to(torch.long)
-                    mm_wr = (ids_wrong == img_token_id).to(torch.long)
 
-                    h_g = jev(input_ids=ids, attention_mask=mask, mm_token_type_ids=mm_ok, pixel_values=pv_g, image_grid_thw=thw_g, use_cache=False).last_hidden_state[:, -1, :].float()
-                    h_gw = jev(input_ids=ids_wrong, attention_mask=mask_wrong, mm_token_type_ids=mm_wr, pixel_values=pv_g, image_grid_thw=thw_g, use_cache=False).last_hidden_state[:, -1, :].float()
-                    h_r = jev(input_ids=ids, attention_mask=mask, mm_token_type_ids=mm_ok, pixel_values=pv_r, image_grid_thw=thw_r, use_cache=False).last_hidden_state[:, -1, :].float()
+                    if self.include_jev and w_ab is not None and all_jev_ids is not None and all_jev_mask is not None:
+                        ids = all_jev_ids[cursor:cursor + bsz].to(current_device)
+                        mask = all_jev_mask[cursor:cursor + bsz].to(current_device)
+                        active_cols = mask.any(dim=0)
+                        if bool(active_cols.any()):
+                            first_active = int(active_cols.nonzero(as_tuple=False)[0].item())
+                            if first_active > 0:
+                                ids = ids[:, first_active:]
+                                mask = mask[:, first_active:]
+                        shift = max(1, bsz // 2)
+                        ids_wrong = torch.roll(ids, shifts=shift, dims=0)
+                        mask_wrong = torch.roll(mask, shifts=shift, dims=0)
+                        mm_ok = (ids == img_token_id).to(torch.long)
+                        mm_wr = (ids_wrong == img_token_id).to(torch.long)
 
-                    p_g = torch.softmax(h_g @ w_ab.T, dim=-1)[:, 0]
-                    p_gw = torch.softmax(h_gw @ w_ab.T, dim=-1)[:, 0]
-                    p_r = torch.softmax(h_r @ w_ab.T, dim=-1)[:, 0]
-                    jev_p_gen_list.extend(p_g.cpu().tolist())
-                    jev_p_wrong_list.extend(p_gw.cpu().tolist())
-                    jev_p_real_list.extend(p_r.cpu().tolist())
+                        h_g = jev(input_ids=ids, attention_mask=mask, mm_token_type_ids=mm_ok, pixel_values=pv_g, image_grid_thw=thw_g, use_cache=False).last_hidden_state[:, -1, :].float()
+                        h_gw = jev(input_ids=ids_wrong, attention_mask=mask_wrong, mm_token_type_ids=mm_wr, pixel_values=pv_g, image_grid_thw=thw_g, use_cache=False).last_hidden_state[:, -1, :].float()
+                        h_r = jev(input_ids=ids, attention_mask=mask, mm_token_type_ids=mm_ok, pixel_values=pv_r, image_grid_thw=thw_r, use_cache=False).last_hidden_state[:, -1, :].float()
+
+                        p_g = torch.softmax(h_g @ w_ab.T, dim=-1)[:, 0]
+                        p_gw = torch.softmax(h_gw @ w_ab.T, dim=-1)[:, 0]
+                        p_r = torch.softmax(h_r @ w_ab.T, dim=-1)[:, 0]
+                        jev_p_gen_list.extend(p_g.cpu().tolist())
+                        jev_p_wrong_list.extend(p_gw.cpu().tolist())
+                        jev_p_real_list.extend(p_r.cpu().tolist())
+
+                    if self.include_jev3 and w_abc is not None and all_jev3_ids is not None and all_jev3_mask is not None:
+                        ids3 = all_jev3_ids[cursor:cursor + bsz].to(current_device)
+                        mask3 = all_jev3_mask[cursor:cursor + bsz].to(current_device)
+                        active_cols3 = mask3.any(dim=0)
+                        if bool(active_cols3.any()):
+                            first_active3 = int(active_cols3.nonzero(as_tuple=False)[0].item())
+                            if first_active3 > 0:
+                                ids3 = ids3[:, first_active3:]
+                                mask3 = mask3[:, first_active3:]
+                        mm3 = (ids3 == img_token_id).to(torch.long)
+                        h3_g = jev(input_ids=ids3, attention_mask=mask3, mm_token_type_ids=mm3, pixel_values=pv_g, image_grid_thw=thw_g, use_cache=False).last_hidden_state[:, -1, :].float()
+                        h3_r = jev(input_ids=ids3, attention_mask=mask3, mm_token_type_ids=mm3, pixel_values=pv_r, image_grid_thw=thw_r, use_cache=False).last_hidden_state[:, -1, :].float()
+                        p3_g = torch.softmax(h3_g @ w_abc.T, dim=-1)
+                        p3_r = torch.softmax(h3_r @ w_abc.T, dim=-1)
+                        jev3_pa_gen_list.extend(p3_g[:, 0].cpu().tolist())
+                        jev3_pb_gen_list.extend(p3_g[:, 1].cpu().tolist())
+                        jev3_pa_real_list.extend(p3_r[:, 0].cpu().tolist())
                 cursor += bsz
 
         if not gen_img_embs:
@@ -800,6 +896,12 @@ class TextImageEvalSuite:
                 "jev_p_yes_wrong": float(pw),
                 "jev_margin_gen": float(pg - pw),
                 "jev_p_yes_real": float(pr),
+            })
+        if self.include_jev3 and jev3_pa_gen_list:
+            metrics.update({
+                "jev3_p_real_match": float(sum(jev3_pa_gen_list) / len(jev3_pa_gen_list)),
+                "jev3_p_synth": float(sum(jev3_pb_gen_list) / len(jev3_pb_gen_list)),
+                "jev3_p_real_match_real": float(sum(jev3_pa_real_list) / len(jev3_pa_real_list)),
             })
         for k, v in metrics.items():
             if not math.isfinite(v):

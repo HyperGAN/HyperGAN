@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Upgrade HNDL dependency to `0.18.0` (`hndl>=0.18.0,<1`) with ICNR initialization, `pixel_shuffle(..., blur=True)`, and 2D spatial windowed attention (`pyproject.toml`, `.github/workflows/pages.yml`, `scripts/`, `docs/`, `llms.txt`, `src/hypergan/hndl_networks.py`, `tests/`).**
+  - Bumped HNDL requirement across `pyproject.toml`, CI/Pages, Colab/Modal scripts, docs, and `llms.txt` to `hndl>=0.18.0,<1`, adopting HNDL `0.18.0`'s `icnr(scale=...)` sub-pixel initializer (zero step-0 checkerboard on `icnr -> pixel_shuffle`), `pixel_shuffle(..., blur=True)` 2×2 replicate-padded anti-aliasing, and `attention(..., spatial_shape=(H, W), window_size=..., window_mode="2d")` Chebyshev 2D spatial windowing.
+  - Added CPU integration tests (`tests/unit/test_hndl_pixel_shuffle_icnr_and_2d_window.py`) verifying HyperGAN compiles a pure-Transformer zero-conv generator with `icnr`, `pixel_shuffle(2, blur=True)`, and 2D windowed attention (zero step-0 checkerboard on `icnr -> pixel_shuffle`) and runs `ReferenceTrainer` with `particlegan:unified_v20` and exact `fwAD` R1 through a `pixel_shuffle(2, blur=True)` / `window_mode="2d"` critic.
+
 - **Upgrade HNDL dependency to `0.17.0` (`hndl>=0.17.0,<1`) with block-level MoE + `loop()` composition (`pyproject.toml`, `.github/workflows/pages.yml`, `scripts/`, `docs/`, `llms.txt`, `src/hypergan/hndl_networks.py`, `tests/`).**
   - Bumped HNDL requirement across `pyproject.toml`, CI/Pages, Colab/Modal scripts, docs, and `llms.txt` to `hndl>=0.17.0,<1`, adopting HNDL `0.17.0`'s higher-order block-level Mixture of Experts (`moe(expert_macro, x, ...)`, `moe_block@1`) with full two-way `loop()` composition, `"sample"` / `"token"` routing, and smooth dense `fwAD`/R1 differentiability.
   - Added CPU integration tests (`tests/unit/test_hndl_looped_block_moe.py`) verifying HyperGAN builds, trains with `unified_v19` exact `fwAD` R1, and round-trips federated state for looped block-MoE attention-only generator and critic networks.

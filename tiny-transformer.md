@@ -3,8 +3,8 @@
 The subsequent [CIFAR experiment](cifar-tiny-transformer.md) adapts this
 generator to 32px and removes the discriminator's pixel branch.
 
-The [recipe](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/archive/tiny-transformer-resnet-128.toml) replaces the style
-transformer with a [9,851,555-parameter generator](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/networks/tiny-transformer-generator-128.hndl).
+The [recipe](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/archive/tiny-transformer-resnet-128.toml) replaces the style
+transformer with a [9,851,555-parameter generator](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/networks/tiny-transformer-generator-128.hndl).
 It keeps the normal-rate recipe's ResNet18 multiscale/pixel critic, no DiffAug,
 learned prior, losses, penalties, batch size, seeds, and schedule. Effective
 learning rates remain G=0.0002, D=0.0002, and prior=0.002.

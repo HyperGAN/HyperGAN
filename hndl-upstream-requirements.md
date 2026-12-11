@@ -1,6 +1,6 @@
 # Native HNDL integration
 
-HyperGAN now requires `hndl>=0.16.0,<1` (the `train` extra). This page records
+HyperGAN now requires `hndl>=0.18.0,<1` (the `train` extra). This page records
 the native operators the image recipes rely on; they arrived in HNDL 0.4.0, and
 the version numbers below say when each one landed.
 
@@ -61,7 +61,7 @@ custom HNDL operators or runtime patches are needed.
 
 ## Runtime and plan compatibility
 
-Current validation uses the released HNDL 0.16.0 PyPI wheel. Native HNDL owns network
+Current validation uses the released HNDL 0.18.0 PyPI wheel. Native HNDL owns network
 construction, execution, copying, and dtype checks. `.double()` and `.to(dtype=...)`
 now retarget floating runtime checks; integer embedding inputs keep their dtype.
 Casting a deep copy does not change the original network.
@@ -155,7 +155,7 @@ The exact CIFAR-style feature heads concatenate candidate maps with the frozen
 features of a fixed zero-image context. HNDL 0.4.0 expresses this in one graph
 with one frozen backbone, including normalization and head connections.
 
-The full [128px discriminator](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/networks/resnet18-multiscale-discriminator-128.hndl) uses:
+The full [128px discriminator](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/networks/resnet18-multiscale-discriminator-128.hndl) uses:
 
 ```hndl
 context = constant(x, 3, 128, 128)
@@ -187,7 +187,7 @@ needed. There are no outstanding HNDL feature requests for this discriminator.
 ## Single-file CIFAR discriminator
 
 Both `cifar-pretrained-sagan.toml` and `cifar-transgan.toml` now select
-[`cifar-discriminator-32.hndl`](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/networks/cifar-discriminator-32.hndl)
+[`cifar-discriminator-32.hndl`](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/networks/cifar-discriminator-32.hndl)
 through `factory = "hndl"` and one `file` argument. The old eight-entry
 discriminator `network_files` table is no longer needed. The file explicitly
 defines three pixel residual blocks (32→64→128→128 channels), attention after

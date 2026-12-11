@@ -1,6 +1,6 @@
 # Bounded training scaling benchmark
 
-The [local harness](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/scripts/benchmark_scaling.py) and [Modal runner](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/scripts/modal_scaling.py) measure complete native or replicated float32 trainer updates after warmup. They use one initialization, fixed architecture and a fixed 256-particle prior. The default workload uses the installed CIFAR generator and a pixel critic on synthetic resident 32×32 tensors, exercising convolution, attention, normalization and the critic's double backward. No dataset or pretrained weights are downloaded, and no seed sweeps run.
+The [local harness](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/scripts/benchmark_scaling.py) and [Modal runner](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/scripts/modal_scaling.py) measure complete native or replicated float32 trainer updates after warmup. They use one initialization, fixed architecture and a fixed 256-particle prior. The default workload uses the installed CIFAR generator and a pixel critic on synthetic resident 32×32 tensors, exercising convolution, attention, normalization and the critic's double backward. No dataset or pretrained weights are downloaded, and no seed sweeps run.
 
 ## Local validation
 

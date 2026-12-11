@@ -83,9 +83,9 @@ Inside a `ReplicatedIsland`:
 
 Ready-to-use profiles live in `examples/execution/` (see [execution profiles](execution-profiles.md)):
 
-- [federated-local-2gpu.toml](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/execution/federated-local-2gpu.toml): local 2-GPU separate-process loopback TCP mirror (`role = "local"`, `islands = ["0", "1"]`).
-- [federated-master.toml](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/execution/federated-master.toml): 2-GPU NCCL Master island serving TCP on `0.0.0.0:29600` (scale to multi-node megaclusters with `execution.nodes > 1` and `execution.rendezvous = "tcp://<node-0>:29500"`).
-- [federated-worker.toml](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/examples/execution/federated-worker.toml): remote 2-GPU NCCL Worker island connecting to `tcp://127.0.0.1:29600`.
+- [federated-local-2gpu.toml](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/execution/federated-local-2gpu.toml): local 2-GPU separate-process loopback TCP mirror (`role = "local"`, `islands = ["0", "1"]`).
+- [federated-master.toml](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/execution/federated-master.toml): 2-GPU NCCL Master island serving TCP on `0.0.0.0:29600` (scale to multi-node megaclusters with `execution.nodes > 1` and `execution.rendezvous = "tcp://<node-0>:29500"`).
+- [federated-worker.toml](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/examples/execution/federated-worker.toml): remote 2-GPU NCCL Worker island connecting to `tcp://127.0.0.1:29600`.
 
 ---
 
@@ -206,7 +206,7 @@ hypergan schema --section federated --json
 hypergan train --help
 ```
 
-See [configuration](configuration.md) and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/GLOSSARY.md) for the complete model-file and execution-profile schemas.
+See [configuration](configuration.md) and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/GLOSSARY.md) for the complete model-file and execution-profile schemas.
 
 ### Run artifacts and telemetry
 
@@ -219,7 +219,7 @@ During federated runs, HyperGAN writes:
 
 ### Dual-GPU diagnostic benchmark
 
-[scripts/benchmark_federated_2gpu.py](https://github.com/HyperGAN/HyperGAN/blob/32c75126e0008effa098c6c0fed1a066fdb34865/scripts/benchmark_federated_2gpu.py) runs a fixed-initialization, equal-`effective_steps`, VRAM-headroom-guarded comparison of `single_gpu` vs `delta_sgd`, `weight_average`, and `delayed_nesterov` (and optionally Inception FID via `--eval-fid`). Inspect the execution plan without allocating GPUs:
+[scripts/benchmark_federated_2gpu.py](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/scripts/benchmark_federated_2gpu.py) runs a fixed-initialization, equal-`effective_steps`, VRAM-headroom-guarded comparison of `single_gpu` vs `delta_sgd`, `weight_average`, and `delayed_nesterov` (and optionally Inception FID via `--eval-fid`). Inspect the execution plan without allocating GPUs:
 
 ```sh
 python scripts/benchmark_federated_2gpu.py --plan

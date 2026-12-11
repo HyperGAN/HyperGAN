@@ -635,6 +635,7 @@ def resolve_config(raw):
     for binding in inference_paths:
         if binding.startswith('components.'):
             visit(binding.split('.')[1], set())
+    inference_reachable = set(reachable)
     if 'particle_ids' in result['sampling']:
         binding = result['sampling']['particle_ids']
         if (not isinstance(binding, str) or len(binding.split('.')) < 3
@@ -667,8 +668,14 @@ def resolve_config(raw):
         for path in term["inputs"].values():
             if path != "candidate" and path.startswith("components."):
                 visit(path.split(".")[1], set())
-    if set(components) - reachable:
-        raise ValueError(f"Disconnected components have no effect: {sorted(set(components) - reachable)}")
+    sampling_only = inference_reachable - reachable
+    if set(components) - (reachable | sampling_only):
+        raise ValueError(f"Disconnected components have no effect: {sorted(set(components) - (reachable | sampling_only))}")
+    for name in sorted(sampling_only):
+        if "reuse" not in components[name] and components[name]["trainable"]:
+            raise ValueError(
+                f"Component {name} is only used for sampling previews; mark it trainable=false or reuse a trained network"
+            )
     for name in reachable - g_reachable - critic_components:
         if components[name]["trainable"]:
             raise ValueError(f"Component {name} is only discriminator conditioning, which is detached; mark it trainable=false or bind it into a generator objective")

@@ -504,12 +504,25 @@ def critic_penalty_context():
         yield
 
 
+def _accepts_condition_kwargs(penalty_fn: Callable[..., torch.Tensor]) -> bool:
+    import inspect
+    try:
+        sig = inspect.signature(penalty_fn)
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def invoke_critic_penalty(
     penalty_fn: Callable[..., torch.Tensor],
     critic: torch.nn.Module,
     real: torch.Tensor,
     fake: torch.Tensor,
+    *condition: Any,
+    **condition_kwargs: Any,
 ) -> torch.Tensor:
     """Invoke a ParticleGAN critic penalty under ``critic_penalty_context()``."""
     with critic_penalty_context():
+        if (condition or condition_kwargs) and _accepts_condition_kwargs(penalty_fn):
+            return penalty_fn(critic, real, fake, *condition, **condition_kwargs)
         return penalty_fn(critic, real, fake)

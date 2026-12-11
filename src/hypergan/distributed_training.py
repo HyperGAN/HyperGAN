@@ -1530,9 +1530,11 @@ class ReplicatedTrainer(ReferenceTrainer):
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
+        from .objective_program import critic_conditioning_kwargs
         def penalty_fn(term, real_sample, fake_sample):
             critic_fn = make_scored_critic(term, context, self.graph, noise=(input_std, noise_stream))
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample)
+            cond_kwargs = critic_conditioning_kwargs(term, context, self.graph)
+            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
 
         def discriminator_forward():
             unweighted = []
@@ -2035,9 +2037,11 @@ class ReplicatedTrainer(ReferenceTrainer):
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
+        from .objective_program import critic_conditioning_kwargs
         def penalty_fn_acc(term, real_sample, fake_sample, micro_context):
             critic_fn = make_scored_critic(term, micro_context, self.graph, noise=(0, None))
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample)
+            cond_kwargs = critic_conditioning_kwargs(term, micro_context, self.graph)
+            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
 
         def discriminator_micro(index, start, *, capture_moments=False):
             local_batch = self._microbatch(batch, start)

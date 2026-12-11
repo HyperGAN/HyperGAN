@@ -5,12 +5,36 @@ import sys
 import types
 from typing import Any
 
+import pytest
 import torch
 
 from hypergan.config import resolve_config
 from hypergan.federated.state import FederatedStateSpec, extract_trainable_state
 from hypergan.hndl_networks import build_network
 from hypergan.training import ReferenceTrainer
+
+
+def _has_unified_v20() -> bool:
+    try:
+        import particlegan
+
+        if not (
+            hasattr(particlegan, "UnifiedV20Optimizer")
+            and hasattr(particlegan, "UnifiedV20PriorRegularizer")
+        ):
+            return False
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v20")
+        return True
+    except Exception:
+        return False
+
+
+_requires_unified_v20 = pytest.mark.skipif(
+    not _has_unified_v20(),
+    reason="particlegan:unified_v20 is not available in installed particlegan",
+)
 
 
 class _TinyImageData:
@@ -75,11 +99,11 @@ out = linear(q, 1, name="d_score")
 """
 
 
-def _make_v20_config(*, batch_size: int = 4, seed: int = 19) -> dict[str, Any]:
+def _make_config(*, defaults: str, batch_size: int = 4, seed: int = 19) -> dict[str, Any]:
     mod_name = _register_data_fixture()
     raw = {
         "schema_version": 1,
-        "defaults": "particlegan:unified_v20",
+        "defaults": defaults,
         "training": {
             "steps": 6,
             "batch_size": batch_size,
@@ -111,6 +135,41 @@ def _make_v20_config(*, batch_size: int = 4, seed: int = 19) -> dict[str, Any]:
         "data": {"factory": f"{mod_name}:TinyImageData", "args": {"channels": 3, "side": 16}},
     }
     return resolve_config(raw)
+
+
+def _assert_trainer_steps_finite_and_update_weights(
+    *, defaults: str, seed: int, expected_recipe: str | None = None
+) -> None:
+    cfg = _make_config(defaults=defaults, batch_size=4, seed=seed)
+    if expected_recipe is not None:
+        assert cfg["recipe"]["name"] == expected_recipe
+    assert cfg["recipe"]["critic_r1_real"] is True
+
+    trainer = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(trainer)
+    before = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=False).params
+
+    for _ in range(2):
+        metrics, _ = trainer.update()
+        d_loss = float(metrics["d_loss"])
+        g_loss = float(metrics["g_loss"])
+        gp = float(metrics["gradient_penalty"])
+        assert torch.isfinite(torch.tensor(d_loss))
+        assert torch.isfinite(torch.tensor(g_loss))
+        assert torch.isfinite(torch.tensor(gp))
+        assert gp >= 0.0
+
+    after = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=False).params
+
+    g_keys = [k for k in before if "generator" in k]
+    d_keys = [k for k in before if "discriminator" in k]
+    assert g_keys and d_keys
+    assert any(not torch.equal(after[k], before[k]) for k in g_keys), (
+        f"Expected pure-Transformer generator weights to update under {defaults}"
+    )
+    assert any(not torch.equal(after[k], before[k]) for k in d_keys), (
+        f"Expected 2D-window / blur-pixel_shuffle critic weights to update under {defaults}"
+    )
 
 
 def test_hndl_pure_transformer_icnr_blur_pixel_shuffle_and_2d_window_zero_checkerboard() -> None:
@@ -157,34 +216,16 @@ def test_hndl_pure_transformer_icnr_blur_pixel_shuffle_and_2d_window_zero_checke
     assert (up[:, :, :, 0::2] - up[:, :, :, 1::2]).abs().max().item() == 0.0
 
 
+def test_hndl_icnr_blur_pixel_shuffle_and_2d_window_particlegan_fwad_r1_step() -> None:
+    """Verify ReferenceTrainer with default ParticleGAN (exact fwAD R1) runs cleanly on CPU."""
+    _assert_trainer_steps_finite_and_update_weights(defaults="particlegan", seed=23)
+
+
+@_requires_unified_v20
 def test_hndl_icnr_blur_pixel_shuffle_and_2d_window_unified_v20_fwad_r1_step() -> None:
     """Verify ReferenceTrainer with particlegan:unified_v20 and exact fwAD R1 runs cleanly on CPU."""
-    cfg = _make_v20_config(batch_size=4, seed=29)
-    assert cfg["recipe"]["name"] == "unified_v20"
-    assert cfg["recipe"]["critic_r1_real"] is True
-
-    trainer = ReferenceTrainer(cfg)
-    spec = FederatedStateSpec.from_trainer(trainer)
-    before = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=False).params
-
-    for _ in range(2):
-        metrics, _ = trainer.update()
-        d_loss = float(metrics["d_loss"])
-        g_loss = float(metrics["g_loss"])
-        gp = float(metrics["gradient_penalty"])
-        assert torch.isfinite(torch.tensor(d_loss))
-        assert torch.isfinite(torch.tensor(g_loss))
-        assert torch.isfinite(torch.tensor(gp))
-        assert gp >= 0.0
-
-    after = extract_trainable_state(trainer, spec, include_optimizer=False, include_ema=False).params
-
-    g_keys = [k for k in before if "generator" in k]
-    d_keys = [k for k in before if "discriminator" in k]
-    assert g_keys and d_keys
-    assert any(not torch.equal(after[k], before[k]) for k in g_keys), (
-        "Expected pure-Transformer generator weights to update under unified_v20"
-    )
-    assert any(not torch.equal(after[k], before[k]) for k in d_keys), (
-        "Expected 2D-window / blur-pixel_shuffle critic weights to update under unified_v20"
+    _assert_trainer_steps_finite_and_update_weights(
+        defaults="particlegan:unified_v20",
+        seed=29,
+        expected_recipe="unified_v20",
     )

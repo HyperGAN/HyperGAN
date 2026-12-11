@@ -1,6 +1,6 @@
 # HyperGAN Examples
 
-This directory provides canonical, minimal, verified recipes and scripts for training models with HyperGAN 2.4.0. Browse the interactive gallery and packaged wheel recipes (`hypergan recipes`) in the [Examples documentation](https://hypergan.github.io/HyperGAN/examples/).
+This directory provides canonical, minimal, verified recipes and scripts for training models with HyperGAN 2.5.0. Browse the interactive gallery and packaged wheel recipes (`hypergan recipes`) in the [Examples documentation](https://hypergan.github.io/HyperGAN/examples/).
 
 ## Active Production Examples
 
@@ -16,6 +16,7 @@ This directory provides canonical, minimal, verified recipes and scripts for tra
 | [`cifar10-transgan.toml`](cifar10-transgan.toml) | 32×32 CIFAR-10 Pure Transformer TransGAN (scratch multi-scale transformer critic) | `hypergan download-data cifar10` | GPU |
 | [`cifar-transgan-resnet18.toml`](cifar-transgan-resnet18.toml) | 32×32 CIFAR-10 TransGAN generator with frozen pretrained ResNet-18 feature critic and routing encoder | `hypergan download-data cifar10` | GPU |
 | [`cifar-transgan-scratch.toml`](cifar-transgan-scratch.toml) | 32×32 CIFAR-10 Pure-Transformer TransGAN generator with scratch multi-scale TransGAN critic and routing encoder | `hypergan download-data cifar10` | GPU |
+| [`cifar10-pure-nonorm-gelu-moe-icnr-2dwin-dinov3-128.toml`](cifar10-pure-nonorm-gelu-moe-icnr-2dwin-dinov3-128.toml) | 32×32 CIFAR-10 17.35M pure zero-norm GELU Shared+Token-MoE Transformer G (HNDL 0.18.0 ICNR + blur + 32×32 2D window) with 128×128 DINOv3 + Pixel ViT hybrid critic | `hypergan download-data cifar10` + DINOv3 cache | GPU |
 
 ## Packaged Wheel Recipes
 

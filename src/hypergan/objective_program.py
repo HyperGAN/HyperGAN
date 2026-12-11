@@ -330,7 +330,8 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
         candidate_rec = getattr(term.gan, "record", None)
         if candidate_rec is None:
             candidate_rec = (
-                getattr(term.module, "_unified_v19_record", None)
+                getattr(term.module, "_unified_v20_record", None)
+                or getattr(term.module, "_unified_v19_record", None)
                 or getattr(term.module, "_unified_v18_record", None)
             )
         if candidate_rec is not None and hasattr(candidate_rec, "prepare_step_etc"):
@@ -432,7 +433,7 @@ def _uses_simplicial_manifold_loss(recipe, real, *, prior, is_discrete_prior, co
         if explicit_cap is not None and per_sample > int(explicit_cap):
             return False
         formulation = getattr(recipe, "effective_critic_formulation", None)
-        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "unified_v19", "axiom") and per_sample > 1024:
+        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "unified_v19", "unified_v20", "axiom") and per_sample > 1024:
             return False
         if (
             formulation in ("unified", "unified_v4", "r4_autograd_critic", "cond_fiber")
@@ -576,13 +577,54 @@ def batch_diversity_ratio(fake_samples, real_samples):
 
 
 class _PullbackGeneratorView:
-    """Iterable view over compiled generator parameters for ParticleGAN pullback steps."""
+    """Persistent adapter exposing compiled generator parameters and modules to ParticleGAN pullback steps."""
 
-    def __init__(self, parameters):
+    def __init__(self, parameters, modules=(), *, probe_module=None):
         self._parameters = tuple(parameters)
+        self._modules = tuple(modules)
+        self._probe_module = probe_module
+        if probe_module is not None:
+            self._unified_v20_gen_has_bn = getattr(probe_module, "_unified_v20_gen_has_bn", None)
+            self._particlegan_bf16_autocast = getattr(probe_module, "_particlegan_bf16_autocast", False)
+            self._unified_v20_gen_hook_registered = True
+
+    @property
+    def training(self):
+        if self._probe_module is not None:
+            return self._probe_module.has_training_component()
+        return any(getattr(m, "training", False) for m in self._modules)
+
+    def eval(self):
+        if self._probe_module is not None:
+            self._probe_module.eval()
+        for root in self._modules:
+            root.eval()
+        return self
+
+    def train(self, mode=True):
+        if self._probe_module is not None:
+            self._probe_module.train(mode)
+        for root in self._modules:
+            root.train(mode)
+        return self
+
+    def __call__(self, *args, **kwargs):
+        if self._probe_module is None:
+            raise TypeError("Pullback generator view has no callable probe module")
+        return self._probe_module(*args, **kwargs)
 
     def parameters(self):
         return iter(self._parameters)
+
+    def modules(self):
+        seen = set()
+        roots = (self._probe_module, *self._modules) if self._probe_module is not None else self._modules
+        for root in roots:
+            for mod in root.modules():
+                mid = id(mod)
+                if mid not in seen:
+                    seen.add(mid)
+                    yield mod
 
 
 class _PullbackPolicyShim:
@@ -611,7 +653,21 @@ class _PullbackTrainerAdapter:
         self.loss = term.gan
         self.opt_d = trainer.opt_d
         self.opt_g = trainer.opt_g
-        self.G = _PullbackGeneratorView(trainer.program.generator_parameters)
+        g_view = getattr(trainer, "_pullback_generator_view", None)
+        expected_params = tuple(trainer.program.generator_parameters)
+        probe_module = getattr(trainer, "_generator_probe", None)
+        if (
+            g_view is None
+            or g_view._parameters != expected_params
+            or g_view._probe_module is not probe_module
+        ):
+            gen_modules = getattr(trainer, "_generator_layout_modules", ())
+            if not gen_modules and hasattr(trainer, "graph"):
+                critic_mods = {id(t.module) for t in trainer.program.adversarial_terms}
+                gen_modules = tuple(m for m in trainer.graph.models.values() if id(m) not in critic_mods)
+            g_view = _PullbackGeneratorView(expected_params, gen_modules, probe_module=probe_module)
+            trainer._pullback_generator_view = g_view
+        self.G = g_view
         self.policy = _PullbackPolicyShim(after_backward=after_backward)
         self._prior_penalty = bool(getattr(trainer.prior, "has_regularization", False))
         self._gradient_response = None
@@ -652,7 +708,7 @@ class _PullbackTrainerAdapter:
 
 
 def _select_pullback_kind(trainer, program, real, latent, ids):
-    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
+    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
     if len(program.adversarial_terms) != 1 or program.objectives:
         return None
     term = program.adversarial_terms[0]
@@ -675,12 +731,21 @@ def _select_pullback_kind(trainer, program, real, latent, ids):
     if float(getattr(recipe, "t1_pullback_weight", 0.0) or 0.0) <= 0.0:
         return None
     reg_kind = getattr(recipe, "prior_regularizer", None)
-    if reg_kind not in ("axiom", "unified_v19", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
+    if reg_kind not in ("axiom", "unified_v20", "unified_v19", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
         return None
     adapter = _PullbackTrainerAdapter(trainer, term)
     if reg_kind == "axiom":
         from particlegan._axiom.prior import should_use_axiom_pullback
         return "axiom" if should_use_axiom_pullback(adapter, real) else None
+    if reg_kind == "unified_v20":
+        from particlegan._unified_v20 import should_use_unified_v20_pullback
+        from particlegan._unified_v20.obs_metric import extract_masked_observation
+        return (
+            "unified_v20"
+            if should_use_unified_v20_pullback(adapter, real, latent, ids)
+            and extract_masked_observation(real)[0] is None
+            else None
+        )
     if reg_kind == "unified_v19":
         from particlegan._unified_v19 import should_use_unified_v19_pullback
         from particlegan._unified_v19.obs_metric import extract_masked_observation
@@ -753,6 +818,9 @@ def _run_pullback_generator_step(
         if rec_d is not None and hasattr(rec_d, "_simplicial_step"):
             rec_d._simplicial_step = False
         step_fn = axiom_pullback_step
+    elif kind == "unified_v20":
+        from particlegan._unified_v20 import unified_v20_pullback_step
+        step_fn = unified_v20_pullback_step
     elif kind == "unified_v19":
         from particlegan._unified_v19 import unified_v19_pullback_step
         step_fn = unified_v19_pullback_step
@@ -820,7 +888,7 @@ def _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, sim
 
     recipe = getattr(trainer, "recipe", None)
     use_single_bw = (
-        getattr(recipe, "optimizer_family", None) in ("axiom", "axiom_v7", "wfr_core", "unified_v19_equil")
+        getattr(recipe, "optimizer_family", None) in ("axiom", "axiom_v7", "wfr_core", "unified_v19_equil", "unified_v20_equil")
         and getattr(recipe, "constraint_geometry_mode", None) == "direction_blend"
         and callable(getattr(trainer.opt_g, "backward_with_protected", None))
         and not objective_losses

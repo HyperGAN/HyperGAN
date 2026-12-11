@@ -223,7 +223,16 @@ def _synchronize_optimizer_moments(
     """
     group_world = dist.get_world_size()
     rank = dist.get_rank()
-    float_scalar_keys = ("log2_ref", "peak_rms_val", "fast_rms_val")
+    float_scalar_keys = (
+        "log2_ref",
+        "peak_rms_val",
+        "fast_rms_val",
+        "s6_sig_ub",
+        "m_unit_val",
+        "m_scale_val",
+        "v_rms_val",
+        "v_scale_val",
+    )
     bool_scalar_keys = ("log2_init",)
 
     for opt in opts:
@@ -310,7 +319,7 @@ def _synchronize_optimizer_moments(
                     local_val = float(param_state[key]) if has_local else 0.0
                     buf = torch.tensor([local_val], dtype=torch.float64, device=comm_device)
                     synced_val = float(_allreduce_mean_bitwise(buf, denom).item())
-                    if key in ("peak_rms_val", "fast_rms_val"):
+                    if key in ("peak_rms_val", "fast_rms_val", "s6_sig_ub", "m_scale_val", "v_rms_val", "v_scale_val"):
                         synced_val = max(0.0, synced_val)
                     param_state[key] = synced_val
                 elif kind == "bool":
@@ -540,6 +549,29 @@ def _synchronize_optimizer_regularizers(
                 opt._g_peak_ref_t = None
         if hasattr(opt, "_prev_flip_sketch"):
             _sync_unit_sketch(opt, "_prev_flip_sketch", comm_device, world_size)
+        if hasattr(opt, "_h1_prev_sketch"):
+            _sync_unit_sketch(opt, "_h1_prev_sketch", comm_device, world_size)
+        if hasattr(opt, "_h1_ema_sketch"):
+            _sync_unit_sketch(opt, "_h1_ema_sketch", comm_device, world_size)
+        if hasattr(opt, "_h1_ema_c1") and hasattr(opt, "_h6_adabb_boost"):
+            v20_sc = torch.tensor(
+                [
+                    float(getattr(opt, "_h1_ema_c1", 0.0)),
+                    float(getattr(opt, "_h1_ema_cema", 0.0)),
+                    float(getattr(opt, "_ema_pullback_L", 0.0)),
+                    float(getattr(opt, "_g_probe_arc", 0.0)),
+                    float(getattr(opt, "_h6_adabb_boost", 1.0)),
+                ],
+                dtype=torch.float64,
+                device=comm_device,
+            )
+            v20_sc = _allreduce_mean_bitwise(v20_sc, world_size)
+            v20_vals = v20_sc.tolist()
+            opt._h1_ema_c1 = max(-1.0, min(1.0, float(v20_vals[0])))
+            opt._h1_ema_cema = max(-1.0, min(1.0, float(v20_vals[1])))
+            opt._ema_pullback_L = max(0.0, float(v20_vals[2]))
+            opt._g_probe_arc = max(0.0, float(v20_vals[3]))
+            opt._h6_adabb_boost = max(1.0, min(16.0, float(v20_vals[4])))
         if hasattr(opt, "_ema_ref_data_scale") and hasattr(opt, "_ds_drop"):
             v16_ds = torch.tensor(
                 [
@@ -909,6 +941,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
             float(rec.revival_phase),
             float(int(rec.revivals)),
             float(getattr(rec, "etc_phase", 0.0)),
+            float(getattr(rec, "d_action_acc", 0.0)),
+            float(getattr(rec, "d_amort_count", 0.0)),
         ],
         dtype=torch.float64,
         device=comm_device,
@@ -920,6 +954,10 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
     rec.revivals = max(0, int(round(p_vals[2])))
     if hasattr(rec, "etc_phase"):
         rec.etc_phase = float(p_vals[3]) % 1.0
+    if hasattr(rec, "d_action_acc"):
+        rec.d_action_acc = max(0.0, float(p_vals[4]))
+    if hasattr(rec, "d_amort_count"):
+        rec.d_amort_count = max(0.0, float(p_vals[5]))
 
     if chart_flag:
         has_local = bool(
@@ -1042,6 +1080,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         ("_v17_g_peak_ref", "particlegan._unified_v17"),
         ("_v18_g_peak_ref", "particlegan._unified_v18"),
         ("_v19_g_peak_ref", "particlegan._unified_v19"),
+        ("_v20_g_peak_ref", "particlegan._unified_v20"),
     ):
         t_attr = f"{prefix}_t"
         if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):

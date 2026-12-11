@@ -8,7 +8,7 @@
 set -euo pipefail
 
 STEPS="${1:-200000}"
-HYPERGAN_VERSION="$(python3 -c 'import hypergan; print(hypergan.__version__)' 2>/dev/null || echo '2.4.0')"
+HYPERGAN_VERSION="$(python3 -c 'import hypergan; print(hypergan.__version__)' 2>/dev/null || echo '2.5.0')"
 
 echo "================================================================="
 echo "HyperGAN ${HYPERGAN_VERSION} Head-to-Head TransGAN Critic Benchmark"

@@ -156,49 +156,6 @@ role = "auxiliary"
 inputs = { z = "latent", text = "prompt_yellow" }
 reuse = "generator"
 
-[networks.prompt_purple]
-role = "auxiliary"
-trainable = false
-inputs = { latent = "latent" }
-module = "hypergan.text2img:FixedPromptConditioner"
-args = { root = "/nvme/data/text-to-image/xs", prompt_name = "purple" }
-
-[networks.gen_purple]
-role = "auxiliary"
-inputs = { z = "latent", text = "prompt_purple" }
-reuse = "generator"
-
-[networks.prompt_white]
-role = "auxiliary"
-trainable = false
-inputs = { latent = "latent" }
-module = "hypergan.text2img:FixedPromptConditioner"
-args = { root = "/nvme/data/text-to-image/xs", prompt_name = "white" }
-
-[networks.gen_white]
-role = "auxiliary"
-inputs = { z = "latent", text = "prompt_white" }
-reuse = "generator"
-
-[networks.slerp_latent]
-role = "auxiliary"
-trainable = false
-inputs = { latent = "latent" }
-module = "hypergan.text2img:RepeatRowLatent"
-args = { cols = 4 }
-
-[networks.prompt_slerp]
-role = "auxiliary"
-trainable = false
-inputs = { latent = "latent" }
-module = "hypergan.text2img:FixedPromptConditioner"
-args = { root = "/nvme/data/text-to-image/xs", prompt_name = "red", end_prompt_name = "yellow", cols = 4 }
-
-[networks.gen_slerp]
-role = "auxiliary"
-inputs = { z = "slerp_latent", text = "prompt_slerp" }
-reuse = "generator"
-
 # --- Hybrid Critic: Frozen Jev-Vision-0.8B (FP32+TF32, exact fwAD R1) + Zero-Norm GELU Head + HNDL D_pixel ---
 [networks.discriminator]
 role = "critic"
@@ -261,7 +218,7 @@ keep_best = { metric = "t2i_alignment.siglip2_margin", mode = "max", count = 2 }
 export_bundle = "on_eval"
 
 [sampling]
-count = 16
+count = 9
 seed = 10000
 comparison = [
   { label = "Real", binding = "batch.real" },
@@ -269,7 +226,6 @@ comparison = [
   { label = "Red", binding = "gen_red" },
   { label = "Yellow", binding = "gen_yellow" },
 ]
-views = { purple = "gen_purple", white = "gen_white", slerp = "gen_slerp" }
 
 [metrics]
 preset = "standard"

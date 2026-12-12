@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Make all seven image starters train on ordinary RGB folders. Supply aligned low-resolution conditions for image restoration, forward condition tensors through critic penalties and use non-affine RMSNorm in TransGAN. Check finite losses and a readable checkpoint after one CPU update per starter.
+
 - **Add 128×128 Text-to-Image ParticleGAN (`unified_v20`) baseline with `SigLIP2`, frozen `Jev-Vision-0.8B` + `D_pixel`, and conditional critic `fwAD` R1 support (`src/hypergan/text2img.py`, `src/hypergan/config.py`, `src/hypergan/objective_program.py`, `src/hypergan/particlegan_runtime.py`, `src/hypergan/training.py`, `src/hypergan/distributed_training.py`, `examples/text2img-flowers102-*.toml`, `scripts/prepare_text2img_xs.py`, `scripts/sample_text2img.py`, `docs/text-to-image-jev-siglip2.md`, `tests/unit/test_text2img_conditional_fwad.py`).**
   - Forwarded detached non-candidate critic conditioning kwargs through `ScoredCritic` into `invoke_critic_penalty` (`objective_program.py`, `training.py`, `particlegan_runtime.py`, `distributed_training.py`) so `ParticleGAN unified_v20`'s conditional `fwAD` R1 penalty (`live_slice` / `live_rep` / `is_conditioned`) properly slices and repeats conditioning tensors alongside candidate sub-batches.
   - Allowed non-trainable (`trainable = false`) or `reuse`-only components bound solely by `[sampling]` previews (`config.py`) so fixed-prompt steering comparisons and slerp interpolation grids render in the Observatory viewer with zero training-step overhead.

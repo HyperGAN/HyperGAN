@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 
 from .metric_plugins import METRIC_ID, finite_json, scalar_outputs, scalar_values
 from .metrics import digest, read_catalog
@@ -14,17 +15,20 @@ from .run_state import atomic_json, sync_directory
 def write_catalog(root, catalog):
     revision = digest(catalog)
     path = root / 'metrics' / f'catalog-{revision}.json'
-    if path.exists():
-        if read_catalog(root, revision) != catalog:
-            raise ValueError('Existing catalog differs from evaluation definition')
-    else:
+    # A competing Windows publisher can temporarily deny both replacement
+    # and opening its winning revision. Check for that winner on every retry.
+    for attempt in range(6):
         try:
-            atomic_json(path, catalog)
+            if path.exists():
+                if read_catalog(root, revision) != catalog:
+                    raise ValueError('Existing catalog differs from evaluation definition')
+            else:
+                atomic_json(path, catalog)
+            break
         except PermissionError:
-            # On Windows another publisher can win the race and open the revision
-            # while our identical staged file is being renamed.
-            if not path.is_file() or read_catalog(root, revision) != catalog:
+            if attempt == 5:
                 raise
+            time.sleep(0.005 * 2**attempt)
     return revision
 
 

@@ -18,7 +18,7 @@ Rust source, WASM assets and reproducible build qualification live in Foldlite.
 
 Explicit historical bootstrap jobs materialize the requested metric groups in
 the viewer cache, outside the run directory:
-`$HYPERGAN_VIEWER_CACHE/<owner>/<map_revision>/<query_digest>.fold` (with companion
+`$HYPERGAN_VIEWER_CACHE/<owner>/<map_revision>/v2-<query_digest>.fold` (with companion
 `.fold.cache` and `.fold.lock` files). `$HYPERGAN_VIEWER_CACHE` defaults to
 `$XDG_CACHE_HOME/hypergan/viewer` or `~/.cache/hypergan/viewer`, and `<owner>` is a
 digest of the runs root and run id (`ObservationService.view_cache_dir`). Viewing never
@@ -39,9 +39,12 @@ documents need ingesting. This is
 bounded cursor validation under the immutable-source contract, not a full history
 checksum on every query. Complete corruption encountered by readers fails visibly.
 
-Source files remain authoritative. New derived caches use Foldlite DB's `FOLDLOG2`
-format; if upgrading from `foldlitedb 0.1.x`, remove any existing disposable `FOLDLOG1`
-viewer cache files so they regenerate cleanly. To regenerate these views, stop observers using
+Foldlite DB 0.6 requires a dedicated projection log. On the first historical query
+after upgrading, the viewer rebuilds the requested view from `contributions.jsonl`
+in a new `v2-` file. Older caches remain subject to normal pruning. No manual
+migration is required.
+
+To regenerate these views, stop observers using
 the cache and remove the viewer cache directory (`~/.cache/hypergan/viewer`, or
 `$HYPERGAN_VIEWER_CACHE` when set; removing one `<owner>/` subdirectory resets a single
 run); the next explicit historical
@@ -62,7 +65,7 @@ connected viewers reduce their live suffix through the same Foldlite WASM module
 Install `foldlitedb` before or alongside HyperGAN:
 
 ```sh
-python -m pip install "foldlitedb>=0.5.2,<0.6"
+python -m pip install "foldlitedb>=0.6.0,<0.7"
 python -m pip install -e '.[web,test]'
 python -m pytest tests/foundation/test_run_state.py tests/foundation/test_event_views.py tests/web
 ```

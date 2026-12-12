@@ -24,7 +24,7 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["foldlitedb>=0.5.2,<0.6"]
+dependencies = ["foldlitedb>=0.6.0,<0.7"]
 
 [project.optional-dependencies]
 # CI tests only torch==2.14.0 (.github/workflows/ci.yml); the rest of the range is untested.
@@ -37,14 +37,14 @@ joint2 = ["hndl==0.16.0", "particlegan==0.17.0", "torch>=2.13,<3", "numpy>=1.26,
 image = ["Pillow>=13.0.0,<14"]
 cifar = ["torchvision>=0.21,<1", "Pillow>=13.0.0,<14"]
 fid = ["torch-fidelity>=0.4.0,<0.5", "torchvision>=0.21,<1", "Pillow>=13.0.0,<14", "scipy>=1.10,<2.0"]
-reducers = ["foldlitedb[reducers]>=0.5.2,<0.6"]
-web = ["foldlitedb[reducers]>=0.5.2,<0.6", "starlette>=1.6,<2.0", "uvicorn>=0.53,<1.0"]
+reducers = ["foldlitedb[reducers]>=0.6.0,<0.7"]
+web = ["foldlitedb[reducers]>=0.6.0,<0.7", "starlette>=1.6,<2.0", "uvicorn>=0.53,<1.0"]
 safetensors = ["safetensors>=0.8,<1"]
 onnx = ["onnx>=1.16,<2.0"]
 quic = ["aioquic>=1.2,<2"]
 all = [
     "aioquic>=1.2,<2",
-    "foldlitedb[reducers]>=0.5.2,<0.6",
+    "foldlitedb[reducers]>=0.6.0,<0.7",
     "hndl>=0.18.0,<1",
     "numpy>=1.26,<3",
     "onnx>=1.16,<2.0",

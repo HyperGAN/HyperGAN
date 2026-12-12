@@ -7,6 +7,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 - Update the runs list, training dashboard and charts to the 255labs v2 design system with a shared light or dark theme. Filter running or failed jobs in one click, return to a filtered list with Back, and follow progress and section navigation as training updates arrive.
 - Keep the inline HNDL viewer open for structured `loop` and block-MoE networks. Inspect nested shapes, jump between calls and bodies, and see the recorded step count without counting shared weights again.
 - Find text or node IDs in HNDL, step through matching lines with Enter and Shift+Enter, and read long calls with shapes and parameters on mobile. The Copy action selects the original source for manual copying when the clipboard is unavailable.
+- Added `hypergan.federated.EmbeddedMaster` and `EmbeddedWorker` for [training loops with external step owners](docs/federated.md#embedding-federation-in-an-existing-training-loop). Trusted local workers exchange named trainables over pinned TLS. Owners can bound and revoke membership, record per-round merge outcomes and resume from matching native checkpoints.
+- Added `hypergan.backend` to initialize host parameters, resolve numerical operations and verify backend source receipts. The `joint2` extra preserves the ParticleGAN 0.17.0 control alongside the existing default training installation options.
 
 ## 2.5.0 — 2026-12-11
 

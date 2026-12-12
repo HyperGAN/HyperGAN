@@ -50,6 +50,65 @@ integration evidence does not establish pretrained GPU training or image quality
 Use `defaults = "particlegan"` for the released preset in ordinary HyperGAN
 configurations; retain the entire resolved recipe for a custom host as well.
 
+## Host-owned training with HyperGAN
+
+When a host already owns the update loop, use `hypergan.backend` for the
+numerical operations. The host supplies the adapter, critic, frozen data,
+parameter roles, seeds and checkpoint boundary. HyperGAN selects the
+numerical dependency and constructs the training components.
+
+| Install from this checkout | Use |
+| --- | --- |
+| `python -m pip install '.[components]'` | Applications with their own networks and no HyperGAN HNDL requirement. |
+| `python -m pip install '.[joint2]'` | Joint2 numerical control with ParticleGAN 0.17.0 and HNDL 0.16.0. Use a separate environment from `train` and `all`, which require ParticleGAN 0.18.x. |
+
+For a fresh adapter, declare every owned trainable once. Keep frozen host
+parameters out of the mapping. In this small example `down` has four input
+features. An application should derive stable per-parameter seeds from the
+study and parameter identity.
+
+```python
+import torch
+from torch import nn
+from hypergan import backend
+
+parameters = {
+    "down": nn.Linear(4, 2, bias=False).weight,
+    "up": nn.Parameter(torch.zeros(4, 2)),
+    "bank": nn.Parameter(torch.zeros(8, 4)),
+}
+specs = {"down": ("uniform", -0.5, 0.5), "up": "keep", "bank": ("r2_normal", 0.0, 1.0)}
+policies = backend.initialize(parameters, specs, {"down": 11, "up": 12, "bank": 13})
+recipe = backend.recipe("unified_v17", batch_size=2, num_particles=8, z_dim=4,
+                        total_steps=448, ema_decay=0.0)
+```
+
+`initialize` writes into the existing parameters, preserves explicit keeps
+and returns the resolved declaration strings for a receipt. Call it once,
+before constructing optimizers. Resume from saved weights, optimizer state,
+RNG and initialization receipt without repeating initialization.
+
+1. Bind the bank as `prior.z`. Call
+   `backend.training_components(recipe, network, critic, prior)` to get
+   `opt_g, opt_d, loss, penalty, spread`. The recipe builds these components
+   and binds optimizer records together. Save the initial learning rates
+   grouped by optimizer and parameter group.
+2. Before each local update call
+   `backend.schedule(completed_steps, recipe, (opt_g, opt_d), base_lrs, prior)`.
+   Run the critic step and freeze the critic for the generator step. When
+   computing the generator loss, call
+   `backend.generator_backward(total_loss, opt_g, adversarial_loss)` before
+   stepping the generator. See the [one-update CPU test](../tests/reference/test_host_backend.py).
+3. Record `backend.version()`, `backend.initializer_source()` and
+   `backend.sources_sha256()` alongside the resolved recipe. The latter
+   digest covers the Python files for checkpoint compatibility. For an
+   installed release, also call
+   `backend.verify_source(version=expected_version, sha256=expected_digest)`
+   **before** training or recovery. This stronger check covers package data
+   too. Its input is the SHA-256 of a compact, sorted JSON mapping from
+   package-prefixed relative paths to SHA-256 file hashes, excluding
+   `__pycache__`. Take the expected digest from a trusted release receipt.
+
 ## Checkpoints and inference
 
 A resumable training checkpoint needs generator/router weights, the shared

@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Protect training state during export, respect explicit checkpoint paths and surface verification errors when loading the latest step. Python and CLI readers check bundle digests. SafeTensors exports now use a separate `.safetensors.sha256` sidecar.
+
 - Added the [December 11 quality audit](reports/astra-audit-2026-12-11.md) with checkpoint and export risks, starter recipe results and recommended regression tests.
 
 - Upgrade Foldlite DB to `>=0.6.0,<0.7`. The viewer rebuilds each historical view in a new cache on first use after the upgrade. Run files and checkpoints stay unchanged.

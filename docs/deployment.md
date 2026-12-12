@@ -14,6 +14,8 @@ hypergan export runs/toy --format onnx -o models/onnx/toy.onnx
 hypergan export runs/toy --format safetensors -o models/weights/toy.safetensors
 ```
 
+Keep `toy.sha256` with `toy.pt` and `toy.safetensors.sha256` with `toy.safetensors`. Both exports can share a directory. If an earlier export overwrote the bundle checksum, export again from a trusted checkpoint.
+
 Use a fresh Python 3.12 environment for each serving example. Run the Python snippets from the directory containing `models/`.
 
 ## Python bundle

@@ -212,7 +212,7 @@ class TestModelExportAndInferenceAPI:
         out_st = tmp_dir / "exported.safetensors"
         res_st = export_generator(run_dir, out_st, format="safetensors")
         assert res_st.is_file()
-        assert res_st.with_suffix(".sha256").is_file()
+        assert res_st.with_suffix(".safetensors.sha256").is_file()
 
         # 3. Format: pt2
         out_pt2 = tmp_dir / "exported.pt2"
@@ -324,7 +324,7 @@ seed = 42
         out_st = tmp_path / "z64.safetensors"
         res_st = export_generator(run_dir, out_st, format="safetensors")
         assert res_st.is_file()
-        assert res_st.with_suffix(".sha256").is_file()
+        assert res_st.with_suffix(".safetensors.sha256").is_file()
 
         # 3. PT2 export and torch.export.load verification
         out_pt2 = tmp_path / "z64.pt2"

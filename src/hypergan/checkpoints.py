@@ -72,7 +72,11 @@ def _load_verified_torch_state(path, *, expected_sha256=None, wrap_load_errors=T
                 for block in iter(lambda: stream.read(1048576), b''):
                     digest.update(block)
                 if digest.hexdigest() != expected_sha256:
-                    raise ValueError('Training checkpoint digest mismatch')
+                    raise ValueError(f'Training checkpoint digest mismatch: {path}')
+                stream.seek(0)
+            if path.name == "model.pt" and path.with_suffix(".sha256").is_file():
+                from .artifacts import _verify_sha256_file
+                _verify_sha256_file(path, path.with_suffix(".sha256"), stream=stream)
                 stream.seek(0)
             if not wrap_load_errors:
                 return torch.load(stream, map_location='cpu', weights_only=True)
@@ -832,6 +836,10 @@ def resolve_resume_checkpoint_dir(run_dir: Path | str, checkpoint=None, *, run_m
     return target, None
 
 
+class NoCheckpointsError(ValueError):
+    """The run has no training checkpoints to select."""
+
+
 def resolve_checkpoint(run_dir: Path | str, target: str | int | None = "latest") -> Path:
     """Resolve a checkpoint target ('latest', 'best', integer step, or path) to a checkpoint directory."""
     run_dir = Path(run_dir).resolve()
@@ -842,7 +850,7 @@ def resolve_checkpoint(run_dir: Path | str, target: str | int | None = "latest")
             raise ValueError("Checkpoint root must be an ordinary directory")
     ckpt_roots = _checkpoint_roots(run_dir, existing_only=True)
     if not ckpt_roots:
-        raise ValueError(f"No checkpoints directory found in {run_dir}")
+        raise NoCheckpointsError(f"No checkpoints directory found in {run_dir}")
     run_manifest = _read_json(run_dir / "manifest.json") or {}
 
     target_str = str(target).strip() if target is not None else "latest"
@@ -890,7 +898,9 @@ def resolve_checkpoint(run_dir: Path | str, target: str | int | None = "latest")
                         resolved_p = p.resolve()
                         candidates.append((_checkpoint_sort_key(resolved_p, run_manifest), resolved_p))
         if not candidates:
-            raise ValueError(f"No training checkpoints found in {ckpt_roots[0]}")
+            if any((root / "latest.json").exists() for root in ckpt_roots):
+                raise ValueError(f"Cannot resolve latest training checkpoint in {run_dir}")
+            raise NoCheckpointsError(f"No training checkpoints found in {ckpt_roots[0]}")
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0][1]
 
@@ -1179,19 +1189,28 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
     return bundle
 
 
+def export_destination(output, extension, *, checkpoint=None):
+    """Resolve directory outputs and protect resume state before creating files."""
+    dest = Path(output)
+    if dest.is_dir() or (not dest.exists() and not dest.suffix):
+        dest = dest / f"model{extension}"
+    resolved = dest.resolve()
+    if (any(parent.name.lower() in CHECKPOINT_DIR_NAMES for parent in resolved.parents)
+            or (checkpoint is not None and resolved.is_relative_to(Path(checkpoint).resolve()))
+            or (resolved.exists() and (resolved.name == "state.pt" or resolved.match("rank-*.pt")
+                                        or resolved.stat().st_nlink > 1))):
+        raise ValueError(f"Cannot export into a training checkpoint: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
 def export_checkpoint_bundle(checkpoint_dir: Path | str, output_dir: Path | str, include_example_inputs: bool = False) -> tuple[Path, Path]:
     """Export an EMA inference bundle (model.pt + model.sha256) to output directory or file path."""
     import torch
     ckpt_dir = Path(checkpoint_dir).resolve()
     bundle = extract_ema_bundle(ckpt_dir, include_example_inputs=include_example_inputs)
 
-    dest = Path(output_dir).resolve()
-    if dest.is_dir() or (not dest.exists() and dest.suffix == ""):
-        dest.mkdir(parents=True, exist_ok=True)
-        dest = dest / "model.pt"
-    else:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-
+    dest = export_destination(output_dir, ".pt", checkpoint=ckpt_dir).resolve()
     checksum_path = dest.with_name("model.sha256") if dest.name == "model.pt" else dest.with_suffix(".sha256")
     temp_pt = dest.with_name(dest.name + ".tmp")
     temp_sha = checksum_path.with_name(checksum_path.name + ".tmp")
@@ -1217,13 +1236,7 @@ def export_checkpoint_bundle(checkpoint_dir: Path | str, output_dir: Path | str,
 def atomic_copy_bundle(source_pt: Path | str, sha256_hex: str, output_dir: Path | str) -> tuple[Path, Path]:
     """Atomically copy an existing inference bundle and write its SHA-256 sidecar without importing torch."""
     src = Path(source_pt).resolve()
-    dest = Path(output_dir).resolve()
-    if dest.is_dir() or (not dest.exists() and dest.suffix == ""):
-        dest.mkdir(parents=True, exist_ok=True)
-        dest = dest / "model.pt"
-    else:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-
+    dest = export_destination(output_dir, ".pt").resolve()
     checksum_path = dest.with_name("model.sha256") if dest.name == "model.pt" else dest.with_suffix(".sha256")
     temp_pt = dest.with_name(dest.name + ".tmp")
     temp_sha = checksum_path.with_name(checksum_path.name + ".tmp")

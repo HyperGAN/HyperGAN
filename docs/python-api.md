@@ -174,7 +174,12 @@ hg.export("runs/experiment_1", output="models/gen.safetensors", format="safetens
 hg.export("runs/experiment_1", output="models/gen.onnx", format="onnx")
 ```
 
+Use `checkpoint=1` or `checkpoint=path_to_state_pt` to select a training step. A second positional filename is an output shortcut. Keep destinations outside the training checkpoint directories. Exporting the two files above writes `gen.sha256` for the bundle and `gen.safetensors.sha256` for the weights.
+
 ### `hg.load_bundle(...) -> LoadedGenerator`
+
+When given a run, HyperGAN selects the latest training checkpoint by default. A failed integrity check raises an error. Only a run without checkpoints falls back to the published bundle. Pass the exported file directly to select that version. Both Python and CLI readers verify its checksum when present.
+
 Loads an exported `.pt` bundle as an autonomous `torch.nn.Module`:
 ```python
 generator = hg.load_bundle("models/gen.pt", device="cuda")

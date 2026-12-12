@@ -37,16 +37,33 @@ def _redact_example_input(value):
     return {"type": type(value).__name__, "redacted": True}
 
 
-def _verify_sha256_file(bundle_path: Path, sha_path: Path) -> str:
-    """Verify bundle_path against an existing .sha256 file; reject empty, truncated, or mismatched digests."""
+def _verify_sha256_file(bundle_path: Path, sha_path: Path, *, stream=None) -> str:
+    """Check the digest of the same bytes that will be deserialized."""
     raw = sha_path.read_text(encoding="utf-8").strip()
     expected = raw.split()[0] if raw else ""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
         raise ValueError(f"Inference artifact hash mismatch: invalid or empty checksum in {sha_path.name}")
-    actual = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+    if stream is None:
+        from .checkpoints import file_sha256
+        actual = file_sha256(bundle_path)
+    else:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != expected.lower():
         raise ValueError("Inference artifact hash mismatch")
     return expected.lower()
+
+
+def read_inference_bundle(path, *, device="cpu", require_checksum=False):
+    """Verify a bundle's adjacent digest when present, including direct file loads."""
+    path = Path(path)
+    checksum = path.with_suffix(".sha256")
+    with path.open("rb") as stream:
+        if require_checksum or checksum.is_file():
+            digest = _verify_sha256_file(path, checksum, stream=stream)
+        else:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        return torch.load(stream, map_location=device, weights_only=True), digest
 
 
 def bundle_state(trainer, batch, include_example_inputs: bool = False):
@@ -239,12 +256,7 @@ def _sample(run_dir, count, seed, output, *, inputs, checkpoint=None, default_im
     if is_direct_bundle:
         path = run_dir
         bundle_dir = run_dir.parent
-        stem_sha = run_dir.with_suffix(".sha256")
-        if stem_sha.is_file():
-            expected = _verify_sha256_file(path, stem_sha)
-        else:
-            expected = hashlib.sha256(path.read_bytes()).hexdigest()
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        state, expected = read_inference_bundle(path)
     else:
         bundle_dir = run_dir
         published_bundle = False
@@ -270,8 +282,7 @@ def _sample(run_dir, count, seed, output, *, inputs, checkpoint=None, default_im
             path = target_bundle
             if not path.is_file():
                 raise ValueError("Published inference artifact is missing")
-            expected = _verify_sha256_file(path, bundle_dir / "model.sha256")
-            state = torch.load(path, map_location="cpu", weights_only=True)
+            state, expected = read_inference_bundle(path, require_checksum=True)
     if not isinstance(state, dict) or state.get("schema_version") != 1 or state.get("kind") != "ema-inference":
         raise ValueError("Unsupported inference artifact schema")
     for key in ("config", "components", "model_states", "prior", "example_inputs"):
@@ -532,7 +543,7 @@ class LoadedGenerator(torch.nn.Module, dict):
         from .recipes import execution_device
         self.device = execution_device(device, fallback=True)
         if isinstance(bundle, (str, Path)):
-            bundle = torch.load(bundle, map_location=self.device, weights_only=True)
+            bundle, _ = read_inference_bundle(bundle, device=self.device)
         dict.__init__(self, bundle)
         self.config = bundle.get("config", {})
         self.components = bundle.get("components", {})
@@ -782,7 +793,7 @@ def export_generator(run_dir: Path | str, output_path: Path | str | None = None,
                      format: str = "bundle", include_example_inputs: bool = False,
                      checkpoint: str = "latest", device: str = "cpu") -> Path:
     """Export standalone generator across bundle, safetensors, pt2, or onnx formats."""
-    from .checkpoints import resolve_checkpoint, extract_ema_bundle
+    from .checkpoints import resolve_checkpoint, extract_ema_bundle, export_destination
     from .api import _run_path
 
     valid_formats = ("bundle", "safetensors", "pt2", "onnx")
@@ -796,15 +807,7 @@ def export_generator(run_dir: Path | str, output_path: Path | str | None = None,
     ext_map = {"bundle": ".pt", "safetensors": ".safetensors", "pt2": ".pt2", "onnx": ".onnx"}
     target_ext = ext_map[format]
 
-    if output_path is None:
-        dest = resolved_run / f"model{target_ext}"
-    else:
-        dest = Path(output_path)
-        if dest.is_dir() or (not dest.exists() and dest.suffix == ""):
-            dest.mkdir(parents=True, exist_ok=True)
-            dest = dest / f"model{target_ext}"
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = export_destination(output_path if output_path is not None else resolved_run, target_ext, checkpoint=ckpt_dir)
 
     if format == "bundle":
         temp_pt = dest.with_suffix(".pt.tmp")
@@ -874,7 +877,7 @@ def export_generator(run_dir: Path | str, output_path: Path | str | None = None,
             meta["prior_extra_state"] = json.dumps(prior_extra_state)
         safetensors.torch.save_file(tensors, dest, metadata=meta)
         digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-        chk = dest.with_suffix(".sha256")
+        chk = dest.with_name(dest.name + ".sha256")
         chk.write_text(digest + "\n", encoding="utf-8")
         return dest
 

@@ -638,7 +638,7 @@ def _parser():
     validate = commands.add_parser("validate", help="Validate a project without loading training dependencies")
     validate.add_argument("path", type=Path)
     validate.add_argument("--runtime", action="store_true",
-                          help="also construct the recipe in bounded CPU/CUDA workers (requires train extra)")
+                          help="construct the trainer in CPU/CUDA workers without drawing a batch or training (requires train extra)")
     validate.add_argument("--profile", type=Path, default=None,
                           help="execution-profile TOML file for --runtime preflight")
     validate.add_argument("--data", action="store_true",

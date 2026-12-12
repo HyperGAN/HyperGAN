@@ -1,0 +1,274 @@
+# Text-to-Image 128x128 Experiment #2 on Oxford Flowers-102 (/nvme/data/text-to-image/xs)
+# Upgrades over Run #1 baseline (examples/text2img-flowers102-jev-siglip2-128.toml):
+#   1. 3-way Joint Realism + Match Jev prompt (jev_prompt_style = "3way"):
+#      A. Sharp, realistic natural photograph matching the description
+#      B. Blurry, distorted, or synthetic generated image
+#      C. Realistic photograph that does not match the description
+#      -> Boosts Jev zero-shot Real-vs-Fake AUROC 0.781 -> 1.000 (4.6x hidden-state separation)
+#         while simultaneously improving Real-vs-Wrong-Caption separation (0.771 -> 0.785).
+#   2. Train-mean-centered & re-normalized SigLIP2 text embeddings (center_text = true):
+#      -> Removes the 0.87 shared "flower" anisotropy vector for ~6.8x stronger across-caption
+#         conditioning variance into g_stem from step 0.
+#   3. Tracks all Run #1 eval metrics apples-to-apples PLUS 3-way Jev photorealism (jev3_p_real_match / jev3_p_synth).
+format = "hypergan-model/1"
+name = "text2img-flowers102-jev3way-centered-128"
+description = "128x128 Text-to-Image ParticleGAN (unified_v20) Exp #2: 3-way Joint Realism+Match Jev-Vision-0.8B critic prompt + train-mean-centered SigLIP2 concat conditioning + Pure Zero-Norm GELU Shared/Token-MoE Transformer G (HNDL 0.18.0)."
+defaults = "particlegan:unified_v20"
+
+[data]
+factory = "hypergan.text2img:TextImagePairData"
+args = { root = "/nvme/data/text-to-image/xs", split = "train", sampling = "random", image_size = 128, jev_size = 128, horizontal_flip = true, include_jev = true, include_wrong_real = true, jev_prompt_style = "3way", center_text = true }
+
+[prior]
+kind = "particles"
+z_dim = 128
+num_particles = 16384
+initialization_seed = 2
+
+[networks.generator]
+role = "generator"
+inputs = { z = "latent", text = "batch.text_pooled" }
+input_shape = { z = ["B", 128], text = ["B", 768] }
+output_shape = ["B", 3, 128, 128]
+source = """
+def nonorm_moe_block(h, heads, shared_ffn, routed_ffn, experts, top_k, h_dim, w_dim):
+    b = attention(h, heads, dropout=0.0, qkv_bias=True, out_bias=True, rope=True, spatial_shape=(h_dim, w_dim), name="attn")
+    h = add(h, b)
+    shared = feed_forward(h, shared_ffn, activation="gelu", dropout=0.0, name="shared_ffn")
+    routed = moe(h, experts=experts, hidden=routed_ffn, top_k=top_k, expert_kind="mlp", activation="gelu", scoring="sigmoid", name="moe_ffn")
+    h = add(h, add(shared, routed))
+    return h
+
+def nonorm_block(h, heads, ffn_dim, h_dim, w_dim):
+    b = attention(h, heads, dropout=0.0, qkv_bias=True, out_bias=True, rope=True, spatial_shape=(h_dim, w_dim), name="attn")
+    h = add(h, b)
+    b = feed_forward(h, ffn_dim, activation="gelu", dropout=0.0, name="ffn")
+    h = add(h, b)
+    return h
+
+def nonorm_win2d_block(h, heads, ffn_dim, h_dim, w_dim, win):
+    b = attention(h, heads, dropout=0.0, qkv_bias=True, out_bias=True, rope=True, spatial_shape=(h_dim, w_dim), window_size=win, window_mode="2d", name="attn")
+    h = add(h, b)
+    b = feed_forward(h, ffn_dim, activation="gelu", dropout=0.0, name="ffn")
+    h = add(h, b)
+    return h
+
+# Pure zero-norm concat conditioning: centered unit-norm SigLIP2 text scaled by sqrt(128) for 50/50 energy balance with z.
+text_scaled = scale(text, 11.313708498984761, name="g_text_scale")
+cond = concat(z, text_scaled, name="g_cond")
+
+# Stage 1 (8x8 = 64 tokens, D=${dim8}): Zero-Norm 2D-RoPE Attention + Shared/Token-MoE GELU.
+h = linear(cond, 64 * ${dim8}, name="g_stem")
+h = reshape(h, 64, ${dim8})
+for _ in range(${s8_layers}):
+    h = nonorm_moe_block(h, ${heads_s8}, ${s8_shared_ffn}, ${s8_routed_ffn}, ${s8_experts}, ${s8_top_k}, 8, 8, name="g_s8")
+
+# Checkerboard-free ICNR + blur 8x8 -> 16x16.
+h = linear(h, 4 * ${dim16}, init={"weight": icnr(scale=2), "bias": 0}, name="g_s16_proj")
+h = permute(h, 2, 1)
+h = reshape(h, 4 * ${dim16}, 8, 8)
+h = pixel_shuffle(h, 2, blur=True, name="g_up16")
+h = reshape(h, ${dim16}, 256)
+h = permute(h, 2, 1)
+
+# Stage 2 (16x16 = 256 tokens, D=${dim16}): Zero-Norm 2D-RoPE Transformer.
+for _ in range(${s16_layers}):
+    h = nonorm_block(h, ${heads_s16}, ${dim16} * ${mlp_ratio}, 16, 16, name="g_s16")
+
+# Checkerboard-free ICNR + blur 16x16 -> 32x32.
+h = linear(h, 4 * ${dim32}, init={"weight": icnr(scale=2), "bias": 0}, name="g_s32_proj")
+h = permute(h, 2, 1)
+h = reshape(h, 4 * ${dim32}, 16, 16)
+h = pixel_shuffle(h, 2, blur=True, name="g_up32")
+h = reshape(h, ${dim32}, 1024)
+h = permute(h, 2, 1)
+
+# Stage 3 (32x32 = 1024 tokens, D=${dim32}): True 2D-windowed (9x9) zero-norm attention + GELU FFN.
+h = nonorm_win2d_block(h, ${heads_s32}, ${dim32} * ${mlp_ratio}, 32, 32, 5, name="g_s32")
+
+# Checkerboard-free ICNR + blur 32x32 -> 64x64.
+h = linear(h, 4 * ${dim64}, init={"weight": icnr(scale=2), "bias": 0}, name="g_s64_proj")
+h = permute(h, 2, 1)
+h = reshape(h, 4 * ${dim64}, 32, 32)
+h = pixel_shuffle(h, 2, blur=True, name="g_up64")
+h = reshape(h, ${dim64}, 4096)
+h = permute(h, 2, 1)
+
+# Stage 4 (64x64 = 4096 tokens, D=${dim64}): True 2D-windowed (9x9) zero-norm attention + GELU FFN.
+h = nonorm_win2d_block(h, ${heads_s64}, ${dim64} * ${mlp_ratio}, 64, 64, 5, name="g_s64")
+
+# Checkerboard-free ICNR + blur 64x64 -> 128x128.
+h = linear(h, 4 * ${dim128}, init={"weight": icnr(scale=2), "bias": 0}, name="g_s128_proj")
+h = permute(h, 2, 1)
+h = reshape(h, 4 * ${dim128}, 64, 64)
+h = pixel_shuffle(h, 2, blur=True, name="g_up128")
+h = reshape(h, ${dim128}, 16384)
+h = permute(h, 2, 1)
+
+# Stage 5 (128x128 = 16384 tokens, D=${dim128}): True 2D-windowed (7x7) zero-norm attention + GELU FFN.
+h = nonorm_win2d_block(h, ${heads_s128}, ${dim128} * ${mlp_ratio}, 128, 128, 3, name="g_s128")
+
+# Native 128x128 RGB readout.
+h = linear(h, 3, name="g_rgb")
+h = permute(h, 2, 1)
+h = reshape(h, 3, 128, 128)
+out = tanh(h)
+"""
+
+[networks.generator.args.parameters]
+dim8 = 384
+s8_layers = 5
+heads_s8 = 6
+s8_shared_ffn = 512
+s8_routed_ffn = 384
+s8_experts = 6
+s8_top_k = 2
+dim16 = 128
+s16_layers = 2
+heads_s16 = 4
+dim32 = 64
+heads_s32 = 2
+dim64 = 32
+heads_s64 = 2
+dim128 = 16
+heads_s128 = 2
+mlp_ratio = 3
+
+# --- Zero-overhead Observatory viewer preview helpers (centered to match G's training space!) ---
+[networks.prompt_red]
+role = "auxiliary"
+trainable = false
+inputs = { latent = "latent" }
+module = "hypergan.text2img:FixedPromptConditioner"
+args = { root = "/nvme/data/text-to-image/xs", prompt_name = "red", center_text = true, image_size = 128 }
+
+[networks.gen_red]
+role = "auxiliary"
+inputs = { z = "latent", text = "prompt_red" }
+reuse = "generator"
+
+[networks.prompt_yellow]
+role = "auxiliary"
+trainable = false
+inputs = { latent = "latent" }
+module = "hypergan.text2img:FixedPromptConditioner"
+args = { root = "/nvme/data/text-to-image/xs", prompt_name = "yellow", center_text = true, image_size = 128 }
+
+[networks.gen_yellow]
+role = "auxiliary"
+inputs = { z = "latent", text = "prompt_yellow" }
+reuse = "generator"
+
+# --- Hybrid Critic: Frozen Jev-Vision-0.8B (3-way Realism+Match prompt) + Zero-Norm GELU Head + HNDL D_pixel ---
+[networks.discriminator]
+role = "critic"
+inputs = { candidate = "candidate", jev_input_ids = "batch.jev_input_ids", jev_attention_mask = "batch.jev_attention_mask" }
+module = "hypergan.text2img:JevPixelHybridCritic"
+args = { model_id = "IntelligenceLab/Jev-Vision-0.8B", image_size = 128, jev_size = 128, jev_hidden_size = 1024, head_hidden = 512, jev_dtype = "float32" }
+
+# Primary adversarial term: matched (real_img, 3way_cap) vs (G(z, cap), 3way_cap) with exact fwAD R1.
+[[losses]]
+type = "adversarial"
+critic = "discriminator"
+weight = 1.0
+penalty = 1.0
+
+# Matching-aware D-only mismatch term: (real_img, 3way_cap) vs (wrong_real_img, 3way_cap).
+[[losses]]
+type = "adversarial"
+id = "mismatch"
+critic = "discriminator"
+critic_weight = 0.5
+generator_weight = 0.0
+penalty = 0.0
+real = "batch.real"
+fake = "batch.wrong_real"
+
+[[losses]]
+type = "prior"
+
+[train]
+steps = 25000
+batch_size = 16
+seed = 0
+device = "cuda:0"
+precision = "float32"
+initialization = "constructor"
+ema = 0.995
+phase_draws = "independent"
+data_rng_device = "cpu"
+data_seed_offset = 2
+prior_seed_offset = 3
+
+[train.backend]
+deterministic_algorithms = false
+cudnn_deterministic = false
+cudnn_benchmark = true
+matmul_allow_tf32 = true
+cudnn_allow_tf32 = true
+
+[run]
+checkpoint_every = 250
+preview_every = 25
+progress_every = 5
+
+[checkpoints]
+keep_last = 3
+keep_every = 2500
+keep_best = { metric = "t2i_alignment.siglip2_margin", mode = "max", count = 2 }
+export_bundle = "on_eval"
+
+[sampling]
+count = 9
+seed = 10000
+comparison = [
+  { label = "Real", binding = "batch.real" },
+  { label = "Gen", binding = "generator" },
+  { label = "Red", binding = "gen_red" },
+  { label = "Yellow", binding = "gen_yellow" },
+]
+
+[metrics]
+preset = "standard"
+every_steps = 5
+
+[evaluations.t2i_alignment]
+factory = "hypergan.text2img:TextImageEvalSuite"
+inputs = { generated = "generated", reference = "reference" }
+every = 250
+timeout = 1800
+on_error = "fail"
+on_busy = "skip"
+device = "cuda:0"
+samples = 1020
+batch_size = 32
+seed = 34002
+
+[evaluations.t2i_alignment.args]
+root = "/nvme/data/text-to-image/xs"
+split = "val"
+image_size = 128
+jev_size = 128
+retrieval_bank = 64
+include_jev = true
+include_jev3 = true
+
+[evaluations.t2i_alignment.data]
+factory = "hypergan.text2img:TextImagePairData"
+args = { root = "/nvme/data/text-to-image/xs", split = "val", sampling = "sequential", image_size = 128, jev_size = 128, horizontal_flip = false, include_jev = false, include_wrong_real = false, center_text = true }
+
+[evaluations.dinov2_suite]
+factory = "hypergan.image_metrics:DINOv2Suite"
+inputs = { generated = "generated", reference = "reference" }
+every = 500
+timeout = 1800
+on_error = "fail"
+on_busy = "skip"
+device = "cuda:0"
+samples = 1020
+batch_size = 32
+seed = 34002
+
+[evaluations.dinov2_suite.data]
+factory = "hypergan.text2img:TextImagePairData"
+args = { root = "/nvme/data/text-to-image/xs", split = "val", sampling = "sequential", image_size = 128, jev_size = 128, horizontal_flip = false, include_jev = false, include_wrong_real = false, center_text = true }

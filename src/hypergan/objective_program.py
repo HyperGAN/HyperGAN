@@ -197,7 +197,7 @@ def _phase_detaches(route, phase):
         raise ValueError(f"Unsupported adversarial phase {phase}") from None
 
 
-def score_candidate(term, candidate, context, graph, phase, *, module=None, noise=(0, None), bf16=None):
+def score_candidate(term, candidate, context, graph, phase, *, module=None, noise=(0, None), bf16=None, condition_overrides=None):
     """Score one sample using that phase's route detach records.
 
     ``module`` replaces the term's critic (the penalty passes its EMA critic).
@@ -217,6 +217,9 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
     live = None
     kwargs = {}
     for route in term.routes:
+        if condition_overrides is not None and route.path != "candidate" and route.argument in condition_overrides:
+            kwargs[route.argument] = detach(condition_overrides[route.argument])
+            continue
         if _phase_detaches(route, phase):
             kwargs[route.argument] = detach(graph.resolve(route.path, detached))
             continue
@@ -232,14 +235,24 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
     return graph.call_critic(active_module, kwargs, source_candidate=source_candidate, bf16=bf16)
 
 
+def critic_conditioning_kwargs(term, context, graph):
+    """Resolve detached non-candidate conditioning tensors for a conditional critic penalty."""
+    non_candidate = [route for route in term.routes if route.path != "candidate"]
+    if not non_candidate:
+        return {}
+    detached = detach(context)
+    return {route.argument: detach(graph.resolve(route.path, detached)) for route in non_candidate}
+
+
 def make_scored_critic(term, context, graph, *, noise=(0, None)):
     """Wrap ``term.module`` in ``ScoredCritic`` with dynamic ``.bf16`` parity."""
     from .training import ScoredCritic
     use_bf16 = bool(graph._training_bf16_active and graph.uses_bf16(term.module))
     critic = ScoredCritic(term.module, None, bf16=use_bf16)
-    critic.score = lambda module, value, _critic=critic: score_candidate(
+    critic.score = lambda module, value, _critic=critic, **condition_overrides: score_candidate(
         term, value, context, graph, "critic",
         module=module, noise=noise, bf16=_critic.bf16,
+        condition_overrides=condition_overrides or None,
     )
     return critic
 
@@ -939,7 +952,8 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
 
     def penalty(term, real, fake):
         critic = make_scored_critic(term, context, trainer.graph, noise=(input_std, stream))
-        return invoke_critic_penalty(term.penalty_fn, critic, real, fake)
+        cond_kwargs = critic_conditioning_kwargs(term, context, trainer.graph)
+        return invoke_critic_penalty(term.penalty_fn, critic, real, fake, **cond_kwargs)
     thermal_coordinator = getattr(trainer, "thermal_coordinator", None)
     if thermal_coordinator is not None:
         thermal_coordinator.synchronize()

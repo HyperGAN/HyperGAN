@@ -10,11 +10,12 @@ import pytest
 
 from hypergan.config import load_config, resolve_config
 from hypergan.metrics import objective_id
+from hypergan.particlegan_integration import parse_particlegan_defaults
 from hypergan.model_description import describe_config, describe_run
 
 ALL_EXAMPLES = sorted(Path(__file__).resolve().parents[2].joinpath('examples').glob('*.toml'))
 RELEASED_EXAMPLES = [path for path in ALL_EXAMPLES
-                     if tomllib.loads(path.read_text()).get('defaults') == 'particlegan']
+                     if parse_particlegan_defaults(tomllib.loads(path.read_text(encoding='utf-8')).get('defaults'))[0]]
 LOCAL_PATH = re.compile(r'"(?:/home|/mnt|/root|/Users|~/)')
 
 

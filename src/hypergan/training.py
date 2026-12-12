@@ -288,7 +288,9 @@ class ScoredCritic(torch.nn.Module):
         self.score = score
         self.bf16 = bool(bf16)
 
-    def forward(self, candidate):
+    def forward(self, candidate, *condition, **condition_kwargs):
+        if condition or condition_kwargs:
+            return self.score(self.critic, candidate, *condition, **condition_kwargs)
         return self.score(self.critic, candidate)
 
 

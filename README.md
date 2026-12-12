@@ -113,6 +113,8 @@ hypergan train my_gan/configs/dcgan.toml -s train.batch_size=2 --steps 1 --run-d
 
 Omit `--resolution` to size the networks from image headers. Use `--data` to check the image inventory and `--runtime` to construct the trainer. The one-step training command also exercises batch loading, forward passes and an optimizer update.
 
+The `conditional` and `paired-image` starters use an ordinary image folder for restoration. The `low_resolution` network averages each 2×2 block and scales the result back up. Both the generator and critic receive this condition alongside the full-resolution training target. The paired starter adds an L1 reconstruction loss. For external pairs, use a data factory returning aligned `real` and `condition` tensors, change both condition bindings to `batch.condition` and remove `networks.low_resolution`. The `colorization` starter derives its grayscale input from RGB targets.
+
 ---
 
 ## CLI Tour

@@ -1013,6 +1013,35 @@ def test_foldlite_history_reopens_from_persisted_cursor_and_regenerates(tmp_path
     asyncio.run(scenario())
 
 
+def test_foldlite_history_rebuilds_beside_unmarked_legacy_cache(tmp_path):
+    from foldlitedb.database import Database
+
+    fixture_run(tmp_path, 3)
+
+    async def scenario():
+        service = await ObservationService(tmp_path, poll_seconds=.01).start()
+        try:
+            await caught_up(service)
+            job = service.bootstrap(MapSpec().revision, series=['loss/g_total'], bucket_steps=2)
+            # Populate the pre-0.6 path before the bootstrap task runs.
+            directory = service.view_cache_dir(MapSpec().revision)
+            directory.mkdir(parents=True, exist_ok=True)
+            legacy = directory / f'{job.key}.fold'
+            with Database(legacy) as database:
+                database.add({'value': 42}, source='projection', position=1)
+            original = legacy.read_bytes()
+
+            await job.task
+            assert job.error is None, job.error
+            assert sum(group['state']['count'] for group in job.result['groups']) == 3
+            assert legacy.read_bytes() == original
+            assert len(list(directory.glob('*.fold'))) == 2
+        finally:
+            await service.close()
+
+    asyncio.run(scenario())
+
+
 def test_foldlite_cached_history_revalidates_source_boundary(tmp_path):
     fixture_run(tmp_path, 3)
     async def scenario():

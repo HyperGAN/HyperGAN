@@ -21,11 +21,14 @@ def preset_resolution(width: int, height: int) -> int:
 
 def inspect_image_dataset(dataset_dir: Union[Path, str]) -> Dict[str, Any]:
     """Scan dataset directory using header-only inspection without decoding pixel buffers into RAM."""
-    from PIL import Image
-
     dataset_path = Path(dataset_dir).resolve()
     if not dataset_path.is_dir():
         raise ValueError(f"Dataset path is not a directory: {dataset_dir}")
+
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError("Image inspection requires Pillow. Install it with python -m pip install 'hypergan[train,image]'") from exc
 
     image_paths = []
     for dirpath, _, files in os.walk(dataset_path, followlinks=True):
@@ -578,7 +581,8 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
                     overwrite: bool = False,
                     device: str = "cuda",
                     template: str = "dcgan",
-                    resolution: Optional[int] = None) -> Path:
+                    resolution: Optional[int] = None, *,
+                    _new_workspace: bool = False) -> Path:
     """Generate and save a runnable hypergan-model/1 recipe for dataset_dir or template/resolution."""
     from .config import validate_device
     validate_device(device)
@@ -665,7 +669,8 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
             spec.setdefault("train", {})["device"] = device
     else:
         # Check workspace data path interpolation
-        ws_file = find_workspace(target_path) or find_workspace(Path.cwd())
+        # A new project will shadow its parent workspace once the recipe is ready.
+        ws_file = None if _new_workspace else find_workspace(target_path) or find_workspace(Path.cwd())
         if dataset_path is not None:
             root_str = str(dataset_path)
             if ws_file:
@@ -835,22 +840,9 @@ def init_project(
     proj_path = Path(project_dir).resolve()
     runs_dir = proj_path / "runs"
     configs_dir = proj_path / "configs"
-    proj_path.mkdir(parents=True, exist_ok=True)
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    configs_dir.mkdir(parents=True, exist_ok=True)
-
     ws_path = proj_path / "hypergan.toml"
-    if not ws_path.exists() or overwrite:
-        ws_text = (
-            "# HyperGAN Workspace Configuration\n"
-            "[workspace]\n"
-            "# Directory where training runs are stored (relative to this workspace)\n"
-            'runs_root = "runs"\n'
-            "# Naming pattern for new run directories (${name} uses -n/--name or falls back to ${stem})\n"
-            'run_dir = "${runs_root}/${name}"\n'
-        )
-        ws_path.write_text(ws_text, encoding="utf-8")
-
+    # Recipe generation validates the device, data, resolution and destination
+    # before it creates any directories or files.
     if output_config is not None:
         out_p = Path(output_config)
         cfg_target = out_p if out_p.is_absolute() else (proj_path / out_p)
@@ -864,7 +856,23 @@ def init_project(
         resolution=resolution,
         device=device,
         overwrite=overwrite,
+        _new_workspace=overwrite or not ws_path.exists(),
     )
+
+    proj_path.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    configs_dir.mkdir(parents=True, exist_ok=True)
+
+    if not ws_path.exists() or overwrite:
+        ws_text = (
+            "# HyperGAN Workspace Configuration\n"
+            "[workspace]\n"
+            "# Directory where training runs are stored (relative to this workspace)\n"
+            'runs_root = "runs"\n'
+            "# Naming pattern for new run directories (${name} uses -n/--name or falls back to ${stem})\n"
+            'run_dir = "${runs_root}/${name}"\n'
+        )
+        ws_path.write_text(ws_text, encoding="utf-8")
 
     return {
         "project_dir": str(proj_path),

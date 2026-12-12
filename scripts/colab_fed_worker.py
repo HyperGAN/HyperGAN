@@ -84,7 +84,7 @@ DEFAULT_CIFAR10_FAST_MIRROR = (
 )
 
 DEFAULT_RUNTIME_DEPS: tuple[str, ...] = (
-    "foldlitedb>=0.5.2,<0.6",
+    "foldlitedb>=0.6.0,<0.7",
     "zstandard>=0.23,<1",
     "aioquic>=1.2,<2",
     "safetensors>=0.8,<1",

@@ -210,6 +210,27 @@ def test_select_search_symlog_smoothing_range_and_responsive_accessibility(viewe
     assert not errors
 
 
+def test_theme_change_preserves_metrics_stream_and_live_progress(viewer):
+    page, control, condition, errors = viewer
+    login(page)
+    progress = page.get_by_role('progressbar', name='Training progress')
+    assert progress.evaluate('p => [p.value, p.max]') == [2, 100]
+    initial = len(control['streams'])
+    page.get_by_role('button', name='Switch to light theme').click()
+    assert page.locator('.chart-canvas canvas').count() == 3
+    assert page.locator('html').evaluate('el => getComputedStyle(el).colorScheme') == 'light'
+    assert page.locator('#g-loss').inner_text() == '0.5'
+    with condition:
+        control['step'] = 3
+        condition.notify_all()
+    page.locator('#stream-position[data-projection="3"]').wait_for()
+    assert progress.evaluate('p => p.value') == 3
+    assert len(control['streams']) == initial
+    page.get_by_role('link', name='Learning curves', exact=True).click()
+    page.locator('#section-nav a[href="#learning-curves"][aria-current="location"]').wait_for(timeout=5000)
+    assert not errors
+
+
 def test_pending_history_waits_for_stream_notification_without_polling(viewer):
     page,control,condition,errors=viewer
     control['pending']=True
@@ -887,6 +908,68 @@ def test_model_overview_dataflow_networks_and_layer_args_toggle(viewer):
     assert disc_viewer.locator('.model-layers-toggle').count() == 0
     assert disc_viewer.locator('tbody tr:not(.model-group)').count() == 4
     assert 'model=dinov3_vits16, freeze=true' in disc_viewer.locator('.model-args').first.text_content()
+    assert not errors
+
+
+def test_structured_loop_keeps_source_shapes_and_nested_navigation(viewer):
+    from hypergan.config import resolve_config
+    from hypergan.model_description import describe_run
+    page, control, _condition, errors = viewer
+    model = describe_run({'config': resolve_config({}), 'run_id': RUN})
+    generator = model['networks'][0]
+    generator['source'] = {
+        'text': 'def refine(h):\n    return linear(h, 8)\n\nh = loop(refine, h, steps=${depth})\n',
+        'parameters': {'depth': 3},
+    }
+    generator['graph'] = {
+        'status': 'built', 'parameters': {'total': 72, 'trainable': 72, 'frozen': 0},
+        'subgraphs': [
+            {'module_path': 'network', 'nodes': [
+                {'id': 'refine', 'op': 'loop', 'line': 4, 'params': 72,
+                 'out': {'h': ['B', 8]}, 'args': {'steps': 3}}]},
+            {'module_path': 'network.nodes.n_refine.body', 'nodes': [
+                {'id': 'proj', 'op': 'linear', 'line': 2, 'params': 72, 'out': {'out': ['B', 8]}}]},
+        ],
+    }
+    control['model'] = model
+    login(page)
+    card = page.locator('#model-net-generator')
+    pane = card.locator('.hndl-viewer')
+    card.locator('[data-op="loop"]').click()
+    call = pane.locator('.hndl-row[data-line="4"]')
+    assert '3 steps' in call.inner_text() and '[B, 8]' in call.inner_text()
+    call.press('Enter')
+    assert '100.0%' in pane.locator('.hndl-inspector').inner_text()
+    pane.get_by_role('button', name='Loop body · line 2').click()
+    assert pane.locator('.hndl-row[data-line="2"]').get_attribute('aria-expanded') == 'true'
+    assert 'proj' in pane.locator('.hndl-inspector').inner_text()
+    pane.get_by_role('button', name='Caller · line 4').click()
+    assert call.get_attribute('aria-expanded') == 'true'
+    pane.get_by_role('button', name='Table', exact=True).click()
+    assert 'refine / proj' in pane.locator('tbody').inner_text()
+    find = pane.get_by_role('searchbox')
+    find.fill('PROJ')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '2'
+    find.fill('refine')
+    assert pane.locator('.hndl-position').inner_text() == '1 of 2'
+    find.press('Enter')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '4'
+    find.press('Shift+Enter')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '1'
+    find.fill('missing')
+    assert pane.locator('.hndl-position').inner_text() == 'No matches'
+    find.press('Escape')
+    assert not find.input_value()
+    page.evaluate("Object.defineProperty(navigator, 'clipboard', { value: undefined })")
+    pane.get_by_role('button', name='Copy HNDL source').click()
+    plain = pane.get_by_label('HNDL source for manual copy')
+    assert plain.input_value() == generator['source']['text']
+    assert plain.evaluate('el => el.selectionEnd - el.selectionStart === el.value.length')
+    pane.get_by_role('button', name='Close manual copy').click()
+    assert plain.is_hidden()
+    page.set_viewport_size({'width': 390, 'height': 844})
+    assert pane.evaluate('el => el.scrollWidth <= el.clientWidth')
+    assert call.locator('code').evaluate('el => el.scrollWidth <= el.clientWidth')
     assert not errors
 
 

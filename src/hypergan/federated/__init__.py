@@ -36,6 +36,7 @@ from .config import (
 )
 
 _RUNTIME_SUBMODULES: tuple[str, ...] = (
+    "embedded",
     "guard",
     "state",
     "merge",
@@ -48,6 +49,8 @@ _RUNTIME_SUBMODULES: tuple[str, ...] = (
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EmbeddedMaster": ("embedded", "EmbeddedMaster"),
+    "EmbeddedWorker": ("embedded", "EmbeddedWorker"),
     "GuardDecision": ("guard", "GuardDecision"),
     "StrikeResult": ("guard", "StrikeResult"),
     "SwarmSubmissionGuard": ("guard", "SwarmSubmissionGuard"),
@@ -59,6 +62,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "EmbeddedMaster",
+    "EmbeddedWorker",
     "ROLES",
     "MERGE_RULES",
     "STALENESS_MODES",

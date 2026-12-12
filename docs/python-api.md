@@ -90,14 +90,14 @@ print("Trained to step:", result.step)
 ```
 
 ### Programmatic Early Stopping (`on_event`)
-The `on_event` callback receives real-time event dictionaries. Return `False` or raise `hg.StopTraining("reason")` to trigger a clean, graceful early stop with checkpoint commit:
+The `on_event` callback receives published events. A step limit takes effect at the first observed training event at or beyond the threshold. Return `False` or raise `hg.StopTraining("reason")` to stop cleanly and save a checkpoint.
 
 ```python
 def check_divergence(event):
     if event.get("event") == "train":
         metrics = event.get("metrics", {})
-        d_loss = metrics.get("loss_d", 0.0)
-        if d_loss > 10.0:
+        d_loss = metrics.get("loss/d_total")
+        if d_loss is not None and d_loss > 10.0:
             raise hg.StopTraining("Discriminator exploded")
         if event.get("step", 0) >= 5000:
             return False  # Graceful early stop
@@ -174,7 +174,12 @@ hg.export("runs/experiment_1", output="models/gen.safetensors", format="safetens
 hg.export("runs/experiment_1", output="models/gen.onnx", format="onnx")
 ```
 
+Use `checkpoint=1` or `checkpoint=path_to_state_pt` to select a training step. A second positional filename is an output shortcut. Keep destinations outside the training checkpoint directories. Exporting the two files above writes `gen.sha256` for the bundle and `gen.safetensors.sha256` for the weights.
+
 ### `hg.load_bundle(...) -> LoadedGenerator`
+
+When given a run, HyperGAN selects the latest training checkpoint by default. A failed integrity check raises an error. Only a run without checkpoints falls back to the published bundle. Pass the exported file directly to select that version. Both Python and CLI readers verify its checksum when present.
+
 Loads an exported `.pt` bundle as an autonomous `torch.nn.Module`:
 ```python
 generator = hg.load_bundle("models/gen.pt", device="cuda")

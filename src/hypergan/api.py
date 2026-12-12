@@ -1552,7 +1552,7 @@ def load_inference(target=None):
     Returns (state_dict, config_dict, ComponentGraph, prior, bundle_sha256).
     """
     import torch
-    from .artifacts import _restore_buffers, _verify_sha256_file
+    from .artifacts import _restore_buffers, read_inference_bundle
     from .recipes import ComponentGraph, make_prior
     from .config import resolve_config
 
@@ -1568,34 +1568,16 @@ def load_inference(target=None):
 
     if is_direct_pt:
         path = pt_path
-        checksum_path = pt_path.with_suffix(".sha256")
-        if checksum_path.is_file():
-            expected = _verify_sha256_file(path, checksum_path)
-        else:
-            expected = hashlib.sha256(path.read_bytes()).hexdigest()
     else:
-        bundle_dir = run_dir
         manifest_path = run_dir / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if manifest.get("bundle_path"):
-                    bp = Path(manifest["bundle_path"])
-                    bundle_dir = (bp if bp.is_absolute() else run_dir / bp).parent
-            except Exception:
-                pass
-        path = bundle_dir / "model.pt"
-        if not path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        bundle_path = manifest.get("bundle_path")
+        path = run_dir / (bundle_path or "model.pt")
+        if not bundle_path and not path.is_file():
             path = None
-        else:
-            sha_file = bundle_dir / "model.sha256"
-            if sha_file.is_file():
-                expected = _verify_sha256_file(path, sha_file)
-            else:
-                expected = hashlib.sha256(path.read_bytes()).hexdigest()
 
     if path is not None:
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        state, expected = read_inference_bundle(path)
     else:
         # No exported bundle: build it from the latest checkpoint in memory.
         # Loading never writes into the run; `hypergan export` does that.
@@ -1790,13 +1772,19 @@ def generate_run_slug(stem, parent_dir=None):
     return _gen_slug(stem, parent_dir=parent_dir)
 
 
-def export(run=None, checkpoint="latest", output=None, format="bundle", include_example_inputs=False, device="cpu"):
-    """Export a standalone EMA inference model bundle from a run checkpoint."""
-    if output is None and isinstance(checkpoint, (str, Path)):
-        ckpt_str = str(checkpoint).lower()
-        if ckpt_str.endswith(('.pt', '.safetensors', '.onnx', '.pt2', '.bin')):
-            output = checkpoint
-            checkpoint = "latest"
+def export(run=None, target=None, output=None, format="bundle", include_example_inputs=False, device="cpu", *, checkpoint=None):
+    """Export EMA weights. A positional filename is shorthand for output=."""
+    if target is not None:
+        if output is None and isinstance(target, (str, Path)) and str(target).lower().endswith(
+            (".pt", ".safetensors", ".onnx", ".pt2", ".bin")
+        ):
+            output = target
+        elif checkpoint is not None:
+            raise TypeError("Specify the checkpoint only once")
+        else:
+            checkpoint = target
+    if checkpoint is None:
+        checkpoint = "latest"
     from .artifacts import export_generator as _export
     return _export(run, output_path=output, format=format, include_example_inputs=include_example_inputs, checkpoint=checkpoint, device=device)
 
@@ -1839,36 +1827,27 @@ def extract_ema_bundle(checkpoint_dir, manifest=None):
 def load_bundle(path_or_run, *, checkpoint="latest", device="cpu"):
     """Load an exported .pt bundle file or extract the EMA bundle from a run checkpoint."""
     from .artifacts import LoadedGenerator
+    from .checkpoints import NoCheckpointsError, resolve_checkpoint as resolve_directory
+
     if isinstance(path_or_run, Run):
         run_dir = path_or_run.path
     else:
         p = Path(path_or_run)
-        if p.suffix.lower() == ".pt" or (p.is_file() and p.name.endswith(".pt")):
+        if p.suffix.lower() == ".pt":
             return LoadedGenerator(p, device=device)
-        run_dir = _run_path(path_or_run)
+        run_dir = p.resolve() if (p / "model.pt").is_file() else _run_path(path_or_run)
     try:
-        ckpt_dir = resolve_checkpoint(run_dir, target=checkpoint)
-        bundle_dict = extract_ema_bundle(ckpt_dir)
-        return LoadedGenerator(bundle_dict, device=device)
-    except (FileNotFoundError, ValueError):
-        if checkpoint == "latest":
-            manifest_path = run_dir / "manifest.json"
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    bp = manifest.get("bundle_path") if isinstance(manifest, dict) else None
-                    if bp:
-                        cand = Path(bp)
-                        if not cand.is_absolute():
-                            cand = run_dir / cand
-                        if cand.is_file():
-                            return LoadedGenerator(cand, device=device)
-                except Exception:
-                    pass
-            model_pt = run_dir / "model.pt"
-            if model_pt.is_file():
-                return LoadedGenerator(model_pt, device=device)
-        raise
+        ckpt_dir = resolve_directory(run_dir, target=checkpoint)
+    except NoCheckpointsError:
+        if checkpoint != "latest":
+            raise
+        manifest_path = run_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        bundle_path = manifest.get("bundle_path")
+        if not bundle_path and not (run_dir / "model.pt").is_file():
+            raise
+        return LoadedGenerator(run_dir / (bundle_path or "model.pt"), device=device)
+    return LoadedGenerator(extract_ema_bundle(ckpt_dir), device=device)
 
 
 def inspect(run=None):

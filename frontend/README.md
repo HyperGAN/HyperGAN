@@ -27,21 +27,27 @@ media remain downloadable without decoding or executing them.
 
 ## Branding
 
-HyperGAN follows the [255labs brand system](https://branding.255labs.xyz/)
-using the endorsed product model: its own name and HG icon, with a “by 255labs”
-signature. Both viewer pages load `web_assets/brand.css`, which maps the shared
-v1.0 tokens to the UI palette: Ink backgrounds, Graphite panels, Paper text,
-Stone secondary text, and Signal accents. Sky and Lilac distinguish data series;
-warnings and failures retain labeled semantic colors.
+HyperGAN follows the [255labs product UI guide](https://branding.255labs.xyz/ui/)
+with its own name and HG icon and a “by 255labs” signature. Both viewer pages
+load `web_assets/brand.css`, which maps the v2.0.0 semantic tokens to the shared
+layout and controls. `theme.js` applies the browser's saved preference before
+first paint. The viewer defaults to dark mode when storage is unavailable.
+Canvas charts read the CSS palette on startup and when the theme changes.
 
-Manrope Variable and IBM Plex Mono are bundled WOFF2 files, served from the same
-origin for offline use. The original outlined 255labs lockup and font files come
-from the guide's v1.0 brand kit. Its tokens are unchanged except for flattened
-font URLs to fit the viewer's asset route. Font licenses are alongside the fonts
-in `web_assets/Manrope-OFL.txt` and `web_assets/IBM-Plex-Mono-OFL.txt`.
-Preserve the lockup geometry, its 120px minimum width, and 16px clear space.
-`frontend/src/chart.js` mirrors the palette for Canvas charts; rebuild the bundle
-after changing it. SVGs and fonts are included in both wheel and source archives.
+The lockup, tokens, Manrope Variable and IBM Plex Mono come from the v2.0.0
+brand kit. Check downloads against the kit's SHA-256 manifest before flattening
+the font URLs to fit the asset route. The fonts and their licenses ship alongside
+the CSS for offline use. Preserve the lockup geometry, 120px minimum width and
+16px clear space.
+
+## Inline HNDL
+
+The model API records each HNDL GraphModule as a subgraph. The viewer joins
+loop bodies and block-MoE experts to their parent using the recorded module
+paths. Their source line numbers belong to the same file. Each child is
+scoped to its caller so that two experts can use the same node ID. Parent
+counts already include those weights. Independent graphs retain their own
+tables. See the [viewer guide](../docs/local-web.md#model-tab) for controls.
 
 ## Rebuild
 

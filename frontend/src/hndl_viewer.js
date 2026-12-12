@@ -71,6 +71,7 @@ export function isFrozenNode(item) {
 }
 
 const KEY_ARCHITECTURAL_OPS = new Set([
+  "loop", "moe_block",
   "attention", "cross_attention", "self_attention", "multi_head_attention",
   "transformer_block", "resblock", "residual_block",
   "conv", "conv2d", "conv1d", "conv_transpose", "conv_transpose2d",
@@ -85,22 +86,66 @@ export function isKeyNode(item) {
   return KEY_ARCHITECTURAL_OPS.has(op);
 }
 
+// module_graph records each HNDL GraphModule separately, but a loop body
+// and each block-MoE expert still use the enclosing source's line numbers.
+// Only join a single tree of these modules. Independent graphs may refer
+// to entirely different files, even when their line numbers overlap.
+function sourceGraph(graph) {
+  const subgraphs = graph?.subgraphs || [];
+  if (subgraphs.length <= 1) return subgraphs[0] || null;
+  const modules = new Map();
+  let root = null;
+  let count = 0;
+  const nodes = [];
+  // Parents have shorter paths. Keep the original order among siblings.
+  const ordered = [...subgraphs].sort((a, b) => String(a.module_path).length - String(b.module_path).length);
+  for (const sub of ordered) {
+    const path = sub.module_path;
+    if (!path || modules.has(path)) return null;
+    const child = /^(?:(.+)\.)?nodes\.n_([^.]+)\.(body|experts\.(\d+))$/.exec(path);
+    let scope = "";
+    let owner;
+    if (child) {
+      const [, parentPath = "(root)", id, kind, index] = child;
+      owner = modules.get(parentPath)?.find((item) => item.id === id);
+      if (owner?.op !== (kind === "body" ? "loop" : "moe_block")) return null;
+      const label = kind === "body" ? id : `${id}[${index}]`;
+      scope = [owner.scope, label].filter(Boolean).join(" / ");
+    } else {
+      if (root) return null;
+      root = sub;
+    }
+    const rows = (sub.nodes || []).map((item) => ({ ...item, scope, ownerLine: owner?.line }));
+    if (owner) owner.childLine ??= rows.find((item) => item.line > 0)?.line;
+    modules.set(path, rows);
+    nodes.push(...rows);
+    count += sub.node_count ?? rows.length;
+  }
+  // Parent operators already own the body/expert weights. The child rows
+  // explain those costs and must never increase the network total.
+  const total = graph.parameters?.total ?? root.parameters?.total ??
+    (root.nodes || []).reduce((sum, item) => sum + (item.params || 0), 0);
+  return { ...root, nodes, node_count: count, parameters: { total },
+    nodes_truncated: subgraphs.some((sub) => sub.nodes_truncated), nested: true };
+}
+
 export function resolveSourceAndSubgraph(entry) {
-  const subgraphs = entry?.graph?.subgraphs || [];
+  const subgraph = sourceGraph(entry?.graph);
+  if (!subgraph && entry?.graph?.subgraphs?.length) return null;
   const templates = entry?.templates || [];
-  if (entry?.source?.text !== undefined && subgraphs.length <= 1) {
+  if (entry?.source?.text !== undefined) {
     return {
       source: entry.source,
-      subgraph: subgraphs[0] || null,
+      subgraph,
       sourceKind: "source",
       label: entry.source.file || "inline HNDL",
       consumedTemplateIndex: -1,
     };
   }
-  if (entry?.source?.text === undefined && templates.length === 1 && subgraphs.length <= 1) {
+  if (templates.length === 1) {
     return {
       source: templates[0],
-      subgraph: subgraphs[0] || null,
+      subgraph,
       sourceKind: "template",
       label: templates[0].file || `template: ${templates[0].name || "HNDL"}`,
       consumedTemplateIndex: 0,
@@ -320,8 +365,8 @@ function summarizeLineNodes(nodes) {
   if (nodes.length > 1) {
     const firstOp = nodes[0].op;
     const sameOp = nodes.every((n) => n.op === firstOp);
-    const sameIdPrefix = sameOp && nodes.every((n, idx) => idx === 0 || n.id !== nodes[idx - 1].id);
-    multiKind = sameOp && sameIdPrefix ? "repeat" : "nested";
+    const instances = new Set(nodes.map((n) => `${n.scope || ""}/${n.id}`));
+    multiKind = sameOp && instances.size === nodes.length ? "repeat" : "nested";
   }
 
   // Pick the most informative category when multiple ops share a line (e.g., adaptive_norm + linear).
@@ -363,7 +408,7 @@ export function buildAnnotatedModel(sourceText, subgraph, { sections = [] } = {}
   const unmappedNodes = [];
   for (const item of allNodes) {
     const ln = item.line;
-    if (finite(ln) && ln >= 1 && ln <= rawLines.length) {
+    if (Number.isInteger(ln) && ln >= 1 && ln <= rawLines.length) {
       if (!byLine.has(ln)) byLine.set(ln, []);
       byLine.get(ln).push(item);
     } else {
@@ -673,7 +718,7 @@ function buildLineTooltip(row, totalParams) {
   return parts.join(" · ");
 }
 
-function renderInspector(row, totalParams, formatKeyArgs, onClose) {
+function renderInspector(row, totalParams, formatKeyArgs, onClose, onJump, lines) {
   const bar = el("div", undefined, "hndl-inspector");
   const head = el("div", undefined, "hndl-inspector-head");
   const s = row.summary;
@@ -682,7 +727,7 @@ function renderInspector(row, totalParams, formatKeyArgs, onClose) {
     titleParts.push(`${s.primary.id} · ${s.primary.op}`);
     if (s.primary.category && s.primary.category !== s.primary.op) titleParts.push(s.primary.category);
   } else if (s.multiKind === "repeat") {
-    titleParts.push(`${s.nodes.length}× ${s.primary.op} (loop unrolled)`);
+    titleParts.push(`${s.nodes.length}× ${s.primary.op}`);
   } else {
     titleParts.push(`${s.nodes.length} ops on line`);
   }
@@ -694,10 +739,14 @@ function renderInspector(row, totalParams, formatKeyArgs, onClose) {
   head.append(closeBtn);
   bar.append(head);
 
+  const jumps = new Map();
   const list = el("div", undefined, "hndl-inspector-nodes");
   for (const item of s.nodes) {
     const itemRow = el("div", undefined, "hndl-inspector-node");
     const cat = String(item.category || "other").replace(/[^a-z]/g, "");
+    if (item.scope) itemRow.append(el("span", item.scope, "hndl-scope"));
+    if (item.ownerLine) jumps.set(item.ownerLine, "Caller");
+    if (item.childLine) jumps.set(item.childLine, item.op === "loop" ? "Loop body" : "Expert");
     itemRow.append(
       el("span", item.id, "hndl-inspector-id"),
       el("span", item.op, `hndl-inspector-op model-op model-op-${cat}`),
@@ -730,6 +779,17 @@ function renderInspector(row, totalParams, formatKeyArgs, onClose) {
     list.append(itemRow);
   }
   bar.append(list);
+  if (jumps.size) {
+    const nav = el("div", undefined, "hndl-jumps");
+    for (const [line, label] of jumps) {
+      if (!Number.isInteger(line) || !lines[line - 1]?.summary) continue;
+      const btn = el("button", `${label} · line ${line}`, "hndl-tool-btn");
+      btn.type = "button";
+      btn.addEventListener("click", () => onJump(line));
+      nav.append(btn);
+    }
+    if (nav.childElementCount) bar.append(nav);
+  }
   return bar;
 }
 
@@ -768,6 +828,7 @@ function buildInlineTable(entry, subgraph, { formatKeyArgs, showAllDefault = fal
     for (const item of visible) {
       const tr = el("tr");
       const nameSpan = el("span", item.id);
+      if (item.scope) nameSpan.prepend(el("span", `${item.scope} / `, "hndl-scope"));
       if (item.explicit?.length) nameSpan.title = `explicit: ${item.explicit.join(", ")}`;
       const opSpan = el("span", item.op, `model-op model-op-${String(item.category || "other").replace(/[^a-z]/g, "")}`);
       if (item.category) opSpan.title = item.category;
@@ -794,7 +855,7 @@ function buildInlineTable(entry, subgraph, { formatKeyArgs, showAllDefault = fal
     }
     if (subgraph.nodes_truncated) {
       const tr = el("tr");
-      const td = el("td", `Showing the first ${nodes.length} nodes`);
+      const td = el("td", `The recording includes ${nodes.length} of ${subgraph.node_count} nodes.`);
       td.colSpan = 7;
       tr.append(td);
       tbody.append(tr);
@@ -862,6 +923,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     btn.dataset.viewMode = id;
     if (title) btn.title = title;
     btn.addEventListener("click", () => {
+      resetFind();
       mode = id;
       selectedLineNo = null;
       syncView();
@@ -883,7 +945,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
   }
   if (modeButtons.length > 1) controls.append(modeGroup);
 
-  const expandLabel = `Expand (${exactFmt.format(annotated.lines.length)})`;
+  const expandLabel = "Expand";
   const expandBtn = el("button", expandLabel, "hndl-tool-btn");
   expandBtn.type = "button";
   expandBtn.setAttribute("aria-pressed", "false");
@@ -900,18 +962,64 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
   const copyBtn = el("button", "Copy", "hndl-tool-btn");
   copyBtn.type = "button";
   copyBtn.title = "Copy HNDL source";
+  copyBtn.setAttribute("aria-label", "Copy HNDL source");
+  const copyStatus = el("span", "", "hndl-copy-status");
+  copyStatus.setAttribute("role", "status");
+  const plainSource = el("textarea", undefined, "hndl-plain-source");
+  plainSource.readOnly = true;
+  plainSource.hidden = true;
+  plainSource.setAttribute("aria-label", "HNDL source for manual copy");
+  let feedbackTimer;
   copyBtn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard?.writeText(String(source.text || ""));
-      copyBtn.textContent = "Copied";
-      window.setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-    } catch {
+    clearTimeout(feedbackTimer);
+    copyStatus.textContent = "";
+    if (!plainSource.hidden) {
+      plainSource.hidden = true;
       copyBtn.textContent = "Copy";
+      copyBtn.setAttribute("aria-label", "Copy HNDL source");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(String(source.text || ""));
+      copyStatus.textContent = "Copied";
+      feedbackTimer = setTimeout(() => { copyStatus.textContent = ""; }, 1600);
+    } catch {
+      // Clipboard API is often unavailable on a LAN over HTTP.
+      plainSource.value = source.text || "";
+      plainSource.hidden = false;
+      plainSource.focus();
+      plainSource.select();
+      copyStatus.textContent = "Source selected. Press Ctrl+C or ⌘C to copy.";
+      copyBtn.textContent = "Close";
+      copyBtn.setAttribute("aria-label", "Close manual copy");
     }
   });
   controls.append(copyBtn);
   toolbar.append(controls);
-  container.append(toolbar);
+  container.append(toolbar, copyStatus, plainSource);
+
+  const findBar = el("div", undefined, "hndl-find");
+  const find = el("input");
+  find.type = "search";
+  find.placeholder = "Find source or node ID";
+  find.setAttribute("aria-label", `Find in ${entry.name} HNDL`);
+  const position = el("span", "", "hndl-position");
+  position.setAttribute("role", "status");
+  const stepButton = (label, symbol, delta) => {
+    const btn = el("button", symbol, "hndl-tool-btn");
+    btn.type = "button";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.addEventListener("click", () => moveMatch(delta));
+    return btn;
+  };
+  const prev = stepButton("Previous matching line", "↑", -1);
+  const next = stepButton("Next matching line", "↓", 1);
+  findBar.append(find, position, prev, next);
+  container.append(findBar);
+  if (subgraph?.nested) {
+    container.append(el("p", "Loop and MoE totals include their nested layers. Shared weights count once.", "hndl-note"));
+  }
 
   const scrollFrame = el("div", undefined, "hndl-scroll-frame");
   const body = el("div", undefined, "hndl-body");
@@ -960,10 +1068,24 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     }
     inspectorSlot.append(
       renderInspector(row, annotated.totalParams, formatKeyArgs, () => {
+        body.querySelector(".hndl-row.is-selected")?.focus({ preventScroll: true });
         selectedLineNo = null;
         syncSelectionHighlight();
         syncInspector();
-      }),
+      }, (line) => {
+        resetFind();
+        selectedLineNo = line;
+        if (mode === "key") {
+          mode = "all";
+          syncView();
+        } else {
+          syncSelectionHighlight();
+          syncInspector();
+        }
+        const target = body.querySelector(`.hndl-row[data-line="${line}"]`);
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: "center" });
+      }, annotated.lines),
     );
     inspectorSlot.hidden = false;
   };
@@ -978,6 +1100,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     for (const rowEl of body.querySelectorAll(".hndl-row")) {
       const groupLn = Number(rowEl.dataset.groupLine || 0);
       rowEl.classList.toggle("is-selected", selectedLineNo !== null && groupLn === selectedLineNo);
+      if (groupLn) rowEl.setAttribute("aria-expanded", String(groupLn === selectedLineNo));
       const primaryRow = groupLn ? annotated.lines[groupLn - 1] : null;
       const matches = Boolean(activeOpFilter && primaryRow && rowMatchesOp(primaryRow, activeOpFilter));
       rowEl.classList.toggle("is-op-match", matches);
@@ -987,6 +1110,8 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
 
   const renderCodeView = () => {
     const viewport = el("div", undefined, "hndl-code-scroll");
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", `${entry.name} HNDL source`);
     viewport.tabIndex = 0;
     viewport.addEventListener("scroll", syncScrollFade, { passive: true });
 
@@ -1055,7 +1180,9 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
       if (row.groupLineNo) rowEl.dataset.groupLine = String(row.groupLineNo);
 
       if (isInteractive) {
-        rowEl.tabIndex = 0;
+        rowEl.tabIndex = row.summary ? 0 : -1;
+        rowEl.setAttribute("role", "button");
+        rowEl.setAttribute("aria-expanded", String(row.groupLineNo === selectedLineNo));
         const tip = buildLineTooltip(primaryGroupRow, annotated.totalParams);
         if (tip) rowEl.title = tip;
         const activate = () => {
@@ -1083,6 +1210,10 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
         codeCell.append(renderTokens(row.text, row.category, row.startParenDepth));
       }
       if (!isInteractive && row.text.length > 72) codeCell.title = row.text.trim();
+      const loop = row.summary?.nodes.find((n) => n.op === "loop");
+      if (finite(loop?.args?.steps)) {
+        codeCell.append(el("span", `${loop.args.steps} ${loop.args.steps === 1 ? "step" : "steps"}`, "hndl-steps"));
+      }
       rowEl.append(codeCell);
 
       // Col 3: Output tensor shape
@@ -1152,7 +1283,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
 
     viewport.append(grid);
     if (annotated.nodesTruncated) {
-      viewport.append(el("p", `Graph truncated at first ${(subgraph.nodes || []).length} nodes.`, "hndl-note"));
+      viewport.append(el("p", `The recording includes ${subgraph.nodes.length} of ${subgraph.node_count} nodes.`, "hndl-note"));
     }
     if (annotated.unmappedNodes.length && annotated.mappedNodeCount > 0) {
       viewport.append(
@@ -1192,27 +1323,80 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     }
   };
 
+  let matches = [];
+  let matchIndex = 0;
+  const moveMatch = (delta) => {
+    matches[matchIndex]?.classList.remove("is-current-match");
+    if (!matches.length) return;
+    matchIndex = (matchIndex + delta + matches.length) % matches.length;
+    const target = matches[matchIndex];
+    target.classList.add("is-current-match");
+    position.textContent = `${matchIndex + 1} of ${matches.length}`;
+    const viewport = body.querySelector(".hndl-code-scroll");
+    if (expanded) target.scrollIntoView({ block: "center" });
+    else viewport.scrollTop += target.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 52;
+  };
+
+  const resetFind = (clearInput = true) => {
+    matches[matchIndex]?.classList.remove("is-current-match");
+    matches = [];
+    matchIndex = 0;
+    position.textContent = "";
+    prev.hidden = next.hidden = true;
+    if (clearInput) find.value = "";
+    if (activeOpFilter) {
+      activeOpFilter = null;
+      syncSelectionHighlight();
+      container.dispatchEvent(new CustomEvent("highlight-op", { detail: null }));
+    }
+  };
+
+  const locate = (op = null) => {
+    const query = find.value.trim().toLowerCase();
+    resetFind(false);
+    if (!query && !op) return;
+    activeOpFilter = op;
+    if (op) container.dispatchEvent(new CustomEvent("highlight-op", { detail: op }));
+    if (mode !== "all") {
+      mode = "all";
+      syncView();
+    } else if (op) {
+      syncSelectionHighlight();
+    }
+    matches = [...body.querySelectorAll(".hndl-row")].filter((element) => {
+      const row = annotated.lines[Number(element.dataset.line) - 1];
+      if (op) return row.summary && rowMatchesOp(row, op);
+      return row.text.toLowerCase().includes(query) ||
+        row.summary?.nodes.some((n) => String(n.id).toLowerCase().includes(query));
+    });
+    prev.hidden = next.hidden = matches.length < 2;
+    if (matches.length) moveMatch(0);
+    else position.textContent = "No matches";
+  };
+  find.addEventListener("input", () => locate());
+  find.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      moveMatch(event.shiftKey ? -1 : 1);
+    }
+  });
+  container.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && (find.value || activeOpFilter)) {
+      event.preventDefault();
+      resetFind();
+    } else if (event.key === "Escape" && selectedLineNo) {
+      inspectorSlot.querySelector("button")?.click();
+    }
+  });
+  resetFind();
   syncView();
 
   // Allow op-summary chips on the card to highlight & jump to matching ops inside the viewer.
+  container.hasOp = (op) => annotated.lines.some((row) => row.summary && rowMatchesOp(row, op));
   container.highlightOp = (opName) => {
-    activeOpFilter = activeOpFilter === opName ? null : opName;
-    if (activeOpFilter && mode === "table" && !allUnmapped) {
-      mode = "all";
-      syncView();
-    } else {
-      syncSelectionHighlight();
-    }
-    if (activeOpFilter) {
-      const scroller = body.querySelector(".hndl-code-scroll");
-      const firstMatch = body.querySelector(".hndl-row.is-op-match");
-      if (scroller && firstMatch) {
-        const targetTop = Math.max(0, firstMatch.offsetTop - 48);
-        scroller.scrollTop = targetTop;
-        syncScrollFade();
-      }
-    }
-    return activeOpFilter;
+    const toggleOff = activeOpFilter === opName;
+    find.value = toggleOff ? "" : opName;
+    locate(toggleOff ? null : opName);
   };
 
   // Compact footer for template/source parameters (e.g. pretrained weights path & sha256)

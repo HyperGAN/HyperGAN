@@ -14,6 +14,8 @@ hypergan export runs/toy --format onnx -o models/onnx/toy.onnx
 hypergan export runs/toy --format safetensors -o models/weights/toy.safetensors
 ```
 
+Keep `toy.sha256` with `toy.pt` and `toy.safetensors.sha256` with `toy.safetensors`. Both exports can share a directory. If an earlier export overwrote the bundle checksum, export again from a trusted checkpoint.
+
 Use a fresh Python 3.12 environment for each serving example. Run the Python snippets from the directory containing `models/`.
 
 ## Python bundle
@@ -22,7 +24,7 @@ For an HNDL generator, install CPU Torch, HyperGAN, NumPy and HNDL. HyperGAN reb
 
 ```sh
 python -m pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan==2.4.0" "hndl==0.16.0" "numpy>=1.26,<3"
+python -m pip install "hypergan==2.5.0" "hndl==0.18.0" "numpy>=1.26,<3"
 ```
 
 ```python

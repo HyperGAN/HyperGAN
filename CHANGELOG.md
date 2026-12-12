@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Added the [December 11 quality audit](reports/astra-audit-2026-12-11.md) with checkpoint and export risks, starter recipe results and recommended regression tests.
+
 - Upgrade Foldlite DB to `>=0.6.0,<0.7`. The viewer rebuilds each historical view in a new cache on first use after the upgrade. Run files and checkpoints stay unchanged.
 - Update the runs list, training dashboard and charts to the 255labs v2 design system with a shared light or dark theme. Filter running or failed jobs in one click, return to a filtered list with Back, and follow progress and section navigation as training updates arrive.
 - Keep the inline HNDL viewer open for structured `loop` and block-MoE networks. Inspect nested shapes, jump between calls and bodies, and see the recorded step count without counting shared weights again.

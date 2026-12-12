@@ -113,6 +113,12 @@ The [guide](https://github.com/HyperGAN/HyperGAN/blob/6ba42364e1ff97db02c9e795ca
 
 Keep develop’s 0.18.x requirement on integration, explicitly select the intended formulation in both examples and assert the resolved recipe name in tests. Record the source revision for the historical 0.17.0 build. Verify exact resume separately before advising users to change dependencies on those runs.
 
+## Windows CI follow-up
+
+**Concurrent evaluation imports can fail while publishing the metric catalog.** The [Windows job on the audited develop commit](https://github.com/HyperGAN/HyperGAN/actions/runs/48925244526/job/150474036763) failed `test_import_scores_without_checkpoint_or_factory_is_atomic_and_idempotent`. Four threads imported the same scores eight times. Windows denied a catalog replacement, then denied the immediate read in the `PermissionError` handler in `evaluation_results.write_catalog`. The [preceding PR job](https://github.com/HyperGAN/HyperGAN/actions/runs/48924571407/job/150471784838) passed on the identical Git tree (`ccc78f28`). The test also passed locally on Linux.
+
+Treat this as an intermittent Windows failure. Add a deterministic test that temporarily denies both replacement and the first read. Retry only transient access errors within a short bound and verify that every caller receives one identical receipt. Preserve errors for conflicting data and persistent permission failures.
+
 ## Verification record
 
 The main test environment used Linux, Python 3.12.14, CPU Torch 2.14.0, TorchVision 0.29.0, HNDL 0.18.1, ParticleGAN 0.18.0 and Foldlite DB 0.6.0. Tests imported the installed wheel outside the checkout. The feature tests used an archive of the feature commit with the develop dependencies and separately with ParticleGAN 0.17.0, HNDL 0.18.0 and Foldlite DB 0.5.2. The two saved-run loader checks used the existing Python 3.14 environment with Transformers 5.20.2 and CPU mapping.
@@ -121,10 +127,11 @@ The main test environment used Linux, Python 3.12.14, CPU Torch 2.14.0, TorchVis
 | --- | --- |
 | `uv build`, `twine check --strict`, `uv pip check` | Wheel and sdist passed, both stamped `ea6e227f` and clean. Core and full environments had compatible dependencies. |
 | Core wheel, `tests/foundation -m ""` | 1,506 passed, 3 skipped for optional training dependencies. The toy project scaffolded and validated. |
-| Fast CPU reference, unit, playbook and end-to-end tests | 2,313 passed on the first run. Two CUDA cases and one Zstandard case skipped. One signal test failed in a background shell that ignored SIGINT, then passed in the foreground. |
+| Fast CPU reference, unit, playbook and end-to-end tests | 2,315 passed across runs, 2 CUDA cases skipped. Of these, 2,313 passed initially. One signal test failed in a background shell that ignored SIGINT and passed in the foreground. The Zstandard case passed separately with `zstandard` 0.26.0. |
 | Structural checks with training dependencies | All 5 packaged recipes and all 17 top-level example TOMLs validated. |
 | Viewer, reducers and integration | 245 passed together. The one skipped teardown test passed separately with Wasmtime 51.0.0 installed. |
 | Browser and frontend | 66 Chromium tests passed with Playwright 1.64.1. All 29 Node tests passed and `npm run check` verified the bundled viewer. |
+| Documentation and repository checks | All 16 site tests passed. Strict site verification checked 59 HTML files with zero errors. All 12 repository consistency checks passed. |
 | CPU lifecycle and serving | Stopped `gaussian-grid` after step 1 and resumed to step 5. Read all four exports. On zero latents, maximum absolute differences from the Python bundle were 1.49e-8 for ONNX Runtime (four rows) and 1.12e-8 for PT2 (one row). SafeTensors exposed seven tensors and configuration metadata. |
 
 **Scope.** This review covers first use, training, recovery, serving and viewer checks. It excludes GPU and multi-host qualification, paid infrastructure, the heavy CPU reference selection and model-quality experiments. A successful update establishes that the workflow runs. It says little about training quality or convergence.

@@ -1444,6 +1444,7 @@ class WorkerRecord:
     sync_stall_ms_ema: float | None = None
     async_overlap_enabled: bool = False
     transport_proto: str = "tcp"
+    round_started: float = field(default_factory=time.monotonic, repr=False, compare=False)
 
 
 @dataclass
@@ -1749,6 +1750,7 @@ class FederatedCoordinatorServer:
         master_batch_size: int | None = None,
         master_precision: str | None = None,
         capability_validator: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
+        admission_validator: Callable[[str | None, tuple[str | None, ...]], str | None] | None = None,
         swarm_policy: dict[str, Any] | None = None,
         contract_payload: dict[str, Any] | None = None,
         on_swarm_event: Callable[[dict[str, Any]], None] | None = None,
@@ -1872,6 +1874,7 @@ class FederatedCoordinatorServer:
             str(master_precision) if master_precision is not None else None
         )
         self._capability_validator = capability_validator
+        self._admission_validator = admission_validator
         self._swarm_policy: dict[str, Any] | None = (
             dict(swarm_policy) if swarm_policy is not None else None
         )
@@ -2931,6 +2934,7 @@ class FederatedCoordinatorServer:
             if not is_unmerged:
                 self._total_syncs += 1
                 if rec is not None:
+                    rec.round_started = time.monotonic()
                     rec.sync_count += 1
                     rec.last_seen = now
                     rec.lease_deadline = now + self._worker_lease_seconds
@@ -3474,13 +3478,24 @@ class FederatedCoordinatorServer:
                                 break
                             self._cond.wait(timeout=remaining)
 
+            label_val = header.get("label") or cap_dict.get("label") or meta_dict.get("label")
+            if early_reply is None and self._admission_validator is not None:
+                # Admit under the roster lock after any snapshot wait. A joining
+                # peer already occupies a slot during its initial transfer.
+                occupied = tuple(
+                    r.label for r in self._workers.values() if r.active or r.state == "joining"
+                )
+                reason = self._admission_validator(label_val, occupied)
+                if reason is not None:
+                    early_reply = {"status": "mismatch", "error": reason}
+
+            if early_reply is None:
                 now = time.time()
                 session_id = uuid.uuid4().hex
                 stagger_peers_before = sum(
                     1 for r in self._workers.values() if r.active or r.state == "joining"
                 )
 
-                label_val = header.get("label") or cap_dict.get("label") or meta_dict.get("label")
                 hostname_val = header.get("hostname") or cap_dict.get("hostname") or meta_dict.get("hostname")
                 gpu_name_val = cap_dict.get("gpu_name") or meta_dict.get("gpu_name")
                 gpu_count_raw = cap_dict.get("gpu_count", meta_dict.get("gpu_count", 0))

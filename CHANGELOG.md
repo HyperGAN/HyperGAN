@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Keep the inline HNDL viewer open for structured `loop` and block-MoE networks. Inspect nested shapes, jump between calls and bodies, and see the recorded step count without counting shared weights again.
+
 ## 2.5.0 — 2026-12-11
 
 HyperGAN 2.5.0 upgrades the default training formulation to **ParticleGAN `0.18.0`** (`>=0.18.0,<0.19`, `DEFAULT_RECIPE = "unified_v20"`, 4-Law energy-optimal optimization with full single-GPU, DDP, and federated integration), upgrades **HNDL to `0.18.0`** (`>=0.18.0,<1`, adding block-level `moe(expert_macro, ...)` + `loop()` composition, `icnr(scale=...)` sub-pixel initialization, `pixel_shuffle(..., blur=True)` anti-aliased upsampling, and 2D Chebyshev spatial windowed attention), keeps **Foldlite DB `0.5.2`** (`>=0.5.2,<0.6`) and **`torch>=2.13,<3`**, and ships our new flagship zero-norm CIFAR-10 Transformer example (`examples/cifar10-pure-nonorm-gelu-moe-icnr-2dwin-dinov3-128.toml`, reaching `16.20` FID @ 57.5k steps) alongside `unified_v20` whitepaper DCGAN benchmark configs. Install with `python -m pip install "hypergan[all]==2.5.0"` after installing the matching Torch wheels for your hardware. [Installation](https://github.com/HyperGAN/HyperGAN/blob/v2.5.0/README.md#install)

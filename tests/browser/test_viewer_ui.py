@@ -890,6 +890,45 @@ def test_model_overview_dataflow_networks_and_layer_args_toggle(viewer):
     assert not errors
 
 
+def test_structured_loop_keeps_source_shapes_and_nested_navigation(viewer):
+    from hypergan.config import resolve_config
+    from hypergan.model_description import describe_run
+    page, control, _condition, errors = viewer
+    model = describe_run({'config': resolve_config({}), 'run_id': RUN})
+    generator = model['networks'][0]
+    generator['source'] = {
+        'text': 'def refine(h):\n    return linear(h, 8)\n\nh = loop(refine, h, steps=${depth})\n',
+        'parameters': {'depth': 3},
+    }
+    generator['graph'] = {
+        'status': 'built', 'parameters': {'total': 72, 'trainable': 72, 'frozen': 0},
+        'subgraphs': [
+            {'module_path': 'network', 'nodes': [
+                {'id': 'refine', 'op': 'loop', 'line': 4, 'params': 72,
+                 'out': {'h': ['B', 8]}, 'args': {'steps': 3}}]},
+            {'module_path': 'network.nodes.n_refine.body', 'nodes': [
+                {'id': 'proj', 'op': 'linear', 'line': 2, 'params': 72, 'out': {'out': ['B', 8]}}]},
+        ],
+    }
+    control['model'] = model
+    login(page)
+    card = page.locator('#model-net-generator')
+    pane = card.locator('.hndl-viewer')
+    card.locator('[data-op="loop"]').click()
+    call = pane.locator('.hndl-row[data-line="4"]')
+    assert '3 steps' in call.inner_text() and '[B, 8]' in call.inner_text()
+    call.press('Enter')
+    assert '100.0%' in pane.locator('.hndl-inspector').inner_text()
+    pane.get_by_role('button', name='Loop body · line 2').click()
+    assert pane.locator('.hndl-row[data-line="2"]').get_attribute('aria-expanded') == 'true'
+    assert 'proj' in pane.locator('.hndl-inspector').inner_text()
+    pane.get_by_role('button', name='Caller · line 4').click()
+    assert call.get_attribute('aria-expanded') == 'true'
+    pane.get_by_role('button', name='Table', exact=True).click()
+    assert 'refine / proj' in pane.locator('tbody').inner_text()
+    assert not errors
+
+
 def test_combined_inline_hndl_viewer_shapes_params_modes_and_inspector(viewer):
     from hypergan.config import resolve_config
     from hypergan.model_description import describe_run

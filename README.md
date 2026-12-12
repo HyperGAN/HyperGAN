@@ -85,40 +85,33 @@ For a local CPU correctness fixture from source, install the CPU PyTorch wheel i
 
 ## 60-Second Quickstart
 
-The core install can scaffold and validate `gaussian-grid`. For image templates using `defaults = "particlegan"`, install the `train` extra (included in `all`) so structural validation can read the installed ParticleGAN preset.
+### Save a CPU checkpoint
 
-Explore starter templates (`dcgan`, `tiny-transformer`, `resnet`, `gaussian-grid`) and packaged wheel recipes:
-
-```sh
-hypergan new --list
-hypergan recipes
-```
-
-Scaffold a project workspace (`hypergan.toml`, `runs/`, and `configs/<template>.toml`). When `--dataset` points at an image folder, `hypergan new` inspects image headers without loading pixels into RAM, auto-detects the resolution (`32`, `64`, `128`, or `256`) and color mode (`RGB` or `L`), and sizes the HNDL generator and critic automatically:
+With Torch installed as above, install the training extra and try the self-contained 2D toy. The core install alone supports the first two HyperGAN commands.
 
 ```sh
-# Image GAN project sized automatically from a folder of images
-hypergan new --project my_gan --dataset ./images
-
-# Or specify an explicit template and resolution (or 2D toy fixture on CPU)
-hypergan new --project my_transformer --template tiny-transformer --resolution 64
+python -m pip install "hypergan[train]"
 hypergan new --project my_toy --template gaussian-grid --device cpu
+hypergan validate my_toy/configs/gaussian-grid.toml
+hypergan train my_toy/configs/gaussian-grid.toml --steps 1 --checkpoint-every 1 --run-dir runs/toy --no-server
+hypergan status runs/toy
 ```
 
-Validate the generated `format = "hypergan-model/1"` configuration before launching training:
+Check for step 1 in `runs/toy/checkpoints/latest.json`. Use `hypergan new --list` for starter templates and `hypergan recipes` for packaged recipes.
+
+### Try your own images
+
+Start with a folder named `images/` containing at least two RGB PNG or JPEG files. Install `hypergan[train,image]` or `hypergan[all]` before creating the project. Pillow reads the headers during setup and ParticleGAN supplies the image training preset.
 
 ```sh
-# Fast structural validation (no Torch imports)
-hypergan validate my_gan/configs/dcgan.toml
-hypergan validate my_gan
-
-# Validate with inline overrides and emit resolved JSON
-hypergan validate my_gan/configs/dcgan.toml -s train.batch_size=32 -s optimizer.lr=0.0002 --json
-
-# Verify image dataset inventory/hashes (--data) and construct networks in a worker (--runtime)
+python -m pip install "hypergan[train,image]"
+hypergan new --project my_gan --template dcgan --dataset ./images --resolution 32 --device cpu
 hypergan validate my_gan/configs/dcgan.toml --data
 hypergan validate my_gan/configs/dcgan.toml --runtime
+hypergan train my_gan/configs/dcgan.toml -s train.batch_size=2 --steps 1 --run-dir runs/images --no-server
 ```
+
+Omit `--resolution` to size the networks from image headers. Use `--data` to check the image inventory and `--runtime` to construct the trainer. The one-step training command also exercises batch loading, forward passes and an optimizer update.
 
 ---
 

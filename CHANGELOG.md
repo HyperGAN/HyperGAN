@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Check image setup before creating a project and name the Pillow extra on failure. Start the quickstart with a CPU checkpoint and use the published discriminator loss in the early-stop example.
+
 - Retry transient Windows file access failures while concurrent evaluation imports publish or verify the same metric catalog.
 
 - Protect training state during export, respect explicit checkpoint paths and surface verification errors when loading the latest step. Python and CLI readers check bundle digests. SafeTensors exports now use a separate `.safetensors.sha256` sidecar.

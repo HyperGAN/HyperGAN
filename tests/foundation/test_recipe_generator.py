@@ -79,3 +79,41 @@ def test_gaussian_grid_starter_flow_is_the_reference_recipe(tmp_path, device, st
     assert not any('unqualified' in warning or 'trusted Python' in warning for warning in config['warnings'])
     wider = hg.override(hg.load(info['recipe_path']), {'train.batch_size': 32})
     assert hg.resolve(wider)['qualification']['recipe_match'] is False
+
+
+def test_invalid_image_sources_leave_no_project(tmp_path, monkeypatch):
+    import sys
+
+    project = tmp_path / "project"
+    images = tmp_path / "images"
+    with pytest.raises(ValueError, match="not a directory"):
+        hg.new(project=project, dataset=images)
+    assert not project.exists()
+    images.mkdir()
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "PIL", None)
+        with pytest.raises(ValueError, match=r"Pillow.*hypergan\[train,image\]"):
+            hg.new(project=project, dataset=images)
+    assert not project.exists()
+    with pytest.raises(ValueError, match="Unsupported resolution"):
+        hg.new(project=project, resolution=37)
+    assert not project.exists()
+
+
+def test_retry_image_project_after_installing_pillow(tmp_path, monkeypatch):
+    import sys
+
+    image = pytest.importorskip("PIL.Image")
+    images = tmp_path / "images"
+    images.mkdir()
+    image.new("RGB", (32, 32)).save(images / "image.png")
+    project = tmp_path / "project"
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "PIL", None)
+        with pytest.raises(ValueError, match="Pillow"):
+            hg.new(project=project, dataset=images)
+    assert not project.exists()
+    result = hg.new(project=project, dataset=images)
+    assert Path(result["workspace_config"]).is_file()
+    assert Path(result["recipe_path"]).is_file()
+    assert (project / "runs").is_dir()

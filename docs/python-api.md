@@ -90,14 +90,14 @@ print("Trained to step:", result.step)
 ```
 
 ### Programmatic Early Stopping (`on_event`)
-The `on_event` callback receives real-time event dictionaries. Return `False` or raise `hg.StopTraining("reason")` to trigger a clean, graceful early stop with checkpoint commit:
+The `on_event` callback receives published events. A step limit takes effect at the first observed training event at or beyond the threshold. Return `False` or raise `hg.StopTraining("reason")` to stop cleanly and save a checkpoint.
 
 ```python
 def check_divergence(event):
     if event.get("event") == "train":
         metrics = event.get("metrics", {})
-        d_loss = metrics.get("loss_d", 0.0)
-        if d_loss > 10.0:
+        d_loss = metrics.get("loss/d_total")
+        if d_loss is not None and d_loss > 10.0:
             raise hg.StopTraining("Discriminator exploded")
         if event.get("step", 0) >= 5000:
             return False  # Graceful early stop

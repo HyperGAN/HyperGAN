@@ -245,7 +245,8 @@ class EmbeddedMaster:
         accepted = status == "merged"
         credit = pending.local_steps if accepted else 0
         # Server-observed round wall time includes transfer but excludes queue wait.
-        elapsed = max(0.0, pending.enqueued_at - worker.round_started) if worker else 0.0
+        end_ms = int(pending.enqueued_at * 1000)
+        start_ms = min(end_ms, int(worker.round_started * 1000)) if worker else end_ms
         self._credited += credit
         self._accepted += int(accepted)
         self._rejected += int(not accepted)
@@ -258,7 +259,7 @@ class EmbeddedMaster:
             "staleness": staleness, "master_step": self._step + 1,
             "effective_steps": self._step + 1 + self._credited, "worker_steps": self._credited,
             "credited_steps": credit, "bytes_in": pending.bytes_in, "delta_norm": norm,
-            "elapsed_ms": int(elapsed * 1000),
+            "start_ms": start_ms, "end_ms": end_ms, "elapsed_ms": end_ms - start_ms,
         }
         return state, event
 

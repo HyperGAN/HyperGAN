@@ -37,7 +37,7 @@ def _drain(master, *requests):
         response = request.result(timeout=5)
         event = next(e for e in events if e["sync_id"] == response["sync_id"])
         assert response["merge_status"] == event["merge_status"]
-        assert event["elapsed_ms"] >= 0
+        assert 0 <= event["elapsed_ms"] == event["end_ms"] - event["start_ms"]
         assert event["bytes_in"] > 0
     return events
 
@@ -124,6 +124,7 @@ def test_rejections_resync_without_credit_or_mutation():
             assert torch.equal(owner, shadow)
             shadow.fill_(float("nan"))
             invalid, = _drain(m, pool.submit(w.sync, local_steps=1))
+            assert stale["end_ms"] <= invalid["start_ms"]
             assert invalid["merge_status"] == "rejected_invalid"
             assert m.status()["worker_steps"] == 0
             assert m.status()["rejected_syncs"] == 2

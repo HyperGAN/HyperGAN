@@ -35,6 +35,57 @@ Master island (owns run_dir, checkpoints, EMA, evals, TCP coordinator)
 
 ---
 
+## Embedding federation in an existing training loop
+
+Use `hypergan.federated.EmbeddedMaster` and `EmbeddedWorker` when the application owns its optimizer, step counter and checkpoints. This single-host API uses the HyperGAN TLS coordinator and delta SGD. The coordinator only binds a numeric loopback address. Use trusted local workers and distribute a fresh random token and the pinned URI through a private channel. An allocation label identifies a slot for accounting and revocation. Anyone with the run token can claim a new label, so keep this API off external networks.
+
+Give each process a separate model and optimizer. Pass a mapping of named live floating-point trainables with exactly one entry per storage. Exclude frozen weights, buffers, optimizer state and aliases. Compute the same contract locally in each process from the verified frozen model, input cache, recipe, batch size and runtime identity. The handshake checks this value and the tensor names, shapes and dtypes. The host retains responsibility for validating the underlying files.
+
+Run the master and workers concurrently. In the master process, after loading any native checkpoint, use the following pattern.
+
+```python
+import secrets
+from hypergan.federated import EmbeddedMaster
+
+token = secrets.token_urlsafe(32)
+with EmbeddedMaster(
+    owner.live_parameters(), contract=contract, token=token,
+    step=owner.step, checkpoint=saved_federation, max_workers=2,
+) as master:
+    announce_privately(master.uri, token)
+    while owner.step < target:
+        owner.update()
+        events = master.advance(step=owner.step)
+        save_generation(owner, master.state_dict(), events)
+```
+
+The example uses application functions for announcing a private endpoint and saving a complete generation. Set `saved_federation=None` on a fresh run. Call `advance` once per native step, including when no workers are available. It drains ready deltas without waiting for stragglers. Each accepted delta is applied once with outer learning rate 0.5 and polynomial staleness decay. A round based on the last published snapshot has zero lag. Older snapshots are rejected beyond `max_staleness` master steps (default 16). A rejected round earns no credit and receives a fresh snapshot. The master returns one record per processed submission, including its sync and allocation IDs, credited steps, lag, delta norm, bytes received and merge status.
+
+In each worker, use independent local sampling streams and a fresh allocation ID. For example, the worker can execute a bounded number of local rounds.
+
+```python
+from hypergan.federated import EmbeddedWorker
+
+with EmbeddedWorker(
+    owner.live_parameters(), contract=contract, token=token,
+    master_uri=uri, allocation_id=allocation_id,
+) as worker:
+    for _ in range(rounds):
+        for _ in range(steps_per_round):
+            owner.update()
+        result = worker.sync(local_steps=steps_per_round)
+        if result["phase"] != "active":
+            break
+```
+
+Joining copies the latest master trainables into existing storage. Each `sync` blocks until the master drains the worker delta and publishes its updated snapshot. Neither side replaces local optimizer state or advances its own training clock for remote work. Treat a transport error or expired lease as the end of the assignment. Rejoin with a fresh identity. From the master training thread, `master.revoke(allocation_id)` retires a slot and rejects work queued under that label. A zero worker limit provides a master-only control.
+
+Read `master.status()` for active worker count, queue depth, accepted and rejected syncs, master steps and effective steps. Each round's `start_ms` and `end_ms` belong to the coordinator's monotonic clock. The interval includes state transfer and worker computation through receipt of the delta, excluding time waiting for the master to drain it. It measures elapsed wall time only. Persist events with their matching generation for later attribution.
+
+Commit the native checkpoint and JSON returned by `master.state_dict()` together. The JSON stores counters, revoked labels and a digest of the last published trainables. On resume, restore the native model and optimizer first, then pass the matching step and JSON. A changed contract, tensor digest, step or staleness policy fails validation. Resume generates a new coordinator epoch and TLS identity. Issue a new token and allocate fresh workers.
+
+---
+
 ## Frozen-Weight Exclusion and Prior Participation Masking
 
 ### Zero frozen bytes on the wire (`frozen_sha256`)

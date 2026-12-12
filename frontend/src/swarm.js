@@ -1,6 +1,6 @@
 // Federated Swarm Observatory panel, live worker roster, inline analytics
 // charts (delta-norm scatter + worker speed/staleness), and chart event markers.
-import { chartColors, init } from "./chart.js";
+import { chartColors, init, palette } from "./chart.js";
 
 export const SWARM_MARKER_MODES = ["off", "churn", "all"];
 
@@ -63,14 +63,14 @@ const node = (tag, text, className) => {
 };
 
 const MARKER_STYLES = {
-  worker_joined: { label: "Join", color: "#7ee787", width: 1.3, type: "dashed", priority: 2 },
-  worker_rejoined: { label: "Rejoin", color: "#7ee787", width: 1.3, type: "dashed", priority: 2 },
-  worker_dropped: { label: "Drop", color: "#f0b28a", width: 1.4, type: "dashed", priority: 2 },
-  worker_deregistered: { label: "Leave", color: "#f0b28a", width: 1.2, type: "dashed", priority: 2 },
-  phase_changed: { label: "Phase", color: "#f0b28a", width: 1.2, type: "dotted", priority: 2 },
-  sync_rejected: { label: "Reject", color: "#f87171", width: 1.6, type: "solid", priority: 3 },
-  worker_quarantined: { label: "Quarantine", color: "#f87171", width: 1.8, type: "solid", priority: 3 },
-  sync_merged: { label: "Merge", color: "rgba(170, 203, 250, 0.28)", width: 1, type: "dotted", priority: 1 },
+  worker_joined: { label: "Join", color: "live", width: 1.3, type: "dashed", priority: 2 },
+  worker_rejoined: { label: "Rejoin", color: "live", width: 1.3, type: "dashed", priority: 2 },
+  worker_dropped: { label: "Drop", color: "warn", width: 1.4, type: "dashed", priority: 2 },
+  worker_deregistered: { label: "Leave", color: "warn", width: 1.2, type: "dashed", priority: 2 },
+  phase_changed: { label: "Phase", color: "warn", width: 1.2, type: "dotted", priority: 2 },
+  sync_rejected: { label: "Reject", color: "danger", width: 1.6, type: "solid", priority: 3 },
+  worker_quarantined: { label: "Quarantine", color: "danger", width: 1.8, type: "solid", priority: 3 },
+  sync_merged: { label: "Merge", color: "blue", opacity: 0.28, width: 1, type: "dotted", priority: 1 },
 };
 
 export function mergeSwarmEvents(existing = [], incoming = [], limit = 500) {
@@ -139,7 +139,7 @@ export function buildSwarmMarkLines(
         xAxis: step,
         name: shortName,
         tooltipText: detailBits.join(" · "),
-        lineStyle: { color: style.color, width: style.width, type: style.type },
+        lineStyle: { color: palette[style.color], opacity: style.opacity ?? 1, width: style.width, type: style.type },
       },
     });
   }
@@ -216,7 +216,7 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
       symbolSize: 10,
       z: 10,
       animation: false,
-      itemStyle: { color: "#f87171", borderColor: "#f87171", borderWidth: 2 },
+      itemStyle: { color: palette.danger, borderColor: palette.danger, borderWidth: 2 },
       data: rejectedPoints,
     });
   }
@@ -227,13 +227,13 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
     guardLines.push({
       yAxis: guard.median_norm,
       name: "Median",
-      lineStyle: { color: "#aacbfa", type: "dashed", width: 1.3 },
+      lineStyle: { color: palette.blue, type: "dashed", width: 1.3 },
       label: {
         show: true,
         position: "insideEndTop",
         formatter: `Median ${fmtNorm(guard.median_norm)}`,
-        color: "#aacbfa",
-        fontSize: 9,
+        color: palette.blue,
+        fontSize: 11,
       },
     });
   }
@@ -242,13 +242,13 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
     guardLines.push({
       yAxis: guard.soft_threshold,
       name: "Soft clip",
-      lineStyle: { color: "#f0b28a", type: "dotted", width: 1.2 },
+      lineStyle: { color: palette.warn, type: "dotted", width: 1.2 },
       label: {
         show: true,
         position: "insideEndTop",
         formatter: `Soft ${fmtNorm(guard.soft_threshold)}`,
-        color: "#f0b28a",
-        fontSize: 9,
+        color: palette.warn,
+        fontSize: 11,
       },
     });
   }
@@ -257,13 +257,13 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
     guardLines.push({
       yAxis: guard.reject_threshold,
       name: "Reject threshold",
-      lineStyle: { color: "#f87171", type: "dashed", width: 1.5 },
+      lineStyle: { color: palette.danger, type: "dashed", width: 1.5 },
       label: {
         show: true,
         position: "insideEndTop",
         formatter: `Reject ${fmtNorm(guard.reject_threshold)}`,
-        color: "#f87171",
-        fontSize: 9,
+        color: palette.danger,
+        fontSize: 11,
       },
     });
   }
@@ -304,16 +304,16 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
     legend: {
       top: 4,
       left: 12,
-      textStyle: { color: "#a0a69a", fontSize: 9 },
+      textStyle: { color: palette.muted, fontSize: 11 },
       itemWidth: 10,
       itemHeight: 8,
     },
     tooltip: {
       trigger: "item",
       renderMode: "richText",
-      backgroundColor: "#22251f",
-      borderColor: "#7c8471",
-      textStyle: { color: "#f1f2ea", fontSize: 10 },
+      backgroundColor: palette.surface2,
+      borderColor: palette.lineStrong,
+      textStyle: { color: palette.ink, fontSize: 12 },
       formatter: (p) => {
         const d = p?.data;
         if (!d || !Array.isArray(d.value)) return p?.name || "";
@@ -333,9 +333,9 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
       name: "step",
       nameLocation: "end",
       nameGap: 6,
-      nameTextStyle: { color: "#a0a69a", fontSize: 9 },
-      axisLabel: { color: "#a0a69a", fontSize: 9 },
-      axisLine: { lineStyle: { color: "#35392f" } },
+      nameTextStyle: { color: palette.muted, fontSize: 11 },
+      axisLabel: { color: palette.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: palette.line } },
       splitLine: { show: false },
       axisTick: { show: false },
     },
@@ -343,8 +343,8 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
       type: "value",
       min: 0,
       max: niceMax,
-      axisLabel: { color: "#a0a69a", fontSize: 9 },
-      splitLine: { lineStyle: { color: "#35392f" } },
+      axisLabel: { color: palette.muted, fontSize: 11 },
+      splitLine: { lineStyle: { color: palette.line } },
       axisLine: { show: false },
     },
     series,
@@ -363,7 +363,7 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
       meanStaleness: null,
       lastStaleness: null,
       rttMs: null,
-      color: "#aacbfa",
+      color: palette.blue,
     });
   }
 
@@ -381,12 +381,12 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
     const st = String(w.state || "unknown");
     const color =
       st === "quarantined"
-        ? "#f87171"
+        ? palette.danger
         : st === "stale" || st === "dropped"
-          ? "#f0b28a"
+          ? palette.warn
           : st === "deregistered"
-            ? "#7c8471"
-            : "#d7ff3f";
+            ? palette.lineStrong
+            : palette.accent;
     entries.push({
       label: brief(workerDisplayName(w), 16),
       fullName: workerDisplayName(w),
@@ -413,7 +413,7 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
     legend: {
       top: 4,
       left: 12,
-      textStyle: { color: "#a0a69a", fontSize: 9 },
+      textStyle: { color: palette.muted, fontSize: 11 },
       itemWidth: 10,
       itemHeight: 8,
     },
@@ -421,9 +421,9 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
       trigger: "axis",
       axisPointer: { type: "shadow" },
       renderMode: "richText",
-      backgroundColor: "#22251f",
-      borderColor: "#7c8471",
-      textStyle: { color: "#f1f2ea", fontSize: 10 },
+      backgroundColor: palette.surface2,
+      borderColor: palette.lineStrong,
+      textStyle: { color: palette.ink, fontSize: 12 },
       formatter: (params) => {
         const idx = Array.isArray(params) && params.length ? params[0].dataIndex : -1;
         const item = entries[idx];
@@ -448,8 +448,8 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
     xAxis: {
       type: "category",
       data: categories,
-      axisLabel: { color: "#a0a69a", fontSize: 9, interval: 0, rotate: categories.length > 6 ? 18 : 0 },
-      axisLine: { lineStyle: { color: "#35392f" } },
+      axisLabel: { color: palette.muted, fontSize: 11, interval: 0, rotate: categories.length > 6 ? 18 : 0 },
+      axisLine: { lineStyle: { color: palette.line } },
       axisTick: { show: false },
     },
     yAxis: [
@@ -458,9 +458,9 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
         name: "it/s",
         nameGap: 8,
         min: 0,
-        nameTextStyle: { color: "#a0a69a", fontSize: 9, align: "right" },
-        axisLabel: { color: "#a0a69a", fontSize: 9 },
-        splitLine: { lineStyle: { color: "#35392f" } },
+        nameTextStyle: { color: palette.muted, fontSize: 11, align: "right" },
+        axisLabel: { color: palette.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: palette.line } },
         axisLine: { show: false },
       },
       {
@@ -469,8 +469,8 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
         nameGap: 8,
         min: 0,
         minInterval: 1,
-        nameTextStyle: { color: "#d7bdf6", fontSize: 9, align: "left" },
-        axisLabel: { color: "#d7bdf6", fontSize: 9 },
+        nameTextStyle: { color: palette.lilac, fontSize: 11, align: "left" },
+        axisLabel: { color: palette.lilac, fontSize: 11 },
         splitLine: { show: false },
         axisLine: { show: false },
       },
@@ -495,7 +495,7 @@ export function buildWorkerSpeedStalenessOption(workers = [], master = {}) {
         symbolSize: 10,
         z: 10,
         animation: false,
-        itemStyle: { color: "#d7bdf6", borderColor: "#101110", borderWidth: 1 },
+        itemStyle: { color: palette.lilac, borderColor: palette.bg, borderWidth: 1 },
         data: entries.map((e) => e.meanStaleness),
       },
     ],
@@ -1240,5 +1240,5 @@ export function swarmPanel() {
     refs = null;
   }
 
-  return { update, reset };
+  return { update, reset, renderCharts };
 }

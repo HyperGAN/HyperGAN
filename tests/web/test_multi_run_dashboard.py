@@ -98,7 +98,7 @@ def test_root_index_renders_html_table(tmp_path):
 
         html = res.text
         assert "HyperGAN Runs" in html
-        assert "WORKSPACE OBSERVATORY" in html
+        assert "WORKSPACE / OVERVIEW" in html
         assert '<header class="masthead">' in html
         assert "EXPERIMENTS" in html
         assert "run_alpha" in html
@@ -125,6 +125,7 @@ def test_root_index_renders_html_table(tmp_path):
         # Assets must be served through the same policy that blocked inline code.
         assert "'unsafe-inline'" not in res.headers['content-security-policy'].split('script-src')[1].split(';')[0]
         assert client.get('/assets/runs.js').status_code == 200
+        assert client.get('/assets/theme.js').status_code == 200
         assert client.get('/assets/runs.css').status_code == 200
         assert "running" in html
         assert "complete" in html

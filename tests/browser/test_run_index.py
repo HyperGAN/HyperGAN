@@ -78,7 +78,7 @@ def test_index_filters_dates_theme_and_empty_feedback(dashboard):
     assert page.evaluate('getComputedStyle(document.documentElement).backgroundColor') == 'rgb(9, 10, 11)'
     assert page.evaluate('document.fonts.check(\'16px "Manrope Variable"\')')
     assert page.evaluate('document.fonts.check(\'11px "IBM Plex Mono"\')')
-    assert page.locator('.eyebrow').evaluate('el => getComputedStyle(el).color') == 'rgb(215, 255, 63)'
+    assert page.locator('.eyebrow').evaluate('el => getComputedStyle(el).color') == 'rgb(170, 203, 250)'
     expect(page.get_by_role('link', name='HyperGAN by 255labs')).to_be_visible()
     assert page.locator('.brand-endorsement img').evaluate('el => el.complete && el.naturalWidth > 0')
     brand_text = page.locator('.masthead .brand').evaluate(
@@ -114,6 +114,38 @@ def test_index_filters_dates_theme_and_empty_feedback(dashboard):
     assert visible_ids(page) == ['gamma']
     page.get_by_label('Status', exact=True).select_option('failed')
     assert visible_ids(page) == ['delta']
+
+
+def test_quick_counts_follow_search_and_theme_and_filters_survive_navigation(dashboard):
+    page, origin, _root, publish = dashboard
+    publish('alpha', status='running')
+    publish('beta', status='failed')
+    publish('beta2', status='running')
+    page.goto(origin)
+    running = page.locator('[data-filter="running"]')
+    failed = page.locator('[data-filter="failed"]')
+    expect(running).to_have_text('2 Running')
+    page.get_by_label('Search runs').fill('beta')
+    expect(running).to_have_text('1 Running')
+    expect(failed).to_have_text('1 Failed')
+    failed.click()
+    assert visible_ids(page) == ['beta']
+    failed.click()
+    assert len(visible_ids(page)) == 2
+    running.click()
+    page.get_by_label('Sort by').select_option('name')
+    expect(running).to_have_attribute('aria-pressed', 'true')
+    page.get_by_role('button', name='Switch to light theme').click()
+    page.locator('tr[data-id="beta2"] .run-link').click()
+    expect(page.locator('#run-id')).to_have_text('beta2')
+    expect(page.locator('html')).to_have_attribute('data-brand-theme', 'light')
+    page.go_back()
+    expect(page.get_by_label('Status', exact=True)).to_have_value('running')
+    expect(page.get_by_label('Search runs')).to_have_value('beta')
+    expect(page.get_by_label('Sort by')).to_have_value('name')
+    assert visible_ids(page) == ['beta2']
+    page.get_by_role('button', name='Switch to dark theme').click()
+    expect(page.locator('html')).to_have_attribute('data-brand-theme', 'dark')
 
 
 def test_index_active_only_steps_per_second_and_eta(dashboard):

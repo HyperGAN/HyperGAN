@@ -453,7 +453,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
     jump.href = "#model-section";
     jump.addEventListener("click", (event) => {
       event.preventDefault();
-      document.getElementById("model-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById("model-section")?.scrollIntoView({ block: "start" });
     });
 
     el.replaceChildren(strip, jump);
@@ -547,7 +547,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       nameLink.href = `#model-net-${entry.name}`;
       nameLink.addEventListener("click", (event) => {
         event.preventDefault();
-        document.getElementById(`model-net-${entry.name}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        document.getElementById(`model-net-${entry.name}`)?.scrollIntoView({ block: "start" });
       });
       head.append(nameLink, node("span", entry.role, `model-badge model-role-${entry.role}`));
       card.append(head);
@@ -1135,7 +1135,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       link.href = `#${heading.id}`;
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        heading.scrollIntoView({ behavior: "smooth", block: "start" });
+        heading.scrollIntoView({ block: "start" });
       });
       nav.append(link);
     }

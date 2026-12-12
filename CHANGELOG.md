@@ -4,6 +4,7 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Update the runs list, training dashboard and charts to the 255labs v2 design system with a shared light or dark theme. Filter running or failed jobs in one click, return to a filtered list with Back, and follow progress and section navigation as training updates arrive.
 - Keep the inline HNDL viewer open for structured `loop` and block-MoE networks. Inspect nested shapes, jump between calls and bodies, and see the recorded step count without counting shared weights again.
 - Find text or node IDs in HNDL, step through matching lines with Enter and Shift+Enter, and read long calls with shapes and parameters on mobile. The Copy action selects the original source for manual copying when the clipboard is unavailable.
 

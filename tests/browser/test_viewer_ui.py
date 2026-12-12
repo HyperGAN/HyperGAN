@@ -210,6 +210,27 @@ def test_select_search_symlog_smoothing_range_and_responsive_accessibility(viewe
     assert not errors
 
 
+def test_theme_change_preserves_metrics_stream_and_live_progress(viewer):
+    page, control, condition, errors = viewer
+    login(page)
+    progress = page.get_by_role('progressbar', name='Training progress')
+    assert progress.evaluate('p => [p.value, p.max]') == [2, 100]
+    initial = len(control['streams'])
+    page.get_by_role('button', name='Switch to light theme').click()
+    assert page.locator('.chart-canvas canvas').count() == 3
+    assert page.locator('html').evaluate('el => getComputedStyle(el).colorScheme') == 'light'
+    assert page.locator('#g-loss').inner_text() == '0.5'
+    with condition:
+        control['step'] = 3
+        condition.notify_all()
+    page.locator('#stream-position[data-projection="3"]').wait_for()
+    assert progress.evaluate('p => p.value') == 3
+    assert len(control['streams']) == initial
+    page.get_by_role('link', name='Learning curves', exact=True).click()
+    page.locator('#section-nav a[href="#learning-curves"][aria-current="location"]').wait_for(timeout=5000)
+    assert not errors
+
+
 def test_pending_history_waits_for_stream_notification_without_polling(viewer):
     page,control,condition,errors=viewer
     control['pending']=True

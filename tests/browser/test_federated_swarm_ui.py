@@ -508,6 +508,10 @@ def test_federated_swarm_section_roster_filter_markers_and_live_sse(tmp_path):
             expect(page.locator(".swarm-roster-table tbody tr")).to_have_count(3, timeout=5000)
             assert "h100-live-join" in page.locator(".swarm-roster-table").inner_text()
 
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert page.locator(".swarm-roster-scroll").evaluate("el => el.scrollWidth > el.clientWidth")
+
             browser.close()
     finally:
         server.should_exit = True

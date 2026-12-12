@@ -829,28 +829,26 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       }
       if (opSummary.length) {
         const chips = node("div", undefined, "model-op-chips");
-        const chipButtons = [];
+        inlineViewer?.addEventListener("highlight-op", ({ detail }) => {
+          for (const button of chips.querySelectorAll("button")) {
+            const active = button.dataset.op === detail;
+            button.classList.toggle("is-active", active);
+            button.setAttribute("aria-pressed", String(active));
+          }
+        });
         const shown = opSummary.slice(0, 8);
         for (const item of shown) {
           const frozenSuffix = item.frozenCount === item.count && item.count > 0 ? " (frozen)" : "";
           const labelText = `${item.count}× ${item.op}${frozenSuffix}`;
           const catClass = `model-op-${String(item.category || "other").replace(/[^a-z]/g, "")}`;
-          if (inlineViewer && typeof inlineViewer.highlightOp === "function") {
+          if (inlineViewer?.hasOp(item.op)) {
             const chip = node("button", labelText, `model-op-chip model-op-chip-btn ${catClass}`);
             chip.type = "button";
             chip.dataset.op = item.op;
             chip.setAttribute("aria-pressed", "false");
             const paramHint = item.params > 0 ? `${params(item.params)} params · ` : "";
             chip.title = `${paramHint}Click to locate ${item.op} in HNDL`;
-            chip.addEventListener("click", () => {
-              const active = inlineViewer.highlightOp(item.op);
-              for (const b of chipButtons) {
-                const isAct = b.dataset.op === active;
-                b.classList.toggle("is-active", isAct);
-                b.setAttribute("aria-pressed", String(isAct));
-              }
-            });
-            chipButtons.push(chip);
+            chip.addEventListener("click", () => inlineViewer.highlightOp(item.op));
             chips.append(chip);
           } else {
             const chip = node("span", labelText, `model-op-chip ${catClass}`);

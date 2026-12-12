@@ -75,7 +75,7 @@ def test_index_filters_dates_theme_and_empty_feedback(dashboard):
 
     # Shared 255labs palette, offline typography, and product endorsement.
     page.evaluate('document.fonts.ready')
-    assert page.evaluate('getComputedStyle(document.documentElement).backgroundColor') == 'rgb(16, 17, 16)'
+    assert page.evaluate('getComputedStyle(document.documentElement).backgroundColor') == 'rgb(9, 10, 11)'
     assert page.evaluate('document.fonts.check(\'16px "Manrope Variable"\')')
     assert page.evaluate('document.fonts.check(\'11px "IBM Plex Mono"\')')
     assert page.locator('.eyebrow').evaluate('el => getComputedStyle(el).color') == 'rgb(215, 255, 63)'

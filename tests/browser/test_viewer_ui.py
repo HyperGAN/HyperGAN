@@ -926,6 +926,29 @@ def test_structured_loop_keeps_source_shapes_and_nested_navigation(viewer):
     assert call.get_attribute('aria-expanded') == 'true'
     pane.get_by_role('button', name='Table', exact=True).click()
     assert 'refine / proj' in pane.locator('tbody').inner_text()
+    find = pane.get_by_role('searchbox')
+    find.fill('PROJ')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '2'
+    find.fill('refine')
+    assert pane.locator('.hndl-position').inner_text() == '1 of 2'
+    find.press('Enter')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '4'
+    find.press('Shift+Enter')
+    assert pane.locator('.is-current-match').get_attribute('data-line') == '1'
+    find.fill('missing')
+    assert pane.locator('.hndl-position').inner_text() == 'No matches'
+    find.press('Escape')
+    assert not find.input_value()
+    page.evaluate("Object.defineProperty(navigator, 'clipboard', { value: undefined })")
+    pane.get_by_role('button', name='Copy HNDL source').click()
+    plain = pane.get_by_label('HNDL source for manual copy')
+    assert plain.input_value() == generator['source']['text']
+    assert plain.evaluate('el => el.selectionEnd - el.selectionStart === el.value.length')
+    pane.get_by_role('button', name='Close manual copy').click()
+    assert plain.is_hidden()
+    page.set_viewport_size({'width': 390, 'height': 844})
+    assert pane.evaluate('el => el.scrollWidth <= el.clientWidth')
+    assert call.locator('code').evaluate('el => el.scrollWidth <= el.clientWidth')
     assert not errors
 
 

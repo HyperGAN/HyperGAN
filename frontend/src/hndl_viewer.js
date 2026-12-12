@@ -923,6 +923,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     btn.dataset.viewMode = id;
     if (title) btn.title = title;
     btn.addEventListener("click", () => {
+      resetFind();
       mode = id;
       selectedLineNo = null;
       syncView();
@@ -944,7 +945,7 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
   }
   if (modeButtons.length > 1) controls.append(modeGroup);
 
-  const expandLabel = `Expand (${exactFmt.format(annotated.lines.length)})`;
+  const expandLabel = "Expand";
   const expandBtn = el("button", expandLabel, "hndl-tool-btn");
   expandBtn.type = "button";
   expandBtn.setAttribute("aria-pressed", "false");
@@ -961,18 +962,61 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
   const copyBtn = el("button", "Copy", "hndl-tool-btn");
   copyBtn.type = "button";
   copyBtn.title = "Copy HNDL source";
+  copyBtn.setAttribute("aria-label", "Copy HNDL source");
+  const copyStatus = el("span", "", "hndl-copy-status");
+  copyStatus.setAttribute("role", "status");
+  const plainSource = el("textarea", undefined, "hndl-plain-source");
+  plainSource.readOnly = true;
+  plainSource.hidden = true;
+  plainSource.setAttribute("aria-label", "HNDL source for manual copy");
+  let feedbackTimer;
   copyBtn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard?.writeText(String(source.text || ""));
-      copyBtn.textContent = "Copied";
-      window.setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-    } catch {
+    clearTimeout(feedbackTimer);
+    copyStatus.textContent = "";
+    if (!plainSource.hidden) {
+      plainSource.hidden = true;
       copyBtn.textContent = "Copy";
+      copyBtn.setAttribute("aria-label", "Copy HNDL source");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(String(source.text || ""));
+      copyStatus.textContent = "Copied";
+      feedbackTimer = setTimeout(() => { copyStatus.textContent = ""; }, 1600);
+    } catch {
+      // Clipboard API is often unavailable on a LAN over HTTP.
+      plainSource.value = source.text || "";
+      plainSource.hidden = false;
+      plainSource.focus();
+      plainSource.select();
+      copyStatus.textContent = "Source selected. Press Ctrl+C or ⌘C to copy.";
+      copyBtn.textContent = "Close";
+      copyBtn.setAttribute("aria-label", "Close manual copy");
     }
   });
   controls.append(copyBtn);
   toolbar.append(controls);
-  container.append(toolbar);
+  container.append(toolbar, copyStatus, plainSource);
+
+  const findBar = el("div", undefined, "hndl-find");
+  const find = el("input");
+  find.type = "search";
+  find.placeholder = "Find source or node ID";
+  find.setAttribute("aria-label", `Find in ${entry.name} HNDL`);
+  const position = el("span", "", "hndl-position");
+  position.setAttribute("role", "status");
+  const stepButton = (label, symbol, delta) => {
+    const btn = el("button", symbol, "hndl-tool-btn");
+    btn.type = "button";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.addEventListener("click", () => moveMatch(delta));
+    return btn;
+  };
+  const prev = stepButton("Previous matching line", "↑", -1);
+  const next = stepButton("Next matching line", "↓", 1);
+  findBar.append(find, position, prev, next);
+  container.append(findBar);
   if (subgraph?.nested) {
     container.append(el("p", "Loop and MoE totals include their nested layers. Shared weights count once.", "hndl-note"));
   }
@@ -1024,10 +1068,12 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     }
     inspectorSlot.append(
       renderInspector(row, annotated.totalParams, formatKeyArgs, () => {
+        body.querySelector(".hndl-row.is-selected")?.focus({ preventScroll: true });
         selectedLineNo = null;
         syncSelectionHighlight();
         syncInspector();
       }, (line) => {
+        resetFind();
         selectedLineNo = line;
         if (mode === "key") {
           mode = "all";
@@ -1064,6 +1110,8 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
 
   const renderCodeView = () => {
     const viewport = el("div", undefined, "hndl-code-scroll");
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", `${entry.name} HNDL source`);
     viewport.tabIndex = 0;
     viewport.addEventListener("scroll", syncScrollFade, { passive: true });
 
@@ -1275,27 +1323,80 @@ export function renderInlineHndlViewer(entry, resolved, { formatKeyArgs, humaniz
     }
   };
 
+  let matches = [];
+  let matchIndex = 0;
+  const moveMatch = (delta) => {
+    matches[matchIndex]?.classList.remove("is-current-match");
+    if (!matches.length) return;
+    matchIndex = (matchIndex + delta + matches.length) % matches.length;
+    const target = matches[matchIndex];
+    target.classList.add("is-current-match");
+    position.textContent = `${matchIndex + 1} of ${matches.length}`;
+    const viewport = body.querySelector(".hndl-code-scroll");
+    if (expanded) target.scrollIntoView({ block: "center" });
+    else viewport.scrollTop += target.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 52;
+  };
+
+  const resetFind = (clearInput = true) => {
+    matches[matchIndex]?.classList.remove("is-current-match");
+    matches = [];
+    matchIndex = 0;
+    position.textContent = "";
+    prev.hidden = next.hidden = true;
+    if (clearInput) find.value = "";
+    if (activeOpFilter) {
+      activeOpFilter = null;
+      syncSelectionHighlight();
+      container.dispatchEvent(new CustomEvent("highlight-op", { detail: null }));
+    }
+  };
+
+  const locate = (op = null) => {
+    const query = find.value.trim().toLowerCase();
+    resetFind(false);
+    if (!query && !op) return;
+    activeOpFilter = op;
+    if (op) container.dispatchEvent(new CustomEvent("highlight-op", { detail: op }));
+    if (mode !== "all") {
+      mode = "all";
+      syncView();
+    } else if (op) {
+      syncSelectionHighlight();
+    }
+    matches = [...body.querySelectorAll(".hndl-row")].filter((element) => {
+      const row = annotated.lines[Number(element.dataset.line) - 1];
+      if (op) return row.summary && rowMatchesOp(row, op);
+      return row.text.toLowerCase().includes(query) ||
+        row.summary?.nodes.some((n) => String(n.id).toLowerCase().includes(query));
+    });
+    prev.hidden = next.hidden = matches.length < 2;
+    if (matches.length) moveMatch(0);
+    else position.textContent = "No matches";
+  };
+  find.addEventListener("input", () => locate());
+  find.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      moveMatch(event.shiftKey ? -1 : 1);
+    }
+  });
+  container.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && (find.value || activeOpFilter)) {
+      event.preventDefault();
+      resetFind();
+    } else if (event.key === "Escape" && selectedLineNo) {
+      inspectorSlot.querySelector("button")?.click();
+    }
+  });
+  resetFind();
   syncView();
 
   // Allow op-summary chips on the card to highlight & jump to matching ops inside the viewer.
+  container.hasOp = (op) => annotated.lines.some((row) => row.summary && rowMatchesOp(row, op));
   container.highlightOp = (opName) => {
-    activeOpFilter = activeOpFilter === opName ? null : opName;
-    if (activeOpFilter && mode === "table" && !allUnmapped) {
-      mode = "all";
-      syncView();
-    } else {
-      syncSelectionHighlight();
-    }
-    if (activeOpFilter) {
-      const scroller = body.querySelector(".hndl-code-scroll");
-      const firstMatch = body.querySelector(".hndl-row.is-op-match");
-      if (scroller && firstMatch) {
-        const targetTop = Math.max(0, firstMatch.offsetTop - 48);
-        scroller.scrollTop = targetTop;
-        syncScrollFade();
-      }
-    }
-    return activeOpFilter;
+    const toggleOff = activeOpFilter === opName;
+    find.value = toggleOff ? "" : opName;
+    locate(toggleOff ? null : opName);
   };
 
   // Compact footer for template/source parameters (e.g. pretrained weights path & sha256)

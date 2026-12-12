@@ -16,6 +16,7 @@ This directory provides canonical, minimal, verified recipes and scripts for tra
 | [`cifar10-transgan.toml`](cifar10-transgan.toml) | 32×32 CIFAR-10 Pure Transformer TransGAN (scratch multi-scale transformer critic) | `hypergan download-data cifar10` | GPU |
 | [`cifar-transgan-resnet18.toml`](cifar-transgan-resnet18.toml) | 32×32 CIFAR-10 TransGAN generator with frozen pretrained ResNet-18 feature critic and routing encoder | `hypergan download-data cifar10` | GPU |
 | [`cifar-transgan-scratch.toml`](cifar-transgan-scratch.toml) | 32×32 CIFAR-10 Pure-Transformer TransGAN generator with scratch multi-scale TransGAN critic and routing encoder | `hypergan download-data cifar10` | GPU |
+| [`text2img-flowers102-jev-siglip2-128.toml`](text2img-flowers102-jev-siglip2-128.toml) / [`text2img-flowers102-jev3way-centered-128.toml`](text2img-flowers102-jev3way-centered-128.toml) | 128×128 Text-to-Image ParticleGAN (`unified_v20`) with offline SigLIP2 text conditioning, Pure Zero-Norm GELU MoE Transformer `G`, and frozen `Jev-Vision-0.8B` + `D_pixel` hybrid critic ([guide](../docs/text-to-image-jev-siglip2.md)) | `scripts/prepare_text2img_xs.py` | GPU (48 GB) |
 
 ## Packaged Wheel Recipes
 

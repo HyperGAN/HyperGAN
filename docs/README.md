@@ -41,6 +41,7 @@ Measured, production, or exploratory model recipes under `examples/` (canonical 
 - [Logo colorization](colorization.md)
 - [RGB logo AE-GAN at 256×256](logos-ae-gan.md)
 - [Eight-color words](color-words.md)
+- [Text-to-Image ParticleGAN with SigLIP2 & Jev-Vision-0.8B](text-to-image-jev-siglip2.md)
 - [Simple StyleTransformer at 128px](simple-styletransformer.md)
 - [TransGAN 128px with the section 3.4 recipe](transgan-stable.md) and its [comparison with the official TransGAN implementation](transgan-upstream-comparison.md)
 - [Image recipe numerical controls](image-core.md): trainable and frozen components, and the numerical settings the image recipes share.

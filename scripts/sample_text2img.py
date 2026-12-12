@@ -3,8 +3,8 @@
 for Text-to-Image ParticleGAN runs.
 
 Usage:
-  CUDA_VISIBLE_DEVICES=0 /home/martyn/.local/bin/python3.14 scripts/sample_text2img.py \
-      --run runs/t2i-flowers102-jev-siglip2-128 \
+  CUDA_VISIBLE_DEVICES=0 python scripts/sample_text2img.py \
+      --run runs/t2i-flowers102-jev3way-centered-128 \
       --out /tmp/t2i_probe \
       --prompts "A bright red rose" "A yellow sunflower" "A deep purple iris" "A pure white lily"
 """

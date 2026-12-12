@@ -10,17 +10,21 @@ import hashlib
 import ipaddress
 import json
 import math
+import time
 from typing import Any, Mapping
 
 import torch
 
+from ._heartbeat import _WorkerHeartbeatThread
 from .merge import DeltaSGDMergeRule, WorkerSubmission
 from .state import FederatedStateSpec, TrainableDelta, TrainableState
 from .transport import (
     FederatedClient,
     FederatedCoordinatorServer,
     PendingSync,
+    ReRegisterRequiredError,
     TransportError,
+    WorkerQuarantinedError,
     parse_bind_address,
     parse_master_uri_full,
 )
@@ -55,6 +59,11 @@ def _digest(tensors: _Tensors) -> str:
     for value in tensors.values():
         digest.update(value.reshape(-1).view(torch.uint8).numpy())
     return digest.hexdigest()
+
+
+def _checksum(state: dict[str, Any]) -> str:
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class _Parameters:
@@ -120,6 +129,8 @@ class EmbeddedMaster:
         bind: str = "127.0.0.1:0",
         max_staleness: int = 16,
         max_workers: int = 8,
+        worker_lease_seconds: float = 45.0,
+        max_round_seconds: float = 300.0,
         checkpoint: Mapping[str, Any] | None = None,
     ) -> None:
         host, port = parse_bind_address(bind)
@@ -130,6 +141,11 @@ class EmbeddedMaster:
         self._step = _natural(step, "step")
         self._max_staleness = _natural(max_staleness, "max_staleness")
         self._max_workers = _natural(max_workers, "max_workers")
+        if not math.isfinite(worker_lease_seconds) or worker_lease_seconds < 0.25:
+            raise ValueError("worker_lease_seconds must be at least 0.25 seconds")
+        if not math.isfinite(max_round_seconds) or max_round_seconds <= 0:
+            raise ValueError("max_round_seconds must be positive")
+        self._max_round_seconds = float(max_round_seconds)
         self._rule = DeltaSGDMergeRule(sync_optimizer_state="local", step_scale_mode="none")
         self._spec = FederatedStateSpec(
             trainable_param_keys=tuple(("owner", name) for name in sorted(tensors)),
@@ -145,6 +161,7 @@ class EmbeddedMaster:
             host, port, tls="auto", token=token,
             config_sha256=self._params.schema, frozen_sha256=self._params.contract,
             max_payload_bytes=self._params.byte_limit, admission_validator=self._admit,
+            worker_lease_seconds=worker_lease_seconds, heartbeat_interval=min(10., worker_lease_seconds / 4),
         )
 
     def _admit(self, label: str | None, occupied: tuple[str | None, ...]) -> str | None:
@@ -194,14 +211,16 @@ class EmbeddedMaster:
             "schema": _SCHEMA, "tensor_schema": self._params.schema,
             "contract": self._params.contract, "tensor_sha256": _digest(self._snapshot),
             "master_step": self._step, "max_staleness": self._max_staleness,
+            "max_round_seconds": self._max_round_seconds,
         }
 
     def state_dict(self) -> dict[str, Any]:
         """JSON metadata for a native FULL checkpoint at the same step."""
-        return {
+        state = {
             **self._binding(), "worker_steps": self._credited, "accepted_syncs": self._accepted,
             "rejected_syncs": self._rejected, "revoked": sorted(self._revoked),
         }
+        return {**state, "checksum": _checksum(state)}
 
     def _restore(self, state: Mapping[str, Any]) -> None:
         if any(state.get(k) != v for k, v in self._binding().items()):
@@ -209,10 +228,14 @@ class EmbeddedMaster:
         self._accepted = _natural(state.get("accepted_syncs"), "accepted_syncs")
         self._rejected = _natural(state.get("rejected_syncs"), "rejected_syncs")
         self._credited = _natural(state.get("worker_steps"), "worker_steps")
+        if not self._accepted <= self._credited <= (2**31 - 1) * self._accepted:
+            raise ValueError("Inconsistent embedded checkpoint counters")
         revoked = state.get("revoked")
         if not isinstance(revoked, list) or not all(_valid_id(label) for label in revoked):
             raise ValueError("Invalid revoked allocations")
         self._revoked = set(revoked)
+        if self.state_dict() != state:
+            raise ValueError("Invalid embedded checkpoint checksum or fields")
 
     def _merge(self, pending: PendingSync, state: _Tensors) -> tuple[_Tensors, dict[str, Any]]:
         server = self._server
@@ -226,8 +249,13 @@ class EmbeddedMaster:
             status = "rejected_inactive"
         elif pending.sync_id != _sync_id(server.coordinator_epoch, worker.session_id, base):
             status = "rejected_sync_id"
+        elif base < worker.last_reply_version:
+            # A retry outlived the bounded transport reply cache.
+            status = "rejected_duplicate"
         elif staleness < 0 or staleness > self._max_staleness or pending.base_master_step != base:
             status = "rejected_stale"
+        elif pending.enqueued_at - worker.round_started > self._max_round_seconds:
+            status = "rejected_stalled"
         elif (pending.payload_kind == "delta" and 0 < pending.local_steps <= 2**31 - 1
               and self._params.matches(pending.payload)):
             outcome = self._rule.merge(
@@ -240,7 +268,10 @@ class EmbeddedMaster:
                 candidate = outcome.new_state.params
                 # A finite delta can overflow on application to a narrow dtype.
                 if all(torch.isfinite(t).all().item() for t in candidate.values()):
-                    state, status, norm = candidate, "merged", outcome.delta_norm
+                    if any(not torch.equal(t, state[k]) for k, t in candidate.items()):
+                        state, status, norm = candidate, "merged", outcome.delta_norm
+                    else:
+                        status, norm = "rejected_no_change", outcome.delta_norm
 
         accepted = status == "merged"
         credit = pending.local_steps if accepted else 0
@@ -269,7 +300,7 @@ class EmbeddedMaster:
             raise ValueError("advance requires the next consecutive step of an active master")
         state = self._params.snapshot()
         self._params.validate(state)
-        pending = self._server.drain_pending()
+        pending = self._server.drain_pending(claim=True)
         events = []
         for item in pending:
             state, event = self._merge(item, state)
@@ -287,6 +318,13 @@ class EmbeddedMaster:
                 item, merge_status=event["merge_status"], master_version=step,
                 master_step=step, effective_steps=effective, reply_state_payload=state,
             )
+        # Heartbeats prove liveness, not progress. A stalled trainer must not
+        # occupy a worker slot indefinitely or accrue credit for waiting.
+        now = time.monotonic()
+        for worker in self._server.workers.values():
+            if (worker.active and worker.state != "syncing" and worker.label
+                    and now - worker.round_started > self._max_round_seconds):
+                self.revoke(worker.label)
         return events
 
 
@@ -319,10 +357,19 @@ class EmbeddedWorker:
             self._join = self._client.register(
                 self._params.schema, self._params.contract, label=self._allocation_id
             )
+            self._heartbeat = _WorkerHeartbeatThread(
+                self._client, worker_id=self._join.worker_id, session_id=self._join.session_id,
+                coordinator_epoch=self._join.coordinator_epoch,
+                heartbeat_interval=self._join.heartbeat_interval,
+            )
+            self._heartbeat.start()
             self._adopt(self._join.state_payload, self._join.master_version)
             return self
         except BaseException:
-            self._client.close()
+            if hasattr(self, "_heartbeat"):
+                self.__exit__()
+            else:
+                self._client.close()
             raise
 
     def _adopt(self, state: _Tensors, version: int) -> None:
@@ -333,6 +380,7 @@ class EmbeddedWorker:
 
     def __exit__(self, *exc: Any) -> None:
         try:
+            self._heartbeat.stop()
             self._client.deregister(
                 self._join.worker_id, session_id=self._join.session_id,
                 coordinator_epoch=self._join.coordinator_epoch,
@@ -344,16 +392,24 @@ class EmbeddedWorker:
         """Submit one local round. Block until the next master boundary or shutdown."""
         if type(local_steps) is not int or not 1 <= local_steps <= 2**31 - 1:
             raise ValueError("local_steps must be a positive 32-bit integer")
+        if self._heartbeat.quarantined.is_set():
+            raise WorkerQuarantinedError(self._heartbeat.quarantine_reason or "Allocation revoked")
+        if self._heartbeat.re_register_needed.is_set():
+            raise ReRegisterRequiredError("Worker lease expired or master restarted")
         delta = self._params.snapshot()
         for key, t in delta.items():
             t.sub_(self._base[key])
         session = self._join
         sync_id = _sync_id(session.coordinator_epoch, session.session_id, self._version)
-        result = self._client.sync(
-            session.worker_id, session_id=session.session_id, coordinator_epoch=session.coordinator_epoch,
-            sync_id=sync_id, base_version=self._version, base_master_step=self._version,
-            payload_kind="delta", payload=delta, local_steps=local_steps,
-        )
+        self._heartbeat.update_progress(state="syncing")
+        try:
+            result = self._client.sync(
+                session.worker_id, session_id=session.session_id, coordinator_epoch=session.coordinator_epoch,
+                sync_id=sync_id, base_version=self._version, base_master_step=self._version,
+                payload_kind="delta", payload=delta, local_steps=local_steps,
+            )
+        finally:
+            self._heartbeat.update_progress(state="training")
         if result.coordinator_epoch != session.coordinator_epoch:
             raise TransportError("Master epoch changed during sync")
         if result.phase == "active":

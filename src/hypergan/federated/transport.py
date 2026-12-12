@@ -1444,6 +1444,7 @@ class WorkerRecord:
     sync_stall_ms_ema: float | None = None
     async_overlap_enabled: bool = False
     transport_proto: str = "tcp"
+    last_reply_version: int = 0
     round_started: float = field(default_factory=time.monotonic, repr=False, compare=False)
 
 
@@ -1475,6 +1476,7 @@ class PendingSync:
     disconnect_reason: str | None = None
     round_metrics: dict[str, Any] = field(default_factory=dict)
     abandoned: bool = False
+    claimed: bool = False
 
 
 @dataclass(frozen=True)
@@ -2857,11 +2859,15 @@ class FederatedCoordinatorServer:
         quorum: int = 1,
         grace_seconds: float = 0.0,
         max_items: int | None = None,
+        claim: bool = False,
     ) -> list[PendingSync]:
         """Non-blockingly pop pending worker syncs in FIFO order.
 
         When ``quorum > 1``, returns items only once ``len(sync_queue) >= quorum``
         or the oldest queued item has waited at least ``grace_seconds``.
+        With ``claim=True``, the caller commits to completing each item or
+        stopping the coordinator. A timed-out wait cannot free its sync ID
+        for resubmission while the training thread is applying the update.
         """
         with self._cond:
             # Drop any abandoned entries at the front before evaluating quorum/grace.
@@ -2884,6 +2890,7 @@ class FederatedCoordinatorServer:
             for _ in range(count):
                 item = self._sync_queue.popleft()
                 if not item.abandoned:
+                    item.claimed = claim
                     drained.append(item)
             return drained
 
@@ -2934,6 +2941,7 @@ class FederatedCoordinatorServer:
             if not is_unmerged:
                 self._total_syncs += 1
                 if rec is not None:
+                    rec.last_reply_version = max(rec.last_reply_version, int(master_version))
                     rec.round_started = time.monotonic()
                     rec.sync_count += 1
                     rec.last_seen = now
@@ -4471,9 +4479,9 @@ class FederatedCoordinatorServer:
             assert pending is not None
             signaled = pending.reply_event.wait(timeout=self._sync_timeout)
             if not signaled:
-                timed_out = False
                 with self._cond:
-                    if not pending.reply_event.is_set():
+                    timed_out = not pending.reply_event.is_set()
+                    if timed_out and not pending.claimed:
                         pending.abandoned = True
                         self._inflight_syncs.pop(id(pending), None)
                         if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
@@ -4485,7 +4493,6 @@ class FederatedCoordinatorServer:
                         rec = self._workers.get(worker_id)
                         if rec is not None and rec.active and rec.state == "syncing":
                             rec.state = "training"
-                        timed_out = True
                 if timed_out:
                     return self._send_reply(
                         responder,

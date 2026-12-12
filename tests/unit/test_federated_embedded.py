@@ -8,7 +8,7 @@ import torch
 
 from hypergan.federated import EmbeddedMaster, EmbeddedWorker
 from hypergan.federated.transport import (
-    AuthenticationError, HandshakeMismatchError, WorkerQuarantinedError,
+    AuthenticationError, HandshakeMismatchError, ReRegisterRequiredError, WorkerQuarantinedError,
 )
 
 TOKEN = "local-test-secret-12345"
@@ -170,3 +170,99 @@ def test_fail_closed_before_starting_transport():
         EmbeddedMaster({"x": t}, contract="fixture", token="")
     with pytest.raises(ValueError, match="pinned"):
         EmbeddedWorker({"x": t}, master_uri="tcp://127.0.0.1:42", allocation_id="a", **KW)
+
+
+def test_short_lease_is_renewed_and_revocation_reaches_idle_worker():
+    owner = torch.ones(1)
+    with EmbeddedMaster({"x": owner}, worker_lease_seconds=0.4, **KW) as m:
+        with _worker(m, torch.zeros_like(owner)) as w:
+            # A local compile / update can outlive the initial lease.
+            record = m._server.workers[w._join.worker_id]
+            initial_deadline = record.lease_deadline
+            time.sleep(0.65)
+            assert record.lease_deadline > initial_deadline
+            assert m.status()["active_workers"] == 1
+            assert m.status()["worker_steps"] == 0
+            m.revoke("a")
+            assert w._heartbeat.quarantined.wait(2)
+            with pytest.raises(WorkerQuarantinedError):
+                w.sync(local_steps=1)
+        assert not w._heartbeat._thread.is_alive()
+
+
+def test_no_credit_for_rounding_to_zero_or_long_stalls():
+    master = torch.tensor([1024.], dtype=torch.float16)
+    worker = torch.zeros_like(master)
+    with ThreadPoolExecutor() as pool, EmbeddedMaster({"x": master}, **KW) as m:
+        with _worker(m, worker) as w:
+            unchanged, = _drain(m, pool.submit(w.sync, local_steps=3))
+            assert unchanged["merge_status"] == "rejected_no_change"
+            worker.add_(1)  # +0.5 rounds away in fp16 here.
+            rounded, = _drain(m, pool.submit(w.sync, local_steps=1))
+            assert rounded["merge_status"] == "rejected_no_change"
+            record = m._server.workers[w._join.worker_id]
+            record.round_started -= 400.
+            worker.add_(4)
+            stalled, = _drain(m, pool.submit(w.sync, local_steps=1))
+            assert stalled["merge_status"] == "rejected_stalled"
+            assert m.status()["worker_steps"] == 0
+            assert master.item() == worker.item() == 1024.
+            record.round_started -= 400.
+            assert m.advance(step=4) == []
+            assert m.status()["active_workers"] == 0
+            assert m.state_dict()["revoked"] == ["a"]
+
+
+def test_timeout_during_merge_never_releases_sync_id_for_second_application(monkeypatch):
+    from hypergan.federated.transport import TransportError
+
+    master = torch.tensor([3.])
+    worker = torch.zeros_like(master)
+    with ThreadPoolExecutor() as pool, EmbeddedMaster({"x": master}, **KW) as m:
+        with _worker(m, worker) as w:
+            m._server._sync_timeout = 0.25
+            worker.add_(2)
+            first = pool.submit(w.sync, local_steps=1)
+            merge = m._rule.merge
+            retries = []
+
+            def slow_merge(*args, **kwargs):
+                with pytest.raises(TransportError, match="timed out"):
+                    first.result(timeout=3)
+                assert len(m._server._inflight_sync_ids) == 1
+                retries.append(pool.submit(w.sync, local_steps=1))
+                return merge(*args, **kwargs)
+
+            monkeypatch.setattr(m._rule, "merge", slow_merge)
+            deadline = time.monotonic() + 3
+            while not m.status()["queue_depth"] and time.monotonic() < deadline:
+                time.sleep(.005)
+            event, = m.advance(step=1)
+            retry = retries[0].result(timeout=3)
+            assert event["sync_id"] == retry["sync_id"]
+            assert retry["merge_status"] in ("merged", "duplicate_applied")
+            assert m.advance(step=2) == []
+            assert master.item() == worker.item() == 4.
+            assert m.status()["accepted_syncs"] == m.status()["worker_steps"] == 1
+
+
+def test_restore_rejects_impossible_or_changed_metadata():
+    owner = torch.ones(1)
+    with EmbeddedMaster({"x": owner}, **KW) as m:
+        state = m.state_dict()
+    for change in [{"worker_steps": 999}, {"accepted_syncs": 1}, {"rejected_syncs": 10}]:
+        with pytest.raises(ValueError, match="checkpoint"):
+            EmbeddedMaster({"x": owner}, checkpoint={**state, **change}, **KW)
+
+def test_lease_loss_requires_new_assignment():
+    owner = torch.tensor([3.])
+    with EmbeddedMaster({"x": owner}, max_workers=1, **KW) as m:
+        with _worker(m, torch.zeros_like(owner)) as w:
+            w._heartbeat.stop()  # simulate a suspended worker process
+            record = m._server.workers[w._join.worker_id]
+            assert m._server.sweep_expired_workers(now=record.lease_deadline + 1) == [record.worker_id]
+            with pytest.raises(ReRegisterRequiredError):
+                w.sync(local_steps=1)
+            assert m.status()["worker_steps"] == 0
+            with _worker(m, torch.zeros_like(owner), "fresh"):
+                assert m.status()["active_workers"] == 1

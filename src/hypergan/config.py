@@ -674,7 +674,7 @@ def resolve_config(raw):
     for name in sorted(sampling_only):
         if "reuse" not in components[name] and components[name]["trainable"]:
             raise ValueError(
-                f"Component {name} is only used for sampling previews; mark it trainable=false or reuse a trained network"
+                f"Disconnected trainable component {name} is only used for sampling previews. Set trainable=false or reuse a trained network"
             )
     for name in reachable - g_reachable - critic_components:
         if components[name]["trainable"]:

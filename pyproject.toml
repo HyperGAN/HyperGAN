@@ -33,7 +33,7 @@ train = ["hndl>=0.18.0,<1", "particlegan>=0.18.0,<0.19", "torch>=2.13,<3", "nump
 components = ["particlegan>=0.17.0,<0.19", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
 # Separate install for hosts reproducing the Joint2 / unified_v17 control.
 # Its backend conflicts with train and all. Never combine these extras.
-joint2 = ["hndl==0.16.0", "particlegan==0.17.0", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
+joint2 = ["hndl==0.16.0", "particlegan==0.17.0", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1", "cryptography>=42"]
 image = ["Pillow>=13.0.0,<14"]
 cifar = ["torchvision>=0.21,<1", "Pillow>=13.0.0,<14"]
 fid = ["torch-fidelity>=0.4.0,<0.5", "torchvision>=0.21,<1", "Pillow>=13.0.0,<14", "scipy>=1.10,<2.0"]

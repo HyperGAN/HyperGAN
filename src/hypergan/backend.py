@@ -272,3 +272,13 @@ def gradient_penalty_base():
     from particlegan.grad_regularizers import GradientPenalty
 
     return GradientPenalty
+
+
+def finite_difference_norm(critic, x, eps):
+    """Run a historical finite-difference kernel only when the installed release provides it."""
+    from particlegan import grad_regularizers
+
+    kernel = getattr(grad_regularizers, "finite_difference_norm", None)
+    if not callable(kernel):
+        raise NotImplementedError("This backend has no finite_difference_norm kernel")
+    return kernel(critic, x, eps)

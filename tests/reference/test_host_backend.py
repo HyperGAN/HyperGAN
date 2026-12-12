@@ -25,11 +25,23 @@ def test_components_and_joint2_extras_do_not_replace_the_train_backend():
     joint = requirements("joint2")
     assert "0.17.0" in joint["particlegan"] and "0.18.0" not in joint["particlegan"]
     assert "0.16.0" in joint["hndl"]
+    assert "cryptography" in joint  # Embedded TLS must work without a system openssl binary.
     components = requirements("components")
     assert "hndl" not in components
     assert "0.17.0" in components["particlegan"] and "0.18.0" in components["particlegan"]
     for group in ("train", "all"):
         assert "0.17.0" not in requirements(group)["particlegan"]
+
+
+def test_historical_kernel_is_only_used_if_provided(monkeypatch):
+    from particlegan import grad_regularizers
+
+    monkeypatch.delattr(grad_regularizers, "finite_difference_norm", raising=False)
+    args = (object(), object(), 0.05)
+    with pytest.raises(NotImplementedError, match="finite_difference_norm"):
+        backend.finite_difference_norm(*args)
+    monkeypatch.setattr(grad_regularizers, "finite_difference_norm", lambda *values: values, raising=False)
+    assert backend.finite_difference_norm(*args) == args
 
 
 def test_verify_source_binds_version_import_and_data(monkeypatch, tmp_path):

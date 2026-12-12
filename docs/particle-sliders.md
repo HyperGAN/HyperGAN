@@ -60,7 +60,7 @@ numerical dependency and constructs the training components.
 | Install from this checkout | Use |
 | --- | --- |
 | `python -m pip install '.[components]'` | Applications with their own networks and no HyperGAN HNDL requirement. |
-| `python -m pip install '.[joint2]'` | Joint2 numerical control with ParticleGAN 0.17.0 and HNDL 0.16.0. Use a separate environment from `train` and `all`, which require ParticleGAN 0.18.x. |
+| `python -m pip install '.[joint2]'` | Joint2 numerical control with ParticleGAN 0.17.0 and HNDL 0.16.0. Includes `cryptography` for embedded TLS on hosts without an OpenSSL executable. Use a separate environment from `train` and `all`, which require ParticleGAN 0.18.x. |
 
 For a fresh adapter, declare every owned trainable once. Keep frozen host
 parameters out of the mapping. In this small example `down` has four input

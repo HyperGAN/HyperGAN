@@ -508,9 +508,21 @@ def test_federated_swarm_section_roster_filter_markers_and_live_sse(tmp_path):
             expect(page.locator(".swarm-roster-table tbody tr")).to_have_count(3, timeout=5000)
             assert "h100-live-join" in page.locator(".swarm-roster-table").inner_text()
 
-            page.set_viewport_size({"width": 390, "height": 844})
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            assert page.locator(".swarm-roster-scroll").evaluate("el => el.scrollWidth > el.clientWidth")
+            # Neither the old canvas size nor the worker table should widen
+            # the page while the charts resize to the new viewport.
+            for width in (768, 390):
+                page.set_viewport_size({"width": width, "height": 844})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                # Live updates replace the roster. Measure the attached table
+                # and its viewport together after the canvas resize callback.
+                page.wait_for_function("""() => {
+                    const roster = document.querySelector('.swarm-roster-scroll');
+                    const charts = [...document.querySelectorAll('.chart-canvas canvas')];
+                    return roster?.clientWidth > 0 && roster.scrollWidth > roster.clientWidth &&
+                        charts.length > 0 && charts.every(canvas =>
+                            canvas.clientWidth <= canvas.closest('.chart-canvas').clientWidth);
+                }""", timeout=5000)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
             browser.close()
     finally:

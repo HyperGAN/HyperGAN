@@ -562,6 +562,8 @@ select {
 .chart-canvas {
   height: 230px;
   width: 100%;
+  /* ECharts keeps the previous pixel width until ResizeObserver runs. */
+  overflow: clip;
 }
 .chart-note {
   min-height: 22px;

@@ -6,11 +6,11 @@
 # - Discriminator (D): Frozen IntelligenceLab/Jev-Vision-0.8B (FP32+TF32, exact fwAD R1 via MATH SDPA,
 #   process-singleton so EMA/checkpoints never clone 800M weights) + pure zero-norm GELU head +
 #   mandatory pure zero-norm 2D-RoPE HNDL D_pixel anti-attractor branch.
-# - Matching-aware D-only mismatch term on bijective color-separated wrong_real pairs.
+# - Matching-aware D-only mismatch term on color-aware, distinct-image wrong_real pairs.
 format = "hypergan-model/1"
 name = "text2img-flowers102-jev-siglip2-128"
 description = "128x128 Text-to-Image ParticleGAN (unified_v20) baseline on Oxford Flowers-102: SigLIP2 concat conditioning + Pure Zero-Norm GELU Shared/Token-MoE Transformer G (HNDL 0.18.0 ICNR + blur + 2D-window) paired with Frozen Jev-Vision-0.8B + Zero-Norm D_pixel hybrid critic."
-defaults = "particlegan"
+defaults = "particlegan:unified_v20"
 
 [data]
 factory = "hypergan.text2img:TextImagePairData"
@@ -171,7 +171,7 @@ weight = 1.0
 penalty = 1.0
 
 # Matching-aware D-only mismatch term: (real_img, cap) vs (wrong_real_img, cap).
-# wrong_real is a bijective color-separated permutation of real, so D_pixel gets zero marginal bias
+# wrong_real is a color-aware, distinct-image permutation of real, so D_pixel gets zero marginal bias
 # while Jev's trainable head is forced to score text-image agreement from step 1.
 [[losses]]
 type = "adversarial"

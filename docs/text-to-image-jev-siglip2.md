@@ -5,7 +5,7 @@ An exploratory 128×128 text-to-image ParticleGAN (`unified_v20`) pipeline pairi
 - **Offline text conditioning (`G`):** `google/siglip2-base-patch16-224` text tower (`hidden_size = 768`, 64-token context, Apache 2.0), precomputed once offline (`0` VRAM during training) and reloaded only for eval and live ad-hoc prompt sampling.
 - **Generator (`G`, `36.48M` params):** Pure zero-norm `GELU` Shared + Token-Routed MoE Transformer in native HNDL `0.18.0` (`8×8 → 16×16 → 32×32 → 64×64 → 128×128`), using `icnr(scale=2)` + `pixel_shuffle(2, blur=True)` at every upsampling stage and Chebyshev `window_mode="2d"` attention at `32×32`, `64×64`, and `128×128` — with zero convs, zero `LayerNorm`/`AdaLN`/`GroupNorm`/`QK-Norm`, and zero `SwiGLU`.
 - **Discriminator (`D`, `1.72M` trainable params + singleton frozen VLM):** Frozen `IntelligenceLab/Jev-Vision-0.8B` (`Qwen3.5-0.8B` fine-tuned on ~4.9M multimodal System-One decisions) tapped at the `Answer:` hidden state (`1024`-d) into a trainable pure zero-norm `GELU` MLP head, paired with a mandatory trainable pure zero-norm 2D-RoPE HNDL `D_pixel` anti-attractor branch directly on 128×128 RGB pixels.
-- **Matching-aware critic training:** A second D-only adversarial term (`id = "mismatch"`, `critic_weight = 0.5`, `generator_weight = 0.0`, `penalty = 0.0`) scores matched `(real, caption)` against bijective color-separated `(wrong_real, caption)` pairs, leaving `D_pixel` marginally unbiased while forcing Jev's trainable head to enforce text-image alignment from step 1.
+- **Matching-aware critic training:** A second D-only adversarial term (`id = "mismatch"`, `critic_weight = 0.5`, `generator_weight = 0.0`, `penalty = 0.0`) scores matched `(real, caption)` against color-aware, distinct-image `(wrong_real, caption)` pairs, leaving `D_pixel` marginally unbiased while forcing Jev's trainable head to enforce text-image alignment from step 1.
 
 Two runnable model files ship under `examples/`:
 
@@ -47,9 +47,11 @@ Data lives outside the repo in a portable folder with a human-editable `pairs.cs
 
 `TextImagePairData` (`src/hypergan/text2img.py`) verifies `sha256(pairs.csv)` against every cache on load, samples unique images uniformly (drawing one caption per image uniformly during training), and emits **strictly batched `torch.Tensor` fields** (`real`, `wrong_real`, `text_pooled`, `jev_input_ids`, `jev_attention_mask`, `row_id`) as required by HyperGAN's evaluation worker contract.
 
+With `include_wrong_real = true` the loader draws distinct image IDs without replacement within a global batch. It sorts by color and class, rotates by half a batch and then slices the assignments by rank. A negative always comes from another image, even when a rank receives one row. The color can coincide. Use a global batch between 2 and the split size. Disable negatives for singleton evaluation.
+
 ### Preparing or Rebuilding Caches
 
-Requires `regex`, `datasets`, `accelerate`, and a `transformers` build supporting `Qwen3_5` and `Siglip2` (verified on `transformers 5.20.2`, `torch 2.14.1+cu130`, `hndl 0.18.0`, `particlegan 0.17.0` with `DEFAULT_RECIPE = "unified_v20"`):
+For a new run install the current checkout with `python -m pip install -e ".[train,image]"`. Install `regex`, `datasets`, `accelerate` and a Transformers build with `Qwen3_5` and `Siglip2` support (the original runs used `5.20.2`). Both recipes select `particlegan:unified_v20` explicitly with ParticleGAN `>=0.18.0,<0.19`. Verify `recipe.name` with `hypergan validate FILE --json` before training.
 
 ```bash
 # Download kaiyuyue/oxford-flowers-102-captions, write pairs.csv, and build all caches:
@@ -118,12 +120,16 @@ Both runs were trained on 1× RTX A6000 (`batch_size = 16`, `FP32 + TF32`, `unif
 
 ## Running, Resuming & Live Prompt Sampling
 
+By default, the sampler resolves the latest durable training step and loads its EMA weights with checkpoint metadata. It prints the step and centering flag before encoding prompts. Select a specific step with `--checkpoint 1250` or pass an exported file such as `--checkpoint models/flowers/latest.pt`. An evaluation bundle in the run root can be older than the latest checkpoint.
+
+**Historical runs.** Both manifests report ParticleGAN `0.17.0` from an editable install. Its recorded package checksum matches the local install. The local Git history places the checkout at [78216de8](https://github.com/HyperGAN/ParticleGAN/commit/78216de8cf6cf7e810dc5cd78437538de92fd90a) when both runs began. All 263 ParticleGAN module hashes in each saved checkpoint match that revision and [v0.18.0](https://github.com/HyperGAN/ParticleGAN/tree/v0.18.0). The published 0.17.0 package defaults to `unified_v19`. Keep the original environment for exact resume of those runs. Loading the EMA weights verifies inference only. The corrected negative sampling policy changes the data identity, so start a new run to adopt it.
+
 ```bash
 # Train from scratch on GPU 0 (headless; watch live in an existing Observatory viewer):
 hypergan train examples/text2img-flowers102-jev3way-centered-128.toml \
   --run-dir runs/t2i-flowers102-jev3way-centered-128 -d 0 --no-server
 
-# Resume either paused run from its latest durable checkpoint:
+# Resume a run created with this loader and the same dependencies
 hypergan resume runs/t2i-flowers102-jev3way-centered-128
 
 # Live prompt sampling, slerp interpolation, intra-prompt diversity & MoE health probe:

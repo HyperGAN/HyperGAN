@@ -13,7 +13,7 @@
 format = "hypergan-model/1"
 name = "text2img-flowers102-jev3way-centered-128"
 description = "128x128 Text-to-Image ParticleGAN (unified_v20) Exp #2: 3-way Joint Realism+Match Jev-Vision-0.8B critic prompt + train-mean-centered SigLIP2 concat conditioning + Pure Zero-Norm GELU Shared/Token-MoE Transformer G (HNDL 0.18.0)."
-defaults = "particlegan"
+defaults = "particlegan:unified_v20"
 
 [data]
 factory = "hypergan.text2img:TextImagePairData"

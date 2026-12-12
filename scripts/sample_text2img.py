@@ -20,56 +20,50 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
-from transformers import AutoModel, AutoTokenizer
 
-from hypergan.artifacts import _restore_buffers
+import hypergan as hg
+from hypergan.artifacts import _restore_buffers, read_inference_bundle
+from hypergan.checkpoints import NoCheckpointsError
 from hypergan.config import resolve_config
 from hypergan.recipes import ComponentGraph, make_prior
 from hypergan.text2img import SIGLIP2_MODEL_ID, _compute_train_text_mean, _slerp
 
 
 def find_latest_bundle_or_checkpoint(run_dir: Path) -> Path:
-    bundles = sorted(run_dir.glob("bundles/step*/model.pt"))
-    if bundles:
-        return bundles[-1]
-    ckpts = sorted(run_dir.glob("checkpoints/*/state.pt"))
-    if ckpts:
-        return ckpts[-1]
-    ckpts = sorted(run_dir.glob("checkpoints/step*.pt"))
-    if ckpts:
-        return ckpts[-1]
-    raise FileNotFoundError(f"No bundle or checkpoint found under {run_dir}")
+    """Prefer the latest durable training checkpoint to an evaluation export."""
+    try:
+        return hg.resolve_checkpoint(run_dir, "latest")
+    except NoCheckpointsError:
+        manifest = run_dir / "manifest.json"
+        if manifest.is_file():
+            published = json.loads(manifest.read_text(encoding="utf-8")).get("bundle_path")
+            if published:
+                return run_dir / published
+        if (run_dir / "model.pt").is_file():
+            return run_dir / "model.pt"
+        bundles = sorted(run_dir.glob("bundles/step*/model.pt"))
+        if bundles:
+            return bundles[-1]
+        raise
 
 
 def load_ema_generator(path: Path, device: torch.device):
-    saved = torch.load(path, map_location="cpu", weights_only=False)
-    kind = saved.get("kind")
-    if kind == "ema-inference":
-        config = resolve_config(saved["config"])
-        comp_specs = {"generator": saved["components"]["generator"]}
-        graph = ComponentGraph(comp_specs).float().eval().requires_grad_(False)
-        graph.models["generator"].load_state_dict(saved["model_states"]["generator"])
-        _restore_buffers(graph.models["generator"], saved["model_buffers"]["generator"])
-        prior = make_prior(config["prior"], device="cpu", recipe=config.get("recipe")).float().eval().requires_grad_(False)
-        prior.load_state_dict(saved["prior"])
-        _restore_buffers(prior, saved["prior_buffers"])
-        step = int(saved.get("step", 0))
+    # Training states keep config and integrity metadata in a separate manifest.
+    if path.is_dir() or path.name in ("state.pt", "rank-00000.pt"):
+        saved = hg.extract_ema_bundle(path)
     else:
-        config = resolve_config(saved["config"])
-        comp_specs = {"generator": config["components"]["generator"]}
-        graph = ComponentGraph(comp_specs).float().eval().requires_grad_(False)
-        ema_g = saved["ema_graph"]
-        if "generator" in ema_g and isinstance(ema_g["generator"], dict):
-            graph.models["generator"].load_state_dict(ema_g["generator"])
-        else:
-            graph.models["generator"].load_state_dict({
-                k.replace("models.generator.", "", 1): v
-                for k, v in ema_g.items()
-                if k.startswith("models.generator.")
-            })
-        prior = make_prior(config["prior"], device="cpu", recipe=config.get("recipe")).float().eval().requires_grad_(False)
-        prior.load_state_dict(saved["ema_prior"])
-        step = int(saved.get("step", 0))
+        saved, _ = read_inference_bundle(path)
+    if saved.get("kind") != "ema-inference":
+        raise ValueError(f"Expected a training checkpoint directory or EMA inference bundle at {path}")
+    config = resolve_config(saved["config"])
+    # Prompt sampling needs only the generator and prior, never the training critic.
+    graph = ComponentGraph({"generator": saved["components"]["generator"]}).float().eval().requires_grad_(False)
+    graph.models["generator"].load_state_dict(saved["model_states"]["generator"])
+    _restore_buffers(graph.models["generator"], saved["model_buffers"]["generator"])
+    prior = make_prior(config["prior"], device="cpu", recipe=config.get("recipe")).float().eval().requires_grad_(False)
+    prior.load_state_dict(saved["prior"])
+    _restore_buffers(prior, saved["prior_buffers"])
+    step = int(saved["step"])
     data_args = (config.get("data") or {}).get("args") or {}
     center_text = bool(data_args.get("center_text", False))
     data_root = Path(data_args.get("root", "/nvme/data/text-to-image/xs"))
@@ -101,7 +95,7 @@ def save_labeled_grid(images: list[list[Image.Image]], col_labels: list[str], ou
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--checkpoint", help="checkpoint directory, state.pt, exported bundle, step, latest or best")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
@@ -111,7 +105,12 @@ def main():
     args = parser.parse_args()
 
     device = torch.device(args.device)
-    ckpt_path = args.checkpoint or find_latest_bundle_or_checkpoint(args.run)
+    if args.checkpoint is None or args.checkpoint == "latest":
+        ckpt_path = find_latest_bundle_or_checkpoint(args.run)
+    elif args.checkpoint == "best" or args.checkpoint.isdigit():
+        ckpt_path = hg.resolve_checkpoint(args.run, args.checkpoint)
+    else:
+        ckpt_path = Path(args.checkpoint)
     gen, prior, step, center_text, data_root = load_ema_generator(ckpt_path, device)
     out_dir = args.out or (args.run / f"probe_step_{step:07d}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -128,6 +127,7 @@ def main():
                 labels.append(row["name"])
 
     # Live SigLIP2 text + vision encoding
+    from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(SIGLIP2_MODEL_ID)
     siglip = AutoModel.from_pretrained(SIGLIP2_MODEL_ID, dtype=torch.float32).to(device).eval()
 

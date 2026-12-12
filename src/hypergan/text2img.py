@@ -89,9 +89,9 @@ def _compute_train_text_mean(root: Path, image_size: int = 128) -> torch.Tensor:
 class TextImagePairData:
     """CSV + precomputed tensor cache loader returning strictly batched tensors.
 
-    Training (`sampling="random"`) samples unique images uniformly and draws one of
-    each image's captions uniformly, plus constructs a bijective color-separated
-    `wrong_real` permutation over the batch for matching-aware critic training.
+    Training draws one caption per sampled image. With matching negatives enabled,
+    images are drawn without replacement within each global batch. A single
+    color-aware permutation pairs each caption with a different image across ranks.
 
     Evaluation (`sampling="sequential"`) traverses each unique image in the split
     exactly once with its canonical first caption and refuses to wrap.
@@ -190,13 +190,17 @@ class TextImagePairData:
         """Bijective permutation maximizing color & class mismatch within the batch."""
         bsz = int(color_ids.shape[0])
         if bsz <= 1:
-            return torch.zeros((bsz,), dtype=torch.int64)
+            raise ValueError("Matching negatives require at least two images")
         keys = color_ids * 10000 + class_ids
         order = torch.argsort(keys, stable=True)
         shifted = torch.roll(order, shifts=bsz // 2, dims=0)
         perm = torch.empty(bsz, dtype=torch.int64)
         perm[order] = shifted
         return perm
+
+    def _images(self, ids, flips):
+        images = self.images_u8[ids].to(torch.float32).div_(127.5).sub_(1.0)
+        return torch.where(flips, images.flip(-1), images) if flips is not None else images
 
     def __call__(self, batch_size: int, *, generator: torch.Generator, rank: int = 0, world_size: int = 1):
         if type(batch_size) is not int or batch_size <= 0:
@@ -205,8 +209,16 @@ class TextImagePairData:
         rng_device = generator.device
         n_imgs = len(self.split_image_ids)
 
+        if self.include_wrong_real and not 2 <= batch_size <= n_imgs:
+            raise ValueError(
+                f"include_wrong_real requires at least two distinct images and a global batch size "
+                f"between 2 and the split size ({n_imgs}). Disable it for singleton evaluation."
+            )
         if self.sampling == "random":
-            pos = torch.randint(n_imgs, (batch_size,), device=rng_device, generator=generator).cpu()
+            if self.include_wrong_real:
+                pos = torch.randperm(n_imgs, device=rng_device, generator=generator)[:batch_size].cpu()
+            else:
+                pos = torch.randint(n_imgs, (batch_size,), device=rng_device, generator=generator).cpu()
             cap_rand = torch.rand((batch_size,), device=rng_device, generator=generator).cpu()
         else:
             if self.cursor + batch_size > n_imgs:
@@ -224,14 +236,15 @@ class TextImagePairData:
         else:
             flip_all = None
 
-        if local is not None:
-            pos = pos[local]
-            if cap_rand is not None:
-                cap_rand = cap_rand[local]
-            if flip_all is not None:
-                flip_all = flip_all[local]
-
-        img_ids = self.split_image_ids[pos]
+        # All ranks see the same assignments and flips. Materialize pixels only
+        # for the rows needed on this rank, including negatives from other ranks.
+        global_ids = self.split_image_ids[pos]
+        if self.include_wrong_real:
+            perm = self._color_derangement(self.unique_color_ids[global_ids], self.unique_class_ids[global_ids])
+        rows = local if local is not None else slice(None)
+        img_ids = global_ids[rows]
+        if cap_rand is not None:
+            cap_rand = cap_rand[rows]
         starts = self.image_row_starts[img_ids]
         counts = self.image_row_counts[img_ids]
         if cap_rand is not None:
@@ -241,10 +254,7 @@ class TextImagePairData:
             offsets = torch.zeros_like(starts)
         row_ids = self.flat_rows_by_image[starts + offsets]
 
-        real = self.images_u8[img_ids].to(torch.float32).div_(127.5).sub_(1.0)
-        if flip_all is not None:
-            real = torch.where(flip_all, real.flip(-1), real)
-
+        real = self._images(img_ids, flip_all[rows] if flip_all is not None else None)
         text_pooled = self.pooled_fp16[row_ids].to(torch.float32)
 
         batch: dict[str, torch.Tensor] = {
@@ -253,8 +263,11 @@ class TextImagePairData:
             "row_id": row_ids,
         }
         if self.include_wrong_real:
-            perm = self._color_derangement(self.unique_color_ids[img_ids], self.unique_class_ids[img_ids])
-            batch["wrong_real"] = real[perm].contiguous()
+            if local is None:
+                batch["wrong_real"] = real[perm].contiguous()
+            else:
+                wrong = perm[rows]
+                batch["wrong_real"] = self._images(global_ids[wrong], flip_all[wrong] if flip_all is not None else None)
         if self.include_jev and self.jev_ids_i32 is not None and self.jev_mask_u8 is not None:
             batch["jev_input_ids"] = self.jev_ids_i32[row_ids].to(torch.int64)
             batch["jev_attention_mask"] = self.jev_mask_u8[row_ids].to(torch.int64)
@@ -289,6 +302,8 @@ class TextImagePairData:
             "siglip2_model": SIGLIP2_MODEL_ID,
             "jev_model": JEV_MODEL_ID if self.include_jev else None,
         }
+        if self.include_wrong_real:
+            ident["negative_sampling"] = "global-distinct-v1"
         if self.jev_prompt_style != "match":
             ident["jev_prompt_style"] = self.jev_prompt_style
         if self.center_text:

@@ -288,9 +288,9 @@ def test_standalone_pt_bundle_sampling_cli(isolated_env, tmp_path, capsys):
     rc_train, _, err_train = _invoke_cli(capsys, "train", str(cfg_file), "--steps", "1", "-d", "cpu", "--no-server")
     assert rc_train == 0, err_train
 
-    # Export inference bundle
+    # Build standalone .pt inference bundle
     bundle_file = tmp_path / "exported_bundle.pt"
-    rc_exp, out_exp, err_exp = _invoke_cli(capsys, "export", "--output", str(bundle_file), "--json")
+    rc_exp, out_exp, err_exp = _invoke_cli(capsys, "build", "-t", "pt", "--output", str(bundle_file), "--json")
     assert rc_exp == 0, err_exp
     assert bundle_file.is_file()
 

@@ -74,7 +74,12 @@ def _load_verified_torch_state(path, *, expected_sha256=None, wrap_load_errors=T
                 if digest.hexdigest() != expected_sha256:
                     raise ValueError(f'Training checkpoint digest mismatch: {path}')
                 stream.seek(0)
-            if path.name == "model.pt" and path.with_suffix(".sha256").is_file():
+            if (
+                path.suffix.lower() == ".pt"
+                and path.name != "state.pt"
+                and not path.match("rank-*.pt")
+                and path.with_suffix(".sha256").is_file()
+            ):
                 from .artifacts import _verify_sha256_file
                 _verify_sha256_file(path, path.with_suffix(".sha256"), stream=stream)
                 stream.seek(0)
@@ -971,22 +976,30 @@ def resolve_checkpoint(run_dir: Path | str, target: str | int | None = "latest")
     raise ValueError(f"Checkpoint path not found: {target}")
 
 
-def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None, include_example_inputs: bool = False) -> dict:
+def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None, include_example_inputs: bool = False, *, include_evaluation_components: bool = False) -> dict:
     """Extract an in-memory EMA inference bundle conforming to kind='ema-inference' from a checkpoint."""
+    from .build.spec import prune_export_config, redact_example_input
     from .config import config_values, sampling_bindings, evaluation_bindings
+    from .model_description import redact
     raw_path = Path(checkpoint_dir)
     if raw_path.is_symlink():
         raise ValueError(f"Checkpoint path must not be a symlink: {checkpoint_dir}")
     path = raw_path.resolve()
-    if path.is_file() and path.name == "model.pt":
+    if path.is_file() and path.suffix.lower() == ".pt" and path.name != "state.pt" and not path.match("rank-*.pt"):
         bundle = _load_verified_torch_state(path, wrap_load_errors=False)
         if isinstance(bundle, dict) and bundle.get("kind") == "ema-inference":
-            if not include_example_inputs and "example_inputs" in bundle:
-                bundle = dict(bundle)
+            bundle = dict(bundle)
+            if not include_example_inputs and isinstance(bundle.get("example_inputs"), dict):
                 bundle["example_inputs"] = {
-                    k: ({"shape": list(v.shape), "dtype": str(v.dtype)} if hasattr(v, "shape") else v)
+                    k: redact_example_input(v)
                     for k, v in bundle["example_inputs"].items()
                 }
+            if not include_evaluation_components:
+                if isinstance(bundle.get("config"), dict):
+                    kept = bundle["components"].keys() if isinstance(bundle.get("components"), dict) else None
+                    bundle["config"] = prune_export_config(bundle["config"], keep_components=kept)
+                if isinstance(bundle.get("components"), dict):
+                    bundle["components"] = redact(bundle["components"])
             return bundle
         state_file = path
         ckpt_dir = path.parent
@@ -1011,12 +1024,18 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
             if model_pt.is_file():
                 bundle = _load_verified_torch_state(model_pt, wrap_load_errors=False)
                 if isinstance(bundle, dict) and bundle.get("kind") == "ema-inference":
-                    if not include_example_inputs and "example_inputs" in bundle:
-                        bundle = dict(bundle)
+                    bundle = dict(bundle)
+                    if not include_example_inputs and isinstance(bundle.get("example_inputs"), dict):
                         bundle["example_inputs"] = {
-                            k: ({"shape": list(v.shape), "dtype": str(v.dtype)} if hasattr(v, "shape") else v)
+                            k: redact_example_input(v)
                             for k, v in bundle["example_inputs"].items()
                         }
+                    if not include_evaluation_components:
+                        if isinstance(bundle.get("config"), dict):
+                            kept = bundle["components"].keys() if isinstance(bundle.get("components"), dict) else None
+                            bundle["config"] = prune_export_config(bundle["config"], keep_components=kept)
+                        if isinstance(bundle.get("components"), dict):
+                            bundle["components"] = redact(bundle["components"])
                     return bundle
     else:
         raise ValueError(f"Checkpoint path not found: {checkpoint_dir}")
@@ -1098,7 +1117,7 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
         if binding.startswith("components."):
             include(binding.split(".")[1])
     sampling_components = set(called_components)
-    if isinstance(config.get("metrics"), dict) and isinstance(config["metrics"].get("custom"), dict):
+    if include_evaluation_components and isinstance(config.get("metrics"), dict) and isinstance(config["metrics"].get("custom"), dict):
         for binding in evaluation_bindings(config):
             if binding.startswith("components."):
                 include(binding.split(".")[1])
@@ -1155,12 +1174,7 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
     batch = batch or {}
     raw_inputs = {k: v for k, v in batch.items() if k in needed_inputs} if isinstance(batch, dict) else {}
     if not include_example_inputs:
-        example_inputs = {}
-        for k, v in raw_inputs.items():
-            if hasattr(v, "shape"):
-                example_inputs[k] = {"shape": list(v.shape), "dtype": str(v.dtype)}
-            else:
-                example_inputs[k] = v
+        example_inputs = {k: redact_example_input(v) for k, v in raw_inputs.items()}
     else:
         example_inputs = raw_inputs
 
@@ -1172,13 +1186,17 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
     if "identity" in manifest and isinstance(manifest["identity"], dict):
         identity.update(manifest["identity"])
 
+    raw_cfg = config_values(config)
+    bundle_cfg = raw_cfg if include_evaluation_components else prune_export_config(raw_cfg, keep_components=specs.keys())
+    bundle_components = specs if include_evaluation_components else redact(specs)
+
     bundle = {
         "schema_version": 1,
         "kind": "ema-inference",
         "resume_supported": False,
         "step": state.get("step", manifest.get("step", 0)),
-        "config": config_values(config),
-        "components": specs,
+        "config": bundle_cfg,
+        "components": bundle_components,
         "model_states": model_states,
         "prior": prior_state,
         "example_inputs": example_inputs,
@@ -1192,14 +1210,57 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
 def export_destination(output, extension, *, checkpoint=None):
     """Resolve directory outputs and protect resume state before creating files."""
     dest = Path(output)
+    if dest.is_symlink():
+        raise ValueError(f"Cannot export through a symlink: {dest}")
     if dest.is_dir() or (not dest.exists() and not dest.suffix):
         dest = dest / f"model{extension}"
+        if dest.is_symlink():
+            raise ValueError(f"Cannot export through a symlink: {dest}")
     resolved = dest.resolve()
     if (any(parent.name.lower() in CHECKPOINT_DIR_NAMES for parent in resolved.parents)
             or (checkpoint is not None and resolved.is_relative_to(Path(checkpoint).resolve()))
             or (resolved.exists() and (resolved.name == "state.pt" or resolved.match("rank-*.pt")
                                         or resolved.stat().st_nlink > 1))):
         raise ValueError(f"Cannot export into a training checkpoint: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def export_directory_destination(output, *, checkpoint=None, force: bool = False) -> Path:
+    """Validate and protect a build output directory against checkpoint, symlink, and hardlink hazards."""
+    dest = Path(output)
+    if dest.is_symlink():
+        raise ValueError(f"Cannot build into a symlink destination: {dest}")
+    if dest.exists() and not dest.is_dir():
+        st = dest.lstat()
+        if st.st_nlink > 1 or dest.name == "state.pt" or dest.match("rank-*.pt"):
+            raise ValueError(f"Cannot export into a training checkpoint: {dest}")
+        raise ValueError(f"Build output path exists and is not a directory: {dest}")
+    resolved = dest.resolve()
+    ckpt_res = Path(checkpoint).resolve() if checkpoint is not None else None
+    if (
+        resolved.name.lower() in CHECKPOINT_DIR_NAMES
+        or any(parent.name.lower() in CHECKPOINT_DIR_NAMES for parent in resolved.parents)
+        or (ckpt_res is not None and (resolved == ckpt_res or resolved.is_relative_to(ckpt_res)))
+    ):
+        raise ValueError(f"Cannot export into a training checkpoint: {dest}")
+    if resolved.is_dir():
+        # Refuse overwriting an active/recorded training run directory or checkpoint tree.
+        if (
+            (resolved / "state.pt").exists()
+            or (resolved / "rank-00000.pt").exists()
+            or (resolved / "checkpoints").is_dir()
+        ):
+            raise ValueError(f"Cannot build directory artifact over a training run or checkpoint: {dest}")
+        for child in resolved.iterdir():
+            if child.is_symlink():
+                raise ValueError(f"Output directory contains symlink {child}; refusing to overwrite")
+            if child.is_file() and child.stat().st_nlink > 1:
+                raise ValueError(f"Cannot export into a hardlinked file inside {dest}: {child.name}")
+        if any(resolved.iterdir()) and not force:
+            raise FileExistsError(
+                f"Build output directory already exists and is non-empty: {dest} (pass --force to overwrite)"
+            )
     dest.parent.mkdir(parents=True, exist_ok=True)
     return dest
 

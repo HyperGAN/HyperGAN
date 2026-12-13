@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from hypergan.artifacts import export_generator, sample
+import hypergan as hg
+from hypergan.artifacts import sample
 from hypergan.checkpoints import (
     prune_checkpoints,
     resolve_checkpoint,
@@ -206,14 +207,14 @@ def test_evaluate_supports_unified_and_legacy_distributed_checkpoints(tmp_path, 
         encoding="utf-8",
     )
 
-    # Verify legacy v1 checkpoint works with resolve_checkpoint, sample, export_generator, evaluate, and resume!
+    # Verify legacy v1 checkpoint works with resolve_checkpoint, sample, hg.build, evaluate, and resume!
     resolved_legacy = resolve_checkpoint(legacy_run, None)
     assert resolved_legacy == legacy_ckpt.resolve()
 
     sample_out = sample(legacy_run, count=4, seed=7, output=tmp_path / "legacy_samples.json")
     assert sample_out.is_file()
 
-    export_out = export_generator(legacy_run, tmp_path / "legacy_export.pt")
+    export_out = hg.build(legacy_run, output=tmp_path / "legacy_export.pt", targets=("pt",)).primary_artifact
     assert export_out.is_file()
 
     res_v1 = evaluate(

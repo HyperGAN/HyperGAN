@@ -166,15 +166,16 @@ sample = hg.sample(
 print("Saved sample to:", sample.path)
 ```
 
-### `hg.export(...)`
-Exports a trained run to a standalone format:
+### `hg.build(...) -> BuildResult`
+Compiles and verifies portable edge-compute artifacts from a trained run or standalone `.pt` bundle:
 ```python
-hg.export("runs/experiment_1", output="models/gen.pt", format="bundle")
-hg.export("runs/experiment_1", output="models/gen.safetensors", format="safetensors")
-hg.export("runs/experiment_1", output="models/gen.onnx", format="onnx")
+result = hg.build("runs/experiment_1", output="dist/experiment_1")
+pt_res = hg.build("runs/experiment_1", output="models/gen.pt", targets=("pt",))
+st_res = hg.build("runs/experiment_1", output="models/gen.safetensors", targets=("safetensors",))
+onnx_res = hg.build("runs/experiment_1", output="models/gen.onnx", targets=("onnx",), precision="fp16")
 ```
 
-Use `checkpoint=1` or `checkpoint=path_to_state_pt` to select a training step. A second positional filename is an output shortcut. Keep destinations outside the training checkpoint directories. Exporting the two files above writes `gen.sha256` for the bundle and `gen.safetensors.sha256` for the weights.
+`BuildResult` is a typed mapping-compatible dataclass implementing `os.PathLike` (`os.fspath(res)` returns `primary_artifact`), so `hg.load_bundle(pt_res)` works directly. Use `checkpoint=1` or `checkpoint=path_to_state_pt` to select a training step, keep destinations outside training checkpoint directories, and pass `budgets={"max_size_mb": ..., "max_latency_ms": ..., "min_psnr": ...}` to enforce build-time verification gates. Building the single-file outputs above writes `gen.sha256`, `gen.safetensors.sha256`, and `gen.onnx.sha256` sidecars automatically.
 
 ### `hg.load_bundle(...) -> LoadedGenerator`
 

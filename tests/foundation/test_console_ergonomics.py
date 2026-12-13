@@ -168,7 +168,7 @@ def test_human_summary_footer():
     assert "Steps:       200,000 / 200,000 (100.0%)" in text
     assert "Time:        4h 12m (42.1 it/s)" in text
     assert "Checkpoint:  checkpoints/00200000/state.pt" in text
-    assert "Export:      hypergan export /tmp/train-demo --checkpoint best" in text
+    assert "Build:       hypergan build /tmp/train-demo --checkpoint best" in text
     assert "Dashboard:   http://localhost:8765/runs/train-demo" in text
     assert "============================================================" in text
 
@@ -179,7 +179,7 @@ def test_human_summary_footer():
     manifest_no_best.pop("best_checkpoint", None)
     output2.result(manifest_no_best, run_dir="/tmp/train-demo", human=True)
     text2 = stdout_buf2.getvalue()
-    assert "Export:      hypergan export /tmp/train-demo --checkpoint latest" in text2
+    assert "Build:       hypergan build /tmp/train-demo --checkpoint latest" in text2
 
 
 def test_human_summary_footer_interrupted():

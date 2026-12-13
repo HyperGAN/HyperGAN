@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from .artifacts import _restore_buffers
-from .config import resolve_config
+from .config import resolve_inference_config
 from .data import EvaluationDataExhausted
 from .metric_plugins import _factory, check_evaluation_data, finite_json, scalar_values
 from .recipes import ComponentGraph, construct, execution_device, make_prior, move_tensors
@@ -165,7 +165,7 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity, progr
     if 'source_step' in identity and (saved['step'] != identity['source_step'] or
             any(owner.get(key) != identity.get(key) for key in ('attempt_id', 'attempt_index', 'evaluation_id'))):
         raise ValueError('Interval snapshot differs from the requested source step or attempt identity')
-    config = resolve_config(saved['config'])
+    config = resolve_inference_config(saved['config'])
     generated_binding = evaluation.get('generated', config['sampling'].get('generated', 'generated'))
     bindings = {name: (generated_binding if source == 'evaluation.generated' else
                        'batch.real' if source == 'evaluation.reference' else source)

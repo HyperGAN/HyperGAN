@@ -518,6 +518,81 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
             },
         },
+        "build": {
+            "type": "object",
+            "description": "Observation-only defaults for `hypergan build` edge artifact compilation and verification (excluded from run fingerprints).",
+            "fields": {
+                "default_targets": {
+                    "type": "array",
+                    "description": "Default build target list when `-t/--target` is not passed on the CLI.",
+                    "default": ["bundle"],
+                },
+                "precision": {
+                    "type": "string",
+                    "description": "Weight and compute precision for compiled edge targets.",
+                    "choices": ["auto", "fp16", "fp32"],
+                    "default": "auto",
+                },
+                "keep_sensitive_fp32": {
+                    "type": "boolean",
+                    "description": "Keep RGB/palette heads, luminance lock, norms, softmax, and overflow-flagged nodes in FP32 when lowering to FP16.",
+                    "default": True,
+                },
+                "opset": {
+                    "type": "integer",
+                    "description": "Target ONNX opset version for dynamo ONNX lowering (18-25).",
+                    "default": 20,
+                },
+                "batch": {
+                    "type": "string",
+                    "description": "Batch dimension contract (`auto`, `dynamic`, or `static:1`).",
+                    "choices": ["auto", "dynamic", "static:1"],
+                    "default": "auto",
+                },
+                "bake_prior": {
+                    "type": "string",
+                    "description": "Particle prior packaging mode (auto-skipped for fresh_gaussian / gaussian priors).",
+                    "choices": ["sidecar", "inline", "both", "none"],
+                    "default": "sidecar",
+                },
+                "output_adapter": {
+                    "type": "string",
+                    "description": "Optional in-graph output pixel conversion epilogue.",
+                    "choices": ["none", "rgb01", "rgba01", "rgba_u8"],
+                    "default": "none",
+                },
+                "layout": {
+                    "type": "string",
+                    "description": "Output tensor memory layout for 4D image generators.",
+                    "choices": ["nchw", "nhwc"],
+                    "default": "nchw",
+                },
+                "conditioner": {
+                    "type": "string",
+                    "description": "Conditioner artifact mode recorded in conditioner/spec.json.",
+                    "choices": ["manifest", "prompt-bank", "remote-endpoint"],
+                    "default": "manifest",
+                },
+                "include_preprocessor": {
+                    "type": "boolean",
+                    "description": "Keep parameter-free auxiliary preprocessors (such as colorization `luma`) inside the compiled graph.",
+                    "default": False,
+                },
+                "external_data_threshold_mb": {
+                    "type": "integer",
+                    "description": "Size threshold in MiB above which ONNX weights split into a sibling `.onnx_data` file.",
+                    "default": 512,
+                },
+                "hndl": {
+                    "type": "object",
+                    "description": "HNDL static-export preparation overrides (`unroll_loops`, `moe_lowering`, `window_2d_mode`, `strip_autocast_checks`).",
+                },
+                "verify": {
+                    "type": "object",
+                    "description": "Build-time ORT parity, domain-invariant, and size/latency budget thresholds (`mode`, `min_psnr`, `min_ssim`, `max_abs_err`, `max_luma_err`, `max_size_mb`, `max_latency_ms`).",
+                },
+            },
+        },
         "run": {
             "type": "object",
             "description": "Runtime device topology, viewer autostart, and output cadence settings.",

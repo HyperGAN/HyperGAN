@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from . import metrics as metrics
     from .api import (
         Audio as Audio,
+        BuildResult as BuildResult,
+        BuildTargetResult as BuildTargetResult,
         ConfigError as ConfigError,
         Image as Image,
         LoadedGenerator as LoadedGenerator,
@@ -28,8 +30,10 @@ if TYPE_CHECKING:
         StopTraining as StopTraining,
         TrainResult as TrainResult,
         ValidationWarning as ValidationWarning,
+        VerificationReport as VerificationReport,
         adversarial as adversarial,
         audio as audio,
+        build as build,
         catalog as catalog,
         collect_source_files as collect_source_files,
         compact_events as compact_events,
@@ -48,8 +52,6 @@ if TYPE_CHECKING:
         evaluations as evaluations,
         events as events,
         explain as explain,
-        export as export,
-        export_generator as export_generator,
         extract_ema_bundle as extract_ema_bundle,
         find_runs_root as find_runs_root,
         find_workspace as find_workspace,
@@ -151,9 +153,9 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import importlib
 
-    # The metrics module is callable as hg.metrics(run) and provides module attributes
-    if name == "metrics":
-        return importlib.import_module(".metrics", __name__)
+    # The metrics and build modules are callable as hg.metrics(run) / hg.build(run)
+    if name in ("metrics", "build"):
+        return importlib.import_module(f".{name}", __name__)
 
     # Guard: only allow public symbols declared in __all__ (or their aliases)
     if name in __all__ or name in _ALIASES:

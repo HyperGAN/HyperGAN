@@ -19,22 +19,22 @@ def run(tmp_path):
 def test_select_state_path_without_overwriting_either_checkpoint(run, tmp_path):
     states = [hg.resolve_checkpoint(run, step) / "state.pt" for step in (1, 2)]
     original = [file_sha256(path) for path in states]
-    exported = hg.export(run, checkpoint=states[0])
-    assert exported == run / "model.pt"
-    assert hg.load_bundle(exported)["step"] == 1
-    assert hg.load_bundle(hg.export(run, tmp_path / "latest.pt"))["step"] == 2
-    for fmt in ("bundle", "safetensors", "pt2", "onnx"):
+    built = hg.build(run, targets=("pt",), checkpoint=states[0])
+    assert built.primary_artifact == run / "model.pt"
+    assert hg.load_bundle(built)["step"] == 1
+    assert hg.load_bundle(hg.build(run, targets=("pt",), output=tmp_path / "latest.pt"))["step"] == 2
+    for target in ("pt", "safetensors", "pt2", "onnx", "bundle"):
         with pytest.raises(ValueError, match="training checkpoint"):
-            hg.export(run, checkpoint=2, output=states[0], format=fmt)
+            hg.build(run, checkpoint=2, output=states[0], targets=(target,))
     with pytest.raises(ValueError, match="training checkpoint"):
-        hg.export(run, states[1])
+        hg.build(run, output=states[1], targets=("pt",))
     assert [file_sha256(path) for path in states] == original
     for step, path in enumerate(states, 1):
         assert read_checkpoint(run, path.parent)[2]["step"] == step
 
 
 def test_no_inference_fallback_for_damaged_latest_checkpoint(run, tmp_path):
-    hg.export(run, checkpoint=1)
+    hg.build(run, targets=("pt",), checkpoint=1)
     manifest = run / "manifest.json"
     metadata = json.loads(manifest.read_text())
     metadata.pop("bundle_path", None)
@@ -52,7 +52,7 @@ def test_no_inference_fallback_for_damaged_latest_checkpoint(run, tmp_path):
     with pytest.raises(ValueError, match="Inference artifact hash mismatch"):
         hg.extract_ema_bundle(run / "model.pt")
     standalone = tmp_path / "inference"
-    hg.export(run, checkpoint=1, output=standalone)
+    hg.build(run, targets=("pt",), checkpoint=1, output=standalone)
     assert hg.load_bundle(standalone)["step"] == 1
     with pytest.raises(ValueError, match="No checkpoints"):
         hg.load_bundle(standalone, checkpoint=2)
@@ -64,7 +64,7 @@ def test_same_stem_exports_and_cli_and_python_verify_sidecars(run, tmp_path):
     weights = tmp_path / "gen.safetensors"
     for order in [(bundle, weights), (weights, bundle)]:
         for path in order:
-            hg.export(run, output=path, format="bundle" if path == bundle else "safetensors")
+            hg.build(run, output=path, targets=("pt",) if path == bundle else ("safetensors",))
         assert (tmp_path / "gen.sha256").read_text().strip() == file_sha256(bundle)
         assert (tmp_path / "gen.safetensors.sha256").read_text().strip() == file_sha256(weights)
         assert hg.load_bundle(bundle)["step"] == 2

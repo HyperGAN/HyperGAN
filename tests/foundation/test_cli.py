@@ -215,11 +215,14 @@ def test_cli_eval_help_and_export(tmp_path):
     assert "--checkpoint" in res_evaluate.stdout
     assert "--devices" in res_evaluate.stdout
 
-    # Verify export help
-    res_exp_help = run_cli(tmp_path, "export", "--help", isolated=False)
-    assert res_exp_help.returncode == 0, res_exp_help.stderr
-    assert "--checkpoint" in res_exp_help.stdout
-    assert "--output" in res_exp_help.stdout
+    # Verify build help (and that legacy `export` subcommand is hard-removed)
+    res_build_help = run_cli(tmp_path, "build", "--help", isolated=False)
+    assert res_build_help.returncode == 0, res_build_help.stderr
+    assert "--checkpoint" in res_build_help.stdout
+    assert "--output" in res_build_help.stdout
+    assert "--target" in res_build_help.stdout
+    res_exp_removed = run_cli(tmp_path, "export", "--help", isolated=False)
+    assert res_exp_removed.returncode != 0
 
 
 def test_cli_view_subcommand(tmp_path):

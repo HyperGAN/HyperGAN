@@ -834,16 +834,57 @@ def _parser():
     prune.add_argument("run_dir", nargs="?", type=Path, default=None, help=_RUN_TARGET)
     prune.add_argument("--dry-run", action="store_true", help="evaluate retention without deleting any files")
     prune.add_argument("--json", action="store_true", help="output prune results as JSON")
-    export = commands.add_parser("export", help="Export a standalone EMA inference model bundle from a run checkpoint")
-    export.add_argument("run_dir", nargs="?", type=Path, default=None, help="run directory, slug, short ID, or name")
-    export.add_argument("--checkpoint", default="latest", help="target checkpoint: best, latest, step number, or path")
-    export.add_argument("-o", "--output", type=Path, help="output file or directory (default: <run_dir>/model.pt)")
-    export.add_argument("--format", choices=["bundle", "safetensors", "pt2", "onnx"], default="bundle",
-                        help="export format: bundle (.pt), safetensors, pt2, or onnx (default: bundle)")
-    export.add_argument("--include-example-inputs", action="store_true", default=False,
-                        help="retain raw training images in example_inputs instead of privacy spec")
-    export.add_argument("-d", "--device", default="cpu", help="device for baking/tracing export (default: cpu)")
-    export.add_argument("--json", action="store_true", help="output export info as JSON")
+    build_cmd = commands.add_parser("build", help="Compile and verify portable edge-compute artifacts from a trained run or bundle")
+    build_cmd.add_argument("run_dir", nargs="?", type=Path, default=None, help="run directory, slug, short ID, tag, or standalone .pt bundle path")
+    build_cmd.add_argument("--checkpoint", default="latest", help="target checkpoint: best, latest, step number, or path")
+    build_cmd.add_argument("-t", "--target", dest="targets", action="append", default=None,
+                           help="build target(s), repeatable or comma-separated: bundle, onnx, safetensors, pt, pt2 (default: bundle)")
+    build_cmd.add_argument("-o", "--output", type=Path, default=None,
+                           help="output directory (default: dist/<slug>/) or file path for single-file targets")
+    build_cmd.add_argument("--precision", choices=["auto", "fp16", "fp32"], default=None,
+                           help="weight and compute precision (auto: fp16 for edge targets, fp32 for pt/safetensors/pt2)")
+    build_cmd.add_argument("--keep-sensitive-fp32", action=argparse.BooleanOptionalAction, default=None,
+                           help="keep RGB/palette heads, luminance lock, norms, softmax, and overflow-flagged nodes in FP32 (default: true)")
+    build_cmd.add_argument("--opset", type=int, default=None, help="ONNX opset version (18-25; default: 20)")
+    build_cmd.add_argument("--batch", choices=["auto", "dynamic", "static:1"], default=None,
+                           help="batch dimension contract: auto, dynamic, or static:1")
+    build_cmd.add_argument("--bake-prior", choices=["sidecar", "inline", "both", "none"], default=None,
+                           help="particle prior packaging mode (default: sidecar; auto-skipped for fresh_gaussian/gaussian)")
+    build_cmd.add_argument("--output-adapter", choices=["none", "rgb01", "rgba01", "rgba_u8"], default=None,
+                           help="optional in-graph output pixel conversion epilogue (default: none)")
+    build_cmd.add_argument("--layout", choices=["nchw", "nhwc"], default=None,
+                           help="output tensor memory layout for 4D image generators (default: nchw)")
+    build_cmd.add_argument("--conditioner", choices=["manifest", "prompt-bank", "remote-endpoint"], default=None,
+                           help="conditioner artifact mode (default: manifest)")
+    build_cmd.add_argument("--prompt-bank", type=Path, default=None,
+                           help="pre-encoded prompt bank (.json or .safetensors) for text-conditioned builds")
+    build_cmd.add_argument("--remote-endpoint", default=None,
+                           help="HTTPS endpoint URL recorded in conditioner/spec.json for remote conditioning")
+    build_cmd.add_argument("--include-preprocessor", action="store_true", default=None,
+                           help="keep parameter-free auxiliary preprocessors (such as colorization luma) inside the compiled graph")
+    build_cmd.add_argument("--verify", choices=["full", "smoke", "none"], default=None,
+                           help="build-time ONNX Runtime verification mode (default: full)")
+    build_cmd.add_argument("--max-size-mb", type=float, default=None, help="fail build if artifact exceeds this size in MiB")
+    build_cmd.add_argument("--max-latency-ms", type=float, default=None, help="fail build if ORT p50 latency exceeds this budget in ms")
+    build_cmd.add_argument("--min-psnr", type=float, default=None, help="minimum PSNR (dB) gate against FP32 eager reference")
+    build_cmd.add_argument("--min-ssim", type=float, default=None, help="minimum SSIM gate against FP32 eager reference")
+    build_cmd.add_argument("--max-abs-err", type=float, default=None, help="maximum absolute error gate against FP32 eager reference")
+    build_cmd.add_argument("--max-luma-err", type=float, default=None, help="maximum BT.601 luminance-lock error gate for colorization models")
+    build_cmd.add_argument("--unroll-loops", action=argparse.BooleanOptionalAction, default=None,
+                           help="statically unroll fixed-step HNDL loops during export preparation (default: true)")
+    build_cmd.add_argument("--moe-lowering", choices=["auto", "dense", "padded"], default=None,
+                           help="HNDL Mixture-of-Experts static dispatch mode (default: auto -> dense)")
+    build_cmd.add_argument("--window-2d-mode", choices=["local", "unfold", "dense"], default=None,
+                           help="HNDL 2D windowed attention lowering mode (default: local; accepts unfold alias)")
+    build_cmd.add_argument("--external-data-threshold-mb", type=int, default=None,
+                           help="size threshold in MiB above which ONNX weights split into sibling .onnx_data (default: 512)")
+    build_cmd.add_argument("--ort-web-dir", type=Path, default=None,
+                           help="optional local directory containing vendored onnxruntime-web assets for offline web builds")
+    build_cmd.add_argument("--include-example-inputs", action="store_true", default=False,
+                           help="retain raw training tensors in example_inputs instead of privacy-stripped shape specs")
+    build_cmd.add_argument("-d", "--device", default="cpu", help="device for baking/tracing build (default: cpu)")
+    build_cmd.add_argument("--force", action="store_true", default=False, help="overwrite an existing non-empty build output directory")
+    build_cmd.add_argument("--json", action="store_true", help="output structured build result as JSON")
     convert = commands.add_parser("convert", help="Convert a legacy recipe TOML into a model file")
     convert.add_argument("recipe", type=Path, help="path to legacy recipe TOML")
     convert.add_argument("--output", type=Path, required=True, help="output model.toml destination")
@@ -2313,15 +2354,50 @@ def _dispatch(args, *, output=None):
                 except (ValueError, FileNotFoundError):
                     target = args.run_dir
                 _print_json(hg.prune_checkpoints(target, dry_run=args.dry_run))
-        elif args.command == "export":
-            fmt = getattr(args, "format", "bundle")
-            inc_inputs = getattr(args, "include_example_inputs", False)
-            dev = getattr(args, "device", "cpu")
-            out = hg.export_generator(args.run_dir, output_path=args.output, format=fmt, include_example_inputs=inc_inputs, checkpoint=args.checkpoint, device=dev)
+        elif args.command == "build":
+            budgets = {
+                key: val
+                for key, val in (
+                    ("max_size_mb", getattr(args, "max_size_mb", None)),
+                    ("max_latency_ms", getattr(args, "max_latency_ms", None)),
+                    ("min_psnr", getattr(args, "min_psnr", None)),
+                    ("min_ssim", getattr(args, "min_ssim", None)),
+                    ("max_abs_err", getattr(args, "max_abs_err", None)),
+                    ("max_luma_err", getattr(args, "max_luma_err", None)),
+                )
+                if val is not None
+            }
+            res = hg.build(
+                args.run_dir,
+                output=args.output,
+                targets=args.targets,
+                checkpoint=args.checkpoint,
+                precision=args.precision,
+                keep_sensitive_fp32=args.keep_sensitive_fp32,
+                opset=args.opset,
+                batch=args.batch,
+                bake_prior=args.bake_prior,
+                output_adapter=args.output_adapter,
+                layout=args.layout,
+                conditioner=args.conditioner,
+                prompt_bank=args.prompt_bank,
+                remote_endpoint=args.remote_endpoint,
+                include_preprocessor=args.include_preprocessor,
+                verify=args.verify,
+                budgets=budgets or None,
+                unroll_loops=args.unroll_loops,
+                moe_lowering=args.moe_lowering,
+                window_2d_mode=args.window_2d_mode,
+                external_data_threshold_mb=args.external_data_threshold_mb,
+                ort_web_dir=args.ort_web_dir,
+                include_example_inputs=args.include_example_inputs,
+                device=args.device,
+                force=args.force,
+            )
             if getattr(args, "json", False):
-                _print_json({"exported": str(out)})
+                _print_json(res.to_dict())
             else:
-                print(out)
+                print(res.primary_artifact)
         elif args.command == "data-check":
             _print_json(hg.data_check(args.config, output=args.output))
         elif args.command == "download-data":

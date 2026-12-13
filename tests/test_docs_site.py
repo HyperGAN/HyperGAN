@@ -47,13 +47,13 @@ class IntrospectTests(unittest.TestCase):
         for k in ("api", "cli", "schema_sections", "schema_fields", "ops", "examples", "docs"):
             self.assertGreater(counts[k], 0, f"expected positive meta.counts[{k!r}]")
 
-    def test_api_introspects_all_129_public_symbols(self):
+    def test_api_introspects_all_131_public_symbols(self):
         import hypergan
 
         api = self.data["api"]
         expected_all = set(hypergan.__all__)
         self.assertEqual(api["total"], len(expected_all))
-        self.assertEqual(api["total"], 129)
+        self.assertEqual(api["total"], 131)
 
         seen = {}
         for grp in api["groups"]:
@@ -144,12 +144,12 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_19_sections_and_178_fields(self):
+    def test_schema_introspects_20_sections_and_191_fields(self):
         schema = self.data["schema"]
-        self.assertEqual(schema["total_sections"], 19)
-        self.assertEqual(schema["total_fields"], 178)
+        self.assertEqual(schema["total_sections"], 20)
+        self.assertEqual(schema["total_fields"], 191)
         self.assertEqual(len(schema["top_level"]), 5)
-        self.assertEqual(len(schema["sections"]), 14)
+        self.assertEqual(len(schema["sections"]), 15)
 
         sec_map = {s["name"]: s for s in schema["sections"]}
         # Ensure all 3 field keys (`fields`, `properties`, `items["fields"]`) worked

@@ -15,13 +15,13 @@
       </div>
 
       <h1 class="hero-title">
-        Train generative models. <span class="accent-word">Follow their progress.</span> Export the result.
+        Train generative models. <span class="accent-word">Follow their progress.</span> Build for anywhere.
       </h1>
 
       <p class="hero-subtitle">
         Declarative <code>hypergan-model/1</code> TOML configs, pure HNDL neural network graphs,
         ParticleGAN <code>unified_v20</code> optimization, a real-time Foldlite DB Web Observatory,
-        and standalone generator export from one CLI and typed Python API.
+        and verified edge-compute builds from one CLI and typed Python API.
       </p>
 
       <div class="hero-actions">
@@ -108,9 +108,9 @@
 
       <div class="metric-card">
         <span class="metric-kicker">Typed Surface &amp; Serving</span>
-        <div class="metric-value">{{ meta.counts.api or 129 }}<span class="unit">API symbols</span></div>
-        <div class="metric-label">Torch-free import · 4 export formats</div>
-        <p class="metric-provenance">Python 3.11–3.14 · bundle, pt2, onnx, safetensors · {{ meta.counts.ops or 89 }} HNDL ops</p>
+        <div class="metric-value">{{ meta.counts.api or 131 }}<span class="unit">API symbols</span></div>
+        <div class="metric-label">Torch-free import · 5 build targets</div>
+        <p class="metric-provenance">Python 3.11–3.14 · bundle, onnx, safetensors, pt, pt2 · {{ meta.counts.ops or 89 }} HNDL ops</p>
       </div>
     </div>
   </section>
@@ -121,7 +121,7 @@
       <div>
         <span class="eyebrow">One Coherent Stack</span>
         <h2>CLI, Python API, TOML, and HNDL — aligned by design.</h2>
-        <p>Every training run records its resolved recipe, network source, and telemetry stream so CLI runs and Python scripts share the same registry and export artifacts.</p>
+        <p>Every training run records its resolved recipe, network source, and telemetry stream so CLI runs and Python scripts share the same registry and built artifacts.</p>
       </div>
       <a class="btn btn-secondary btn-sm" href="{{ root_prefix }}reference/cli/index.html">Explore all {{ meta.counts.cli }} CLI commands →</a>
     </div>
@@ -190,8 +190,8 @@
 
       <article class="bento-card">
         <span class="bento-num">05 / DEPLOYMENT</span>
-        <h3>Standalone Generator Export</h3>
-        <p>Bake EMA generator weights with SHA-256 provenance into Python bundles (<code>bundle</code>), PyTorch <code>pt2</code>, <code>onnx</code>, or <code>safetensors</code> — with <code>sample()</code> and spherical <code>interpolate()</code>.</p>
+        <h3>Verified Edge-Compute Builds</h3>
+        <p>Build EMA generators with SHA-256 provenance and ORT parity verification into canonical <code>hypergan-artifact/1</code> bundles (<code>bundle</code>), Opset-20 <code>onnx</code> (FP32/FP16), PyTorch <code>pt2</code>, <code>safetensors</code>, or standalone <code>pt</code> — with <code>sample()</code> and spherical <code>interpolate()</code>.</p>
         <a class="card-link" href="{{ root_prefix }}{{ doc_slug_to_url.get('deployment', 'quickstart/index.html') }}">Deployment guide →</a>
       </article>
 
@@ -252,7 +252,7 @@
     <div class="pathways-grid">
       <a class="pathway-link" href="{{ root_prefix }}quickstart/index.html">
         <strong>Quickstart &amp; Install <span>→</span></strong>
-        <span>CUDA 13.0 / CPU setup, scaffolding, training, and export in 60 seconds.</span>
+        <span>CUDA 13.0 / CPU setup, scaffolding, training, and building edge artifacts in 60 seconds.</span>
       </a>
       <a class="pathway-link" href="{{ root_prefix }}{{ doc_slug_to_url.get('configuration', 'quickstart/index.html') }}">
         <strong>Guides &amp; Workflows <span>→</span></strong>

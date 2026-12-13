@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw
 import hypergan as hg
 from hypergan.artifacts import _restore_buffers, read_inference_bundle
 from hypergan.checkpoints import NoCheckpointsError
-from hypergan.config import resolve_config
+from hypergan.config import resolve_inference_config
 from hypergan.recipes import ComponentGraph, make_prior
 from hypergan.text2img import SIGLIP2_MODEL_ID, _compute_train_text_mean, _slerp
 
@@ -55,7 +55,7 @@ def load_ema_generator(path: Path, device: torch.device):
         saved, _ = read_inference_bundle(path)
     if saved.get("kind") != "ema-inference":
         raise ValueError(f"Expected a training checkpoint directory or EMA inference bundle at {path}")
-    config = resolve_config(saved["config"])
+    config = resolve_inference_config(saved["config"])
     # Prompt sampling needs only the generator and prior, never the training critic.
     graph = ComponentGraph({"generator": saved["components"]["generator"]}).float().eval().requires_grad_(False)
     graph.models["generator"].load_state_dict(saved["model_states"]["generator"])
@@ -65,6 +65,17 @@ def load_ema_generator(path: Path, device: torch.device):
     _restore_buffers(prior, saved["prior_buffers"])
     step = int(saved["step"])
     data_args = (config.get("data") or {}).get("args") or {}
+    if not data_args:
+        for parent in path.resolve().parents:
+            manifest_file = parent / "manifest.json"
+            if manifest_file.is_file():
+                try:
+                    raw_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    data_args = ((raw_manifest.get("config") or {}).get("data") or {}).get("args") or {}
+                    if data_args:
+                        break
+                except (OSError, ValueError):
+                    pass
     center_text = bool(data_args.get("center_text", False))
     data_root = Path(data_args.get("root", "/nvme/data/text-to-image/xs"))
     return graph.models["generator"].to(device), prior.to(device), step, center_text, data_root

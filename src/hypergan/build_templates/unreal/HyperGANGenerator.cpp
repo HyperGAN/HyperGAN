@@ -252,6 +252,11 @@ TArray<float> UHyperGANGenerator::SlerpLatent(const TArray<float>& A, const TArr
 	return Out;
 }
 
+TArray<uint32> UHyperGANGenerator::GetConditionerShape()
+{
+	return {{CONDITIONER_SHAPE_EXPR}};
+}
+
 bool UHyperGANGenerator::RunSample(uint64 Seed, TArray<float>& OutTensor, const TArray<float>* OptionalConditioning, float SigmaScale)
 {
 	if (!GpuModelInstance.IsValid() && !CpuModelInstance.IsValid())
@@ -289,7 +294,12 @@ bool UHyperGANGenerator::RunSample(uint64 Seed, TArray<float>& OutTensor, const 
 
 	if (OptionalConditioning && OptionalConditioning->Num() > 0)
 	{
-		InputShapes.Add(UE::NNE::FTensorShape::Make({ 1u, static_cast<uint32>(OptionalConditioning->Num()) }));
+		TArray<uint32> CondDims = GetConditionerShape();
+		if (CondDims.Num() == 0)
+		{
+			CondDims = { 1u, static_cast<uint32>(OptionalConditioning->Num()) };
+		}
+		InputShapes.Add(UE::NNE::FTensorShape::Make(CondDims));
 		InputBindings.Add({
 			const_cast<float*>(OptionalConditioning->GetData()),
 			static_cast<uint64>(OptionalConditioning->Num() * sizeof(float))
@@ -297,25 +307,48 @@ bool UHyperGANGenerator::RunSample(uint64 Seed, TArray<float>& OutTensor, const 
 	}
 
 	const int32 OutCount = bIsImageOutput ? (OutputChannels * OutputHeight * OutputWidth) : OutputChannels;
-	OutTensor.SetNumZeroed(OutCount);
-	TArray<UE::NNE::FTensorBindingCPU> OutputBindings = {
-		{ OutTensor.GetData(), static_cast<uint64>(OutTensor.Num() * sizeof(float)) }
-	};
+	const bool bIsOutputU8 = (FCString::Strcmp(OutputAdapter, TEXT("rgba_u8")) == 0);
 
+	TArray<uint8> OutU8Buf;
+	TArray<UE::NNE::FTensorBindingCPU> OutputBindings;
+	if (bIsOutputU8)
+	{
+		OutU8Buf.SetNumZeroed(OutCount);
+		OutputBindings.Add({ OutU8Buf.GetData(), static_cast<uint64>(OutU8Buf.Num() * sizeof(uint8)) });
+	}
+	else
+	{
+		OutTensor.SetNumZeroed(OutCount);
+		OutputBindings.Add({ OutTensor.GetData(), static_cast<uint64>(OutTensor.Num() * sizeof(float)) });
+	}
+
+	bool bRunOk = false;
 	if (GpuModelInstance.IsValid())
 	{
 		if (GpuModelInstance->SetInputTensorShapes(InputShapes) != UE::NNE::IModelInstanceRunSync::ESetInputTensorShapesStatus::Ok)
 		{
 			return false;
 		}
-		return GpuModelInstance->RunSync(InputBindings, OutputBindings) == UE::NNE::IModelInstanceRunSync::ERunSyncStatus::Ok;
+		bRunOk = (GpuModelInstance->RunSync(InputBindings, OutputBindings) == UE::NNE::IModelInstanceRunSync::ERunSyncStatus::Ok);
+	}
+	else
+	{
+		if (CpuModelInstance->SetInputTensorShapes(InputShapes) != UE::NNE::IModelInstanceRunSync::ESetInputTensorShapesStatus::Ok)
+		{
+			return false;
+		}
+		bRunOk = (CpuModelInstance->RunSync(InputBindings, OutputBindings) == UE::NNE::IModelInstanceRunSync::ERunSyncStatus::Ok);
 	}
 
-	if (CpuModelInstance->SetInputTensorShapes(InputShapes) != UE::NNE::IModelInstanceRunSync::ESetInputTensorShapesStatus::Ok)
+	if (bRunOk && bIsOutputU8)
 	{
-		return false;
+		OutTensor.SetNumUninitialized(OutCount);
+		for (int32 i = 0; i < OutCount; ++i)
+		{
+			OutTensor[i] = static_cast<float>(OutU8Buf[i]);
+		}
 	}
-	return CpuModelInstance->RunSync(InputBindings, OutputBindings) == UE::NNE::IModelInstanceRunSync::ERunSyncStatus::Ok;
+	return bRunOk;
 }
 
 void UHyperGANGenerator::ConvertOutputToBGRA8(const TArray<float>& OutputTensor, TArray<uint8>& OutBGRA8)

@@ -373,3 +373,21 @@ def test_prune_export_config_follows_transitive_reuse_chains():
     pruned = prune_export_config(cfg)
     assert set(pruned["components"]) == {"base", "mid", "generator"}
     assert "discriminator" not in pruned["components"]
+
+
+def test_web_csp_origin_validation_blocks_injection():
+    from hypergan.build.targets.web import _build_csp
+
+    ok = _build_csp("https://encoder.example.com:8443/v1/siglip2")
+    assert "connect-src 'self' https://encoder.example.com:8443;" in ok
+    assert "connect-src 'self';" in _build_csp(None)
+
+    for malicious in (
+        "https://evil.com;script-src 'unsafe-inline'/api",
+        'https://evil.com"inject/api',
+        "https://evil.com\r\nX-Injected: 1",
+        "https://user:pass@evil.com/api",
+        "javascript:alert(1)",
+    ):
+        with pytest.raises(ValueError):
+            _build_csp(malicious)

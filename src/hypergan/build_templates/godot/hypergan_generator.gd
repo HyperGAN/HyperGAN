@@ -17,8 +17,8 @@ const PRIOR_CODE_LAW := "{{PRIOR_CODE_LAW}}"
 const USES_INLINE_PRIOR := {{USES_INLINE_PRIOR}}
 const LATENT_DIM := {{Z_DIM}}
 const NUM_PARTICLES := {{NUM_PARTICLES}}
-const PRIOR_SIGMA := {{PRIOR_SIGMA}}
-const PRIOR_INIT_STD := {{PRIOR_INIT_STD}}
+const PRIOR_SIGMA: float = {{PRIOR_SIGMA}}
+const PRIOR_INIT_STD: float = {{PRIOR_INIT_STD}}
 
 const LATENT_INPUT_NAME := "{{LATENT_INPUT_NAME}}"
 const OUTPUT_NAME := "{{OUTPUT_NAME}}"
@@ -33,7 +33,7 @@ const CONDITIONER_KIND := "{{CONDITIONER_KIND}}"
 const CONDITIONER_INPUT_NAME := "{{CONDITIONER_INPUT_NAME}}"
 
 @export var onnx_runner_node: NodePath
-@export var prior_bin_path: String = "res://{{PRIOR_BIN}}"
+@export var prior_bin_path: String = "{{PRIOR_BIN_RES_PATH}}"
 @export var shader_path: String = "res://addons/hypergan/shaders/nchw_to_rgba.glsl"
 @export var sigma_scale: float = 1.0
 
@@ -159,7 +159,7 @@ func _on_worker_finished(output_floats: PackedFloat32Array, latency_ms: float) -
 	if not IS_IMAGE_OUTPUT:
 		sample_ready.emit(null, latency_ms)
 		return
-	if _rd != null and _pipeline_rid.is_valid():
+	if _texture_rd != null and _pipeline_rid.is_valid():
 		_dispatch_compute_blit(output_floats)
 		sample_ready.emit(_texture_rd, latency_ms)
 	else:
@@ -168,13 +168,20 @@ func _on_worker_finished(output_floats: PackedFloat32Array, latency_ms: float) -
 
 
 func _setup_compute_blit() -> void:
-	_rd = RenderingServer.get_rendering_device()
-	if _rd == null or not ResourceLoader.exists(shader_path):
+	if not ResourceLoader.exists(shader_path):
 		return
 	var shader_file: RDShaderFile = load(shader_path)
 	if shader_file == null:
 		return
 	var spirv: RDShaderSPIRV = shader_file.get_spirv()
+	_texture_rd = Texture2DRD.new()
+	RenderingServer.call_on_render_thread(_setup_compute_blit_rt.bind(spirv))
+
+
+func _setup_compute_blit_rt(spirv: RDShaderSPIRV) -> void:
+	_rd = RenderingServer.get_rendering_device()
+	if _rd == null:
+		return
 	_shader_rid = _rd.shader_create_from_spirv(spirv)
 	_pipeline_rid = _rd.compute_pipeline_create(_shader_rid)
 
@@ -188,12 +195,17 @@ func _setup_compute_blit() -> void:
 		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 	)
 	_dst_tex_rid = _rd.texture_create(fmt, RDTextureView.new())
-	_texture_rd = Texture2DRD.new()
-	_texture_rd.texture_rd_rid = _dst_tex_rid
+	if _texture_rd != null:
+		_texture_rd.texture_rd_rid = _dst_tex_rid
 
 
 func _dispatch_compute_blit(output_floats: PackedFloat32Array) -> void:
-	var byte_data := output_floats.to_byte_array()
+	RenderingServer.call_on_render_thread(_dispatch_compute_blit_rt.bind(output_floats.to_byte_array()))
+
+
+func _dispatch_compute_blit_rt(byte_data: PackedByteArray) -> void:
+	if _rd == null or not _pipeline_rid.is_valid() or not _dst_tex_rid.is_valid():
+		return
 	if _src_buf_rid.is_valid():
 		_rd.free_rid(_src_buf_rid)
 	_src_buf_rid = _rd.storage_buffer_create(byte_data.size(), byte_data)
@@ -223,11 +235,22 @@ func _dispatch_compute_blit(output_floats: PackedFloat32Array) -> void:
 
 
 func _cleanup_compute_blit() -> void:
+	if _texture_rd != null:
+		_texture_rd.texture_rd_rid = RID()
+		_texture_rd = null
+	RenderingServer.call_on_render_thread(_cleanup_compute_blit_rt)
+
+
+func _cleanup_compute_blit_rt() -> void:
 	if _rd == null:
 		return
 	for rid in [_src_buf_rid, _dst_tex_rid, _pipeline_rid, _shader_rid]:
 		if rid.is_valid():
 			_rd.free_rid(rid)
+	_src_buf_rid = RID()
+	_dst_tex_rid = RID()
+	_pipeline_rid = RID()
+	_shader_rid = RID()
 
 
 func _cpu_convert_to_image(output_floats: PackedFloat32Array) -> Image:

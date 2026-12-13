@@ -11,6 +11,7 @@ from ._common import (
     escape_c_string,
     extract_schema_summary,
     finalize_target_result,
+    format_float_literal,
     render_template,
     write_target_file,
 )
@@ -50,14 +51,15 @@ def _build_godot_target(ctx: Mapping[str, Any]) -> BuildTargetResult:
         "EXTERNAL_DATA_NOTE": ext_note,
         "EXTERNAL_DATA_COPY_NOTE": ext_copy,
         "PRIOR_BIN": escape_c_string(info["prior_bin"]),
+        "PRIOR_BIN_RES_PATH": escape_c_string(f"res://{info['prior_bin']}" if info["prior_bin"] else ""),
         "PRIOR_MODE": escape_c_string(info["prior_mode"]),
         "PRIOR_KIND": escape_c_string(info["prior_kind"]),
         "PRIOR_CODE_LAW": escape_c_string(info["prior_code_law"]),
         "USES_INLINE_PRIOR": "true" if info["inline_prior"] else "false",
         "Z_DIM": str(info["z_dim"]),
         "NUM_PARTICLES": str(info["num_particles"]),
-        "PRIOR_SIGMA": f"{info['sigma']:.8g}",
-        "PRIOR_INIT_STD": f"{info['init_std']:.8g}",
+        "PRIOR_SIGMA": format_float_literal(info["sigma"]),
+        "PRIOR_INIT_STD": format_float_literal(info["init_std"]),
         "PRIOR_SUMMARY": prior_summary,
         "PRIOR_SETUP_NOTE": prior_setup,
         "LATENT_INPUT_NAME": escape_c_string(info["latent_input_name"]),
@@ -75,7 +77,7 @@ def _build_godot_target(ctx: Mapping[str, Any]) -> BuildTargetResult:
         "CONDITIONER_INPUT_NOTE": cond_input_note,
     }
 
-    for name in ("plugin.cfg", "hypergan_generator.gd", "HyperGANGenerator.cs", "README.md"):
+    for name in ("plugin.cfg", "plugin.gd", "hypergan_generator.gd", "HyperGANGenerator.cs", "README.md"):
         write_target_file(
             staging_dir,
             f"targets/godot/{name}",

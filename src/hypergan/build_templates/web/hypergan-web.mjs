@@ -289,6 +289,116 @@ export function rgbToBt601Luma(rgbaBytes, srcWidth, srcHeight, targetWidth, targ
 }
 
 /**
+ * Convert RGBA8 pixels to 3-channel RGB NCHW [1, 3, targetH, targetW] in [-1, 1],
+ * compositing transparency onto white (or black) and letterboxing to match colorization training
+ * when built with `--include-preprocessor`.
+ */
+export function rgbToLetterboxNchw(rgbaBytes, srcWidth, srcHeight, targetWidth, targetHeight, options = {}) {
+  const alphaComposite = options.alphaComposite ?? "white";
+  const bg = alphaComposite === "black" ? 0.0 : 1.0;
+  const hw = targetWidth * targetHeight;
+  const out = new Float32Array(3 * hw);
+
+  const scale = Math.min(targetWidth / Math.max(1, srcWidth), targetHeight / Math.max(1, srcHeight));
+  const drawW = Math.max(1, Math.round(srcWidth * scale));
+  const drawH = Math.max(1, Math.round(srcHeight * scale));
+  const padX = Math.floor((targetWidth - drawW) / 2);
+  const padY = Math.floor((targetHeight - drawH) / 2);
+
+  for (let ty = 0; ty < targetHeight; ty += 1) {
+    for (let tx = 0; tx < targetWidth; tx += 1) {
+      const idx = ty * targetWidth + tx;
+      if (tx < padX || tx >= padX + drawW || ty < padY || ty >= padY + drawH) {
+        const bgVal = bg * 2.0 - 1.0;
+        out[idx] = bgVal;
+        out[hw + idx] = bgVal;
+        out[2 * hw + idx] = bgVal;
+        continue;
+      }
+      const fx = ((tx - padX + 0.5) / drawW) * srcWidth - 0.5;
+      const fy = ((ty - padY + 0.5) / drawH) * srcHeight - 0.5;
+      const x0 = Math.max(0, Math.min(srcWidth - 1, Math.floor(fx)));
+      const y0 = Math.max(0, Math.min(srcHeight - 1, Math.floor(fy)));
+      const x1 = Math.min(srcWidth - 1, x0 + 1);
+      const y1 = Math.min(srcHeight - 1, y0 + 1);
+      const wx = Math.max(0, Math.min(1, fx - x0));
+      const wy = Math.max(0, Math.min(1, fy - y0));
+
+      const sampleChannel = (c) => {
+        const i00 = (y0 * srcWidth + x0) * 4 + c;
+        const i10 = (y0 * srcWidth + x1) * 4 + c;
+        const i01 = (y1 * srcWidth + x0) * 4 + c;
+        const i11 = (y1 * srcWidth + x1) * 4 + c;
+        const top = rgbaBytes[i00] * (1 - wx) + rgbaBytes[i10] * wx;
+        const bot = rgbaBytes[i01] * (1 - wx) + rgbaBytes[i11] * wx;
+        return (top * (1 - wy) + bot * wy) / 255.0;
+      };
+
+      const a = sampleChannel(3);
+      const r = sampleChannel(0) * a + bg * (1.0 - a);
+      const g = sampleChannel(1) * a + bg * (1.0 - a);
+      const b = sampleChannel(2) * a + bg * (1.0 - a);
+      out[idx] = Math.max(-1.0, Math.min(1.0, r * 2.0 - 1.0));
+      out[hw + idx] = Math.max(-1.0, Math.min(1.0, g * 2.0 - 1.0));
+      out[2 * hw + idx] = Math.max(-1.0, Math.min(1.0, b * 2.0 - 1.0));
+    }
+  }
+  return out;
+}
+
+/**
+ * Sanitize a `?manifest=` query parameter, rejecting protocol-relative (`//...`),
+ * cross-origin, or scheme-prefixed URLs and falling back to `defaultPath`.
+ */
+export function sanitizeManifestParam(custom, baseHref, defaultPath = "../../manifest.json") {
+  const fallback = new URL(defaultPath || "../../manifest.json", baseHref).href;
+  if (!custom || typeof custom !== "string") {
+    return fallback;
+  }
+  const trimmed = custom.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("\\\\") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return fallback;
+  }
+  try {
+    const baseUrl = new URL(baseHref);
+    const resolved = new URL(trimmed, baseUrl);
+    if (resolved.origin !== baseUrl.origin) {
+      return fallback;
+    }
+    return resolved.href;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Resolve the onnxruntime-web base directory URL cleanly:
+ * - When omitted, defaults relative to `hypergan-web.mjs` (`import.meta.url`).
+ * - When explicitly provided (e.g. `"./targets/web/vendor/ort/"` from the artifact root),
+ *   resolves relative to `globalThis.location.href` (falling back to `import.meta.url`).
+ */
+export function resolveOrtBaseUrl(ortBaseUrl = null) {
+  let resolved;
+  if (ortBaseUrl === null || ortBaseUrl === undefined || String(ortBaseUrl).trim() === "") {
+    resolved = new URL("./vendor/ort/", import.meta.url).href;
+  } else {
+    const raw = String(ortBaseUrl).trim();
+    const withSlash = raw.endsWith("/") ? raw : `${raw}/`;
+    const baseHref =
+      typeof globalThis !== "undefined" && globalThis.location && globalThis.location.href
+        ? globalThis.location.href
+        : import.meta.url;
+    resolved = new URL(withSlash, baseHref).href;
+  }
+  return resolved.endsWith("/") ? resolved : `${resolved}/`;
+}
+
+/**
  * Deterministic ParticleGAN / Gaussian prior sampler handling:
  * - `sidecar` / `both`: FP16 `prior.bin` centers + sigma * N(0, I)
  * - `inline`: deterministic `(particle_idx[int32], eps[float32])` inputs for in-graph Gather+Mul+Add
@@ -671,16 +781,16 @@ async function fetchAssetBytes(descriptor, { cache = null, cacheHits = null, ver
   return bytes;
 }
 
-async function resolveOrtModule({ ort = null, ortBaseUrl = "./vendor/ort/" } = {}) {
+async function resolveOrtModule({ ort = null, ortBaseUrl = null } = {}) {
   if (ort) return ort;
   if (typeof globalThis !== "undefined" && globalThis.ort) {
     return globalThis.ort;
   }
-  const base = ortBaseUrl.endsWith("/") ? ortBaseUrl : `${ortBaseUrl}/`;
+  const base = resolveOrtBaseUrl(ortBaseUrl);
   const candidates = ["ort.webgpu.min.mjs", "ort.all.min.mjs", "ort.min.mjs", "ort.mjs"];
   const errors = [];
   for (const file of candidates) {
-    const url = new URL(file, new URL(base, import.meta.url)).href;
+    const url = new URL(file, base).href;
     try {
       const mod = await import(url);
       return mod.default || mod;
@@ -763,7 +873,7 @@ export class HyperGANModel {
    */
   static async load(manifestUrl, options = {}) {
     const cacheMode = options.cache ?? "opfs";
-    const ortBaseUrl = options.ortBaseUrl ?? "./vendor/ort/";
+    const resolvedOrtBaseUrl = resolveOrtBaseUrl(options.ortBaseUrl ?? null);
     const preferWebGPU = options.preferWebGPU ?? true;
     const warnings = [];
     const opfsCacheHits = [];
@@ -831,11 +941,11 @@ export class HyperGANModel {
     }
 
     // Configure ORT Web with crossOriginIsolated guard.
-    const ort = await resolveOrtModule({ ort: options.ort, ortBaseUrl });
+    const ort = await resolveOrtModule({ ort: options.ort, ortBaseUrl: resolvedOrtBaseUrl });
     const isolated = isCrossOriginIsolated();
     const numThreads = resolveWasmNumThreads(options.numThreads ?? null);
     if (ort.env && ort.env.wasm) {
-      ort.env.wasm.wasmPaths = ortBaseUrl.endsWith("/") ? ortBaseUrl : `${ortBaseUrl}/`;
+      ort.env.wasm.wasmPaths = resolvedOrtBaseUrl;
       ort.env.wasm.numThreads = numThreads;
       if (numThreads === 1) {
         ort.env.wasm.proxy = false;
@@ -1075,17 +1185,28 @@ export class HyperGANModel {
 
   /**
    * Preprocess an HTMLImageElement / ImageBitmap / ImageData / RGBA buffer for colorization.
+   * Supports both default stripped-luma models (`[1, 1, H, W]` BT.601) and `--include-preprocessor`
+   * models (`[1, 3, H, W]` RGB `[-1, 1]`).
    */
   preprocessColorizationImage(source) {
-    const condShape = this.parsed.conditioner?.shape || [1, 1, 128, 128];
+    const cond = this.parsed.conditioner || {};
+    const condShape = cond.shape || [1, 1, 128, 128];
+    const wantsRgb = Boolean(cond.include_preprocessor) || Number(condShape[1]) === 3;
     const targetH = Number(condShape[2] || 128);
     const targetW = Number(condShape[3] || 128);
+    const opts = { alphaComposite: cond.alpha_composite || "white" };
+
+    const convert = (rgba, w, h) => {
+      const luma = rgbToBt601Luma(rgba, w, h, targetW, targetH, opts);
+      if (wantsRgb) {
+        const rgb = rgbToLetterboxNchw(rgba, w, h, targetW, targetH, opts);
+        return { data: rgb, rgb, luma, channels: 3, width: targetW, height: targetH, shape: [1, 3, targetH, targetW] };
+      }
+      return { data: luma, luma, channels: 1, width: targetW, height: targetH, shape: [1, 1, targetH, targetW] };
+    };
 
     if (source && source.data instanceof Uint8ClampedArray && source.width && source.height) {
-      const luma = rgbToBt601Luma(source.data, source.width, source.height, targetW, targetH, {
-        alphaComposite: this.parsed.conditioner?.alpha_composite || "white",
-      });
-      return { luma, width: targetW, height: targetH, shape: [1, 1, targetH, targetW] };
+      return convert(source.data, source.width, source.height);
     }
 
     if (typeof document !== "undefined") {
@@ -1097,13 +1218,39 @@ export class HyperGANModel {
       const ctx = canvas.getContext("2d");
       ctx.drawImage(source, 0, 0, w, h);
       const imgData = ctx.getImageData(0, 0, w, h);
-      const luma = rgbToBt601Luma(imgData.data, w, h, targetW, targetH, {
-        alphaComposite: this.parsed.conditioner?.alpha_composite || "white",
-      });
-      return { luma, width: targetW, height: targetH, shape: [1, 1, targetH, targetW] };
+      return convert(imgData.data, w, h);
     }
 
     throw new TypeError("Unsupported colorization image source");
+  }
+
+  _coerceTypedArray(dtype, supplied, numel) {
+    if (dtype === "int64") {
+      if (supplied instanceof BigInt64Array) return supplied;
+      if (supplied && (ArrayBuffer.isView(supplied) || Array.isArray(supplied))) {
+        return BigInt64Array.from(supplied, (v) => (typeof v === "bigint" ? v : BigInt(Math.trunc(Number(v)))));
+      }
+      return new BigInt64Array(numel);
+    }
+    if (dtype === "int32") {
+      if (supplied instanceof Int32Array) return supplied;
+      if (supplied && (ArrayBuffer.isView(supplied) || Array.isArray(supplied))) {
+        return Int32Array.from(supplied, (v) => Math.trunc(Number(v)));
+      }
+      return new Int32Array(numel);
+    }
+    if (dtype === "uint8") {
+      if (supplied instanceof Uint8Array) return supplied;
+      if (supplied && (ArrayBuffer.isView(supplied) || Array.isArray(supplied))) {
+        return Uint8Array.from(supplied, (v) => Math.max(0, Math.min(255, Math.round(Number(v)))));
+      }
+      return new Uint8Array(numel);
+    }
+    if (supplied instanceof Float32Array) return supplied;
+    if (supplied && (ArrayBuffer.isView(supplied) || Array.isArray(supplied))) {
+      return Float32Array.from(supplied, (v) => Number(v));
+    }
+    return new Float32Array(numel);
   }
 
   _buildFeeds({ latent = null, inlineInputs = null, conditioning = {} } = {}) {
@@ -1124,15 +1271,19 @@ export class HyperGANModel {
       } else if (inp.role === "conditioning") {
         const supplied = conditioning[name];
         const numel = concreteDims.reduce((a, b) => a * b, 1);
-        const dtype = inp.dtype === "int64" ? "int64" : inp.dtype === "int32" ? "int32" : "float32";
+        const dtype =
+          inp.dtype === "int64"
+            ? "int64"
+            : inp.dtype === "int32"
+              ? "int32"
+              : inp.dtype === "uint8"
+                ? "uint8"
+                : "float32";
         if (supplied instanceof ort.Tensor) {
           feeds[name] = supplied;
-        } else if (supplied && ArrayBuffer.isView(supplied)) {
-          feeds[name] = new ort.Tensor(dtype, supplied, concreteDims);
-        } else if (Array.isArray(supplied)) {
-          feeds[name] = new ort.Tensor(dtype, Float32Array.from(supplied), concreteDims);
         } else {
-          feeds[name] = new ort.Tensor(dtype, new Float32Array(numel), concreteDims);
+          const typed = this._coerceTypedArray(dtype, supplied, numel);
+          feeds[name] = new ort.Tensor(dtype, typed, concreteDims);
         }
       }
     }

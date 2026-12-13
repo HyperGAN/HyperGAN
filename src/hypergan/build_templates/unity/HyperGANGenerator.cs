@@ -357,44 +357,74 @@ namespace HyperGAN.Runtime
             }
         }
 
+        private void DispatchBlitFloatBuffer(float[] hostData)
+        {
+            int count = hostData.Length;
+            if (_stagingBuffer == null || _stagingBuffer.count != count)
+            {
+                _stagingBuffer?.Release();
+                _stagingBuffer = new ComputeBuffer(count, sizeof(float));
+            }
+            _stagingBuffer.SetData(hostData);
+
+            int kernel = blitShader.FindKernel("BlitOutput");
+            blitShader.SetInt("_Width", OutputWidth);
+            blitShader.SetInt("_Height", OutputHeight);
+            blitShader.SetInt("_Channels", OutputChannels);
+            blitShader.SetInt("_Layout", OutputLayout == "nhwc" ? 1 : 0);
+            blitShader.SetInt("_Adapter", OutputAdapter == "rgba_u8" ? 2 : (OutputAdapter == "none" ? 0 : 1));
+            blitShader.SetBuffer(kernel, "_SrcBuffer", _stagingBuffer);
+            blitShader.SetTexture(kernel, "_DstTexture", targetTexture);
+            blitShader.Dispatch(kernel, Mathf.CeilToInt(OutputWidth / 8f), Mathf.CeilToInt(OutputHeight / 8f), 1);
+        }
+
         private void PresentOutput()
         {
             if (!IsImageOutput || targetTexture == null) return;
-            var outputTensor = _worker.PeekOutput(OutputTensorName) as Tensor<float>;
-            if (outputTensor == null) return;
+            Tensor rawOutput = _worker.PeekOutput(OutputTensorName);
+            if (rawOutput == null) return;
 
-            // Fast zero-copy path when the model emits [0, 1] NCHW via --output-adapter rgb01|rgba01.
-            if (OutputAdapter == "rgb01" || OutputAdapter == "rgba01")
+            var layoutTransform = new TextureTransform()
+                .SetTensorLayout(OutputLayout == "nhwc" ? TensorLayout.NHWC : TensorLayout.NCHW);
+
+            // Handle integer/uint8 outputs emitted by --output-adapter rgba_u8 (Tensor<int> in Unity Inference Engine).
+            if (OutputAdapter == "rgba_u8" && rawOutput is Tensor<int> intTensor)
             {
-                TextureConverter.RenderToTexture(outputTensor, targetTexture);
+                int[] rawInts = intTensor.DownloadToArray();
+                var hostData = new float[rawInts.Length];
+                for (int i = 0; i < rawInts.Length; i++) hostData[i] = rawInts[i];
+                if (blitShader != null)
+                {
+                    DispatchBlitFloatBuffer(hostData);
+                }
+                else
+                {
+                    var normalized = new float[rawInts.Length];
+                    for (int i = 0; i < rawInts.Length; i++) normalized[i] = Mathf.Clamp01(rawInts[i] / 255f);
+                    using var floatTensor = new Tensor<float>(intTensor.shape, normalized);
+                    TextureConverter.RenderToTexture(floatTensor, targetTexture, layoutTransform);
+                }
                 return;
             }
 
-            // Custom HLSL compute blit for [-1, 1] NCHW/NHWC outputs without CPU readback when possible.
+            var outputTensor = rawOutput as Tensor<float>;
+            if (outputTensor == null) return;
+
+            // Fast zero-copy path when the model emits [0, 1] via --output-adapter rgb01|rgba01 (NCHW or NHWC).
+            if (OutputAdapter == "rgb01" || OutputAdapter == "rgba01")
+            {
+                TextureConverter.RenderToTexture(outputTensor, targetTexture, layoutTransform);
+                return;
+            }
+
+            // Custom HLSL compute blit for [-1, 1] NCHW/NHWC outputs.
             if (blitShader != null)
             {
-                float[] hostData = outputTensor.DownloadToArray();
-                int count = hostData.Length;
-                if (_stagingBuffer == null || _stagingBuffer.count != count)
-                {
-                    _stagingBuffer?.Release();
-                    _stagingBuffer = new ComputeBuffer(count, sizeof(float));
-                }
-                _stagingBuffer.SetData(hostData);
-
-                int kernel = blitShader.FindKernel("BlitOutput");
-                blitShader.SetInt("_Width", OutputWidth);
-                blitShader.SetInt("_Height", OutputHeight);
-                blitShader.SetInt("_Channels", OutputChannels);
-                blitShader.SetInt("_Layout", OutputLayout == "nhwc" ? 1 : 0);
-                blitShader.SetInt("_Adapter", OutputAdapter == "rgba_u8" ? 2 : (OutputAdapter == "none" ? 0 : 1));
-                blitShader.SetBuffer(kernel, "_SrcBuffer", _stagingBuffer);
-                blitShader.SetTexture(kernel, "_DstTexture", targetTexture);
-                blitShader.Dispatch(kernel, Mathf.CeilToInt(OutputWidth / 8f), Mathf.CeilToInt(OutputHeight / 8f), 1);
+                DispatchBlitFloatBuffer(outputTensor.DownloadToArray());
             }
             else
             {
-                TextureConverter.RenderToTexture(outputTensor, targetTexture);
+                TextureConverter.RenderToTexture(outputTensor, targetTexture, layoutTransform);
             }
         }
 

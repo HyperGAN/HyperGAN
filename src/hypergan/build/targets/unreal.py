@@ -10,6 +10,7 @@ from ._common import (
     escape_c_string,
     extract_schema_summary,
     finalize_target_result,
+    format_float_literal,
     render_template,
     write_target_file,
 )
@@ -46,6 +47,12 @@ def _build_unreal_target(ctx: Mapping[str, Any]) -> BuildTargetResult:
         else ""
     )
 
+    cond_shape_u32 = ", ".join(
+        f"{int(d)}u" if (isinstance(d, int) and d > 0) else "1u"
+        for d in (info["conditioner_shape"] or ())
+    )
+    cond_shape_expr = f"TArray<uint32>({{ {cond_shape_u32} }})" if cond_shape_u32 else "TArray<uint32>()"
+
     replacements = {
         "MODEL_NAME": info["name"],
         "MODEL_NAME_C": escape_c_string(info["name"]),
@@ -62,8 +69,8 @@ def _build_unreal_target(ctx: Mapping[str, Any]) -> BuildTargetResult:
         "USES_INLINE_PRIOR": "true" if info["inline_prior"] else "false",
         "Z_DIM": str(info["z_dim"]),
         "NUM_PARTICLES": str(info["num_particles"]),
-        "PRIOR_SIGMA": f"{info['sigma']:.8g}",
-        "PRIOR_INIT_STD": f"{info['init_std']:.8g}",
+        "PRIOR_SIGMA": format_float_literal(info["sigma"]),
+        "PRIOR_INIT_STD": format_float_literal(info["init_std"]),
         "PRIOR_SUMMARY": prior_summary,
         "PRIOR_SETUP_NOTE": prior_setup,
         "LATENT_INPUT_NAME": escape_c_string(info["latent_input_name"]),
@@ -79,6 +86,7 @@ def _build_unreal_target(ctx: Mapping[str, Any]) -> BuildTargetResult:
         "CONDITIONER_KIND": escape_c_string(info["conditioner_kind"]),
         "CONDITIONER_INPUT_NAME": escape_c_string(info["conditioner_input_name"]),
         "CONDITIONER_INPUT_NOTE": cond_input_note,
+        "CONDITIONER_SHAPE_EXPR": cond_shape_expr,
     }
 
     for name in ("HyperGANGenerator.h", "HyperGANGenerator.cpp", "README.md"):

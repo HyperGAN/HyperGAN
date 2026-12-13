@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from importlib.resources import files as resource_files
 import json
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -50,12 +51,39 @@ def _read_web_asset(name: str) -> bytes:
         return fallback.read_bytes()
 
 
+_SAFE_CSP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+_SAFE_CSP_IPV6_RE = re.compile(r"^[0-9A-Fa-f:.]+$")
+
+
+def _validated_csp_origin(remote_endpoint: str) -> str:
+    raw = str(remote_endpoint).strip()
+    if any(ch in raw for ch in (";", ",", "'", '"', "\\", "\r", "\n", "\t", " ")):
+        raise ValueError(f"Unsafe characters in remote_endpoint URL for CSP: {remote_endpoint!r}")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"remote_endpoint must use http or https scheme, got {remote_endpoint!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"remote_endpoint must not include userinfo credentials: {remote_endpoint!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"remote_endpoint missing hostname: {remote_endpoint!r}")
+    if ":" in host:
+        if not _SAFE_CSP_IPV6_RE.fullmatch(host):
+            raise ValueError(f"Invalid IPv6 host in remote_endpoint: {remote_endpoint!r}")
+        host_fmt = f"[{host}]"
+    else:
+        if not _SAFE_CSP_HOST_RE.fullmatch(host):
+            raise ValueError(f"Invalid hostname in remote_endpoint: {remote_endpoint!r}")
+        host_fmt = host
+    port = parsed.port  # Validates integer port in 0..65535 (raises ValueError otherwise)
+    port_fmt = f":{port}" if port is not None else ""
+    return f"{parsed.scheme}://{host_fmt}{port_fmt}"
+
+
 def _build_csp(remote_endpoint: str | None) -> str:
     connect_src = "'self'"
     if remote_endpoint:
-        parsed = urlparse(str(remote_endpoint))
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            connect_src = f"'self' {parsed.scheme}://{parsed.netloc}"
+        connect_src = f"'self' {_validated_csp_origin(remote_endpoint)}"
     return (
         "default-src 'self'; "
         "script-src 'self' 'wasm-unsafe-eval'; "

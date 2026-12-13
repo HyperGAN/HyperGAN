@@ -8,7 +8,14 @@
  * - Generic tensor-conditioned models
  */
 
-import { HyperGANModel, isCrossOriginIsolated, resolveWasmNumThreads, rgbToBt601Luma } from "./hypergan-web.mjs";
+import {
+  HyperGANModel,
+  isCrossOriginIsolated,
+  resolveWasmNumThreads,
+  rgbToBt601Luma,
+  rgbToLetterboxNchw,
+  sanitizeManifestParam,
+} from "./hypergan-web.mjs";
 
 const $ = (id) => document.getElementById(id);
 
@@ -48,11 +55,7 @@ function showAlert(message) {
 
 function resolveManifestUrl(defaultPath) {
   const params = new URLSearchParams(window.location.search);
-  const custom = params.get("manifest");
-  if (custom && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(custom)) {
-    return custom;
-  }
-  return defaultPath || "../../manifest.json";
+  return sanitizeManifestParam(params.get("manifest"), window.location.href, defaultPath || "../../manifest.json");
 }
 
 function renderOutputToCanvas(canvas, outputData, outContract) {
@@ -213,25 +216,28 @@ async function handleColorizationFile(file) {
   if (!file || !state.meta) return;
   const cond = state.meta.conditioner || {};
   const shape = cond.shape || [1, 1, 128, 128];
+  const wantsRgb = Boolean(cond.include_preprocessor) || Number(shape[1]) === 3;
   const targetH = Number(shape[2] || 128);
   const targetW = Number(shape[3] || 128);
 
   const bitmap = await createImageBitmap(file);
+  const srcW = bitmap.width;
+  const srcH = bitmap.height;
   const tmpCanvas = document.createElement("canvas");
-  tmpCanvas.width = bitmap.width;
-  tmpCanvas.height = bitmap.height;
+  tmpCanvas.width = srcW;
+  tmpCanvas.height = srcH;
   const ctx = tmpCanvas.getContext("2d");
   ctx.drawImage(bitmap, 0, 0);
-  const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+  const imgData = ctx.getImageData(0, 0, srcW, srcH);
   bitmap.close?.();
 
-  const luma = rgbToBt601Luma(imgData.data, bitmap.width, bitmap.height, targetW, targetH, {
-    alphaComposite: cond.alpha_composite || "white",
-  });
-  const inputName = cond.input_name || "gray";
-  state.conditioning = { [inputName]: luma };
+  const opts = { alphaComposite: cond.alpha_composite || "white" };
+  const luma = rgbToBt601Luma(imgData.data, srcW, srcH, targetW, targetH, opts);
+  const condTensor = wantsRgb ? rgbToLetterboxNchw(imgData.data, srcW, srcH, targetW, targetH, opts) : luma;
+  const inputName = cond.input_name || (wantsRgb ? "real" : "gray");
+  state.conditioning = { [inputName]: condTensor };
   drawGrayPreview($("input-canvas"), luma, targetW, targetH);
-  $("dropzone-label").textContent = `Loaded: ${file.name} (${bitmap.width}×${bitmap.height} → ${targetW}×${targetH} BT.601)`;
+  $("dropzone-label").textContent = `Loaded: ${file.name} (${srcW}×${srcH} → ${targetW}×${targetH} ${wantsRgb ? "RGB→BT.601" : "BT.601"})`;
   await runSample();
 }
 
@@ -259,6 +265,7 @@ function wireControls(meta) {
     $("panel-colorization").hidden = false;
     $("colorization-preview-wrap").hidden = false;
     const shape = meta.conditioner.shape || [1, 1, 128, 128];
+    const wantsRgb = Boolean(meta.conditioner.include_preprocessor) || Number(shape[1]) === 3;
     const h = Number(shape[2] || 128);
     const w = Number(shape[3] || 128);
     const defaultGray = new Float32Array(w * h);
@@ -267,7 +274,15 @@ function wireControls(meta) {
         defaultGray[y * w + x] = ((x + y) / Math.max(1, w + h - 2)) * 1.4 - 0.7;
       }
     }
-    state.conditioning = { [meta.conditioner.input_name || "gray"]: defaultGray };
+    let initialCond = defaultGray;
+    if (wantsRgb) {
+      const rgb = new Float32Array(3 * w * h);
+      rgb.set(defaultGray, 0);
+      rgb.set(defaultGray, w * h);
+      rgb.set(defaultGray, 2 * w * h);
+      initialCond = rgb;
+    }
+    state.conditioning = { [meta.conditioner.input_name || (wantsRgb ? "real" : "gray")]: initialCond };
     drawGrayPreview($("input-canvas"), defaultGray, w, h);
 
     const fileInput = $("image-file");
@@ -435,6 +450,21 @@ async function boot() {
     const preferWorker = typeof Worker !== "undefined" && !navigator.gpu;
     if (preferWorker) {
       state.worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+      const failPendingWorkerCalls = (err) => {
+        for (const [, slot] of state.pending) {
+          slot.reject(err);
+        }
+        state.pending.clear();
+        setStatus("Worker error", "error");
+        showAlert(err?.message || String(err));
+      };
+      state.worker.addEventListener("error", (ev) => {
+        const detail = ev?.message || "Web Worker failed to load or crashed";
+        failPendingWorkerCalls(new Error(detail));
+      });
+      state.worker.addEventListener("messageerror", () => {
+        failPendingWorkerCalls(new Error("Web Worker message deserialization failed"));
+      });
       state.worker.addEventListener("message", (event) => {
         const { id, ok, result, error } = event.data || {};
         const slot = state.pending.get(id);

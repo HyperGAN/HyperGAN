@@ -45,6 +45,14 @@ def escape_c_string(value: str) -> str:
     )
 
 
+def format_float_literal(value: float) -> str:
+    """Format a finite float so it always contains a decimal point or exponent (valid C++/C#/GDScript)."""
+    text = f"{float(value):.8g}"
+    if "." not in text and "e" not in text and "E" not in text:
+        text += ".0"
+    return text
+
+
 def sanitize_package_slug(slug: str) -> str:
     """Normalize a model slug into a valid lowercase reverse-DNS / package identifier segment."""
     cleaned = re.sub(r"[^a-z0-9-]+", "-", str(slug).lower()).strip("-")
@@ -212,6 +220,7 @@ __all__ = [
     "escape_html",
     "extract_schema_summary",
     "finalize_target_result",
+    "format_float_literal",
     "render_template",
     "sanitize_package_slug",
     "write_target_file",

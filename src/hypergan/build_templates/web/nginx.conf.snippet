@@ -2,8 +2,12 @@
 # Point `root` to the built hypergan-artifact/1 root directory containing
 # manifest.json, models/, prior/, conditioner/, and targets/web/.
 
+location = / {
+    return 302 /targets/web/;
+}
+
 location / {
-    try_files $uri $uri/ /targets/web/index.html;
+    try_files $uri $uri/ =404;
 
     # Enable SharedArrayBuffer for multi-threaded ORT Web WASM.
     # If omitted (e.g. GitHub Pages or iframes), hypergan-web.mjs automatically

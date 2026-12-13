@@ -397,14 +397,33 @@ def test_unconditional_all_targets_web_and_game_kits_plus_ort_vendoring(tmp_path
 
     # Check Godot kit.
     godot_root = dist_dir / "targets" / "godot"
-    assert (godot_root / "plugin.cfg").is_file()
+    plugin_cfg = (godot_root / "plugin.cfg").read_text(encoding="utf-8")
+    assert 'script="plugin.gd"' in plugin_cfg
+    plugin_gd = (godot_root / "plugin.gd").read_text(encoding="utf-8")
+    assert "@tool" in plugin_gd and "extends EditorPlugin" in plugin_gd
     godot_gd = (godot_root / "hypergan_generator.gd").read_text(encoding="utf-8")
     godot_cs = (godot_root / "HyperGANGenerator.cs").read_text(encoding="utf-8")
     godot_glsl = (godot_root / "shaders" / "nchw_to_rgba.glsl").read_text(encoding="utf-8")
     assert "WorkerThreadPool" in godot_gd
     assert "Texture2DRD" in godot_gd and "RenderingDevice" in godot_gd
+    assert "RenderingServer.call_on_render_thread" in godot_gd
+    assert "PRIOR_SIGMA: float" in godot_gd and "PRIOR_INIT_STD: float" in godot_gd
+    assert "_texture_rd.texture_rd_rid = RID()" in godot_gd
     assert "Microsoft.ML.OnnxRuntime" in godot_cs
     assert "#[compute]" in godot_glsl
+
+    # Check WGSL u32/bitcast byte unpacking, Nginx root redirect, app.mjs bitmap/worker hardening, and zero {{...}} leftovers.
+    wgsl_src = (web_root / "blit_nchw_to_rgba.wgsl").read_text(encoding="utf-8")
+    assert "array<u32>" in wgsl_src and "bitcast<f32>" in wgsl_src and "array<f32>" not in wgsl_src
+    nginx_src = (web_root / "nginx.conf.snippet").read_text(encoding="utf-8")
+    assert "location = /" in nginx_src and "return 302 /targets/web/;" in nginx_src
+    assert "try_files $uri $uri/ =404;" in nginx_src
+    app_src = (web_root / "app.mjs").read_text(encoding="utf-8")
+    assert 'addEventListener("error"' in app_src and 'addEventListener("messageerror"' in app_src
+    assert app_src.index("const srcW = bitmap.width;") < app_src.index("bitmap.close?.();")
+    for p in (dist_dir / "targets").rglob("*"):
+        if p.is_file() and p.suffix.lower() not in (".png", ".woff2", ".wasm"):
+            assert "{{" not in p.read_text(encoding="utf-8", errors="ignore"), f"Unrendered placeholder in {p}"
 
     # Check invalid/empty --ort-web-dir rejection.
     empty_ort = tmp_path / "empty_ort"
@@ -460,14 +479,41 @@ def test_colorization_and_text2img_moe_web_and_game_targets_and_inline_prior(tmp
     assert "bUsesInlinePrior = true;" in (dist_t2i / "targets" / "unreal" / "HyperGANGenerator.h").read_text(encoding="utf-8")
     assert "USES_INLINE_PRIOR := true" in (dist_t2i / "targets" / "godot" / "hypergan_generator.gd").read_text(encoding="utf-8")
 
-    # 3. fresh_gaussian prior auto-skips prior.bin cleanly on web/game targets.
+    # 3. fresh_gaussian prior auto-skips prior.bin cleanly on web/game targets (no broken "res://").
     run_fresh = _train_unconditional_gaussian_grid(tmp_path, code_law="fresh_gaussian")
     dist_fresh = tmp_path / "dist_fresh_edge"
-    res_fresh = hg.build(run_fresh, output=dist_fresh, targets=("web", "unity"), precision="fp32")
+    res_fresh = hg.build(run_fresh, output=dist_fresh, targets=("web", "unity", "unreal", "godot"), precision="fp32")
     assert res_fresh.verification is not None and res_fresh.verification.passed
     assert not (dist_fresh / "prior" / "prior.bin").exists()
     assert 'PriorCodeLaw = "fresh_gaussian"' in (dist_fresh / "targets" / "unity" / "HyperGANGenerator.cs").read_text(encoding="utf-8")
+    assert 'prior_bin_path: String = ""' in (dist_fresh / "targets" / "godot" / "hypergan_generator.gd").read_text(encoding="utf-8")
+    assert 'PriorBinResourcePath { get; set; } = "";' in (dist_fresh / "targets" / "godot" / "HyperGANGenerator.cs").read_text(encoding="utf-8")
+    assert "PriorSigma = 0.0f;" in (dist_fresh / "targets" / "unreal" / "HyperGANGenerator.h").read_text(encoding="utf-8")
+    assert "return TArray<uint32>();" in (dist_fresh / "targets" / "unreal" / "HyperGANGenerator.cpp").read_text(encoding="utf-8")
     _verify_sha256sums_tree(dist_fresh)
+
+    # 4. Colorization with --include-preprocessor + --output-adapter rgba_u8 --layout nhwc
+    dist_color_u8 = tmp_path / "dist_color_preproc_u8_nhwc"
+    res_u8 = hg.build(
+        run_color,
+        output=dist_color_u8,
+        targets=("bundle", "web", "unity", "unreal", "godot"),
+        precision="fp32",
+        include_preprocessor=True,
+        output_adapter="rgba_u8",
+        layout="nhwc",
+    )
+    assert res_u8.verification is not None and res_u8.verification.passed
+    _verify_sha256sums_tree(dist_color_u8)
+    unreal_u8_cpp = (dist_color_u8 / "targets" / "unreal" / "HyperGANGenerator.cpp").read_text(encoding="utf-8")
+    assert "TArray<uint32>({ 1u, 3u, 16u, 16u })" in unreal_u8_cpp
+    assert "TArray<uint8> OutU8Buf;" in unreal_u8_cpp
+    unity_u8_cs = (dist_color_u8 / "targets" / "unity" / "HyperGANGenerator.cs").read_text(encoding="utf-8")
+    assert "rawOutput is Tensor<int> intTensor" in unity_u8_cs
+    assert "SetTensorLayout" in unity_u8_cs and "TensorLayout.NHWC" in unity_u8_cs
+    # Also verify non-preprocessor colorization Unreal shape is 4D {1u, 1u, 16u, 16u}.
+    unreal_col_cpp = (dist_color / "targets" / "unreal" / "HyperGANGenerator.cpp").read_text(encoding="utf-8")
+    assert "TArray<uint32>({ 1u, 1u, 16u, 16u })" in unreal_col_cpp
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js required for .mjs syntax and runtime SDK verification")
@@ -602,6 +648,58 @@ globalThis.window = { crossOriginIsolated: true };
 assert.equal(sdk.isCrossOriginIsolated(), true);
 assert.equal(sdk.resolveWasmNumThreads(4), 4);
 delete globalThis.window;
+
+// 7. resolveOrtBaseUrl (artifact root vs module default), sanitizeManifestParam (protocol-relative & cross-origin),
+//    rgbToLetterboxNchw (3-channel --include-preprocessor), and int64/int32 _buildFeeds coercion
+const defaultOrt = sdk.resolveOrtBaseUrl(null);
+assert.ok(defaultOrt.endsWith("/targets/web/vendor/ort/"), `unexpected default ortBaseUrl: ${defaultOrt}`);
+globalThis.location = { href: "https://artifact.local/" };
+assert.equal(
+  sdk.resolveOrtBaseUrl("./targets/web/vendor/ort/"),
+  "https://artifact.local/targets/web/vendor/ort/"
+);
+delete globalThis.location;
+
+const pageHref = "https://site.local/targets/web/index.html";
+assert.equal(sdk.sanitizeManifestParam("//evil.com/manifest.json", pageHref), "https://site.local/manifest.json");
+assert.equal(sdk.sanitizeManifestParam("https://evil.com/manifest.json", pageHref), "https://site.local/manifest.json");
+assert.equal(sdk.sanitizeManifestParam("javascript:alert(1)", pageHref), "https://site.local/manifest.json");
+assert.equal(
+  sdk.sanitizeManifestParam("./custom/manifest.json", pageHref),
+  "https://site.local/targets/web/custom/manifest.json"
+);
+
+const rgbNchw = sdk.rgbToLetterboxNchw(rgba, 2, 1, 2, 1, { alphaComposite: "white" });
+assert.equal(rgbNchw.length, 3 * 2 * 1);
+assert.ok(Math.abs(rgbNchw[0] - 1.0) < 1e-5 && Math.abs(rgbNchw[2] - (-1.0)) < 1e-5 && Math.abs(rgbNchw[4] - (-1.0)) < 1e-5);
+assert.ok(Math.abs(rgbNchw[1] - 1.0) < 1e-5 && Math.abs(rgbNchw[3] - 1.0) < 1e-5 && Math.abs(rgbNchw[5] - 1.0) < 1e-5);
+
+// Verify _buildFeeds emits BigInt64Array for int64 and Int32Array for int32 conditioning tensors
+const dummyModel = new sdk.HyperGANModel({
+  manifest: {},
+  schema: {},
+  parsed: {
+    inputs: [
+      { name: "latent", shape: [1, 4], dtype: "float32", role: "latent" },
+      { name: "label_i64", shape: [1, 2], dtype: "int64", role: "conditioning" },
+      { name: "label_i32", shape: [1, 2], dtype: "int32", role: "conditioning" },
+    ],
+    primaryOutput: { name: "output", shape: [1, 2], dtype: "float32", layout: "flat", adapter: "none" },
+    conditioner: { kind: "colorization_luma", include_preprocessor: true, shape: [1, 3, 2, 2], alpha_composite: "white" },
+  },
+  ort: { Tensor: class { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } } },
+  prior: new sdk.PriorSampler({ kind: "gaussian", z_dim: 4, init_std: 1.0 }, null),
+});
+const feedsDefault = dummyModel._buildFeeds({});
+assert.ok(feedsDefault.label_i64.data instanceof BigInt64Array);
+assert.ok(feedsDefault.label_i32.data instanceof Int32Array);
+const feedsArray = dummyModel._buildFeeds({ conditioning: { label_i64: [3, 7], label_i32: [1, 2] } });
+assert.deepEqual(Array.from(feedsArray.label_i64.data), [3n, 7n]);
+assert.deepEqual(Array.from(feedsArray.label_i32.data), [1, 2]);
+const preprocRgb = dummyModel.preprocessColorizationImage({ data: new Uint8ClampedArray(16), width: 2, height: 2 });
+assert.equal(preprocRgb.channels, 3);
+assert.deepEqual(preprocRgb.shape, [1, 3, 2, 2]);
+assert.equal(preprocRgb.data.length, 12);
 
 console.log("NODE_SDK_TESTS_OK");
 """

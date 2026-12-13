@@ -47,6 +47,9 @@ public:
 	static constexpr const TCHAR* ConditionerKind = TEXT("{{CONDITIONER_KIND}}");
 	static constexpr const TCHAR* ConditionerInputName = TEXT("{{CONDITIONER_INPUT_NAME}}");
 
+	/** Schema-parameterized concrete static:1 conditioning shape (e.g. {1, 1, 128, 128} or {1, 768}). */
+	static TArray<uint32> GetConditionerShape();
+
 	UHyperGANGenerator();
 
 	/** Imported ONNX model asset (models/generator.onnx). */

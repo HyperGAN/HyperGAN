@@ -37,7 +37,7 @@ public partial class HyperGANGenerator : Node
     public const string ConditionerInputName = "{{CONDITIONER_INPUT_NAME}}";
 
     [Export] public string ModelResourcePath { get; set; } = "res://{{PRIMARY_ONNX}}";
-    [Export] public string PriorBinResourcePath { get; set; } = "res://{{PRIOR_BIN}}";
+    [Export] public string PriorBinResourcePath { get; set; } = "{{PRIOR_BIN_RES_PATH}}";
     [Export] public bool PreferGpuProvider { get; set; } = true;
 
     private InferenceSession _session;
@@ -132,7 +132,7 @@ public partial class HyperGANGenerator : Node
 
     private void LoadPriorBinIfNeeded()
     {
-        if (UsesInlinePrior || PriorCodeLaw == "fresh_gaussian" || PriorKind == "gaussian" || NumParticles <= 0)
+        if (UsesInlinePrior || PriorCodeLaw == "fresh_gaussian" || PriorKind == "gaussian" || NumParticles <= 0 || string.IsNullOrEmpty(PriorBinResourcePath))
         {
             return;
         }

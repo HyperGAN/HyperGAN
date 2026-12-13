@@ -115,7 +115,7 @@ class TestTier1FeatureCoverage:
 
         rc_help, out_help, err_help = run_cli("--help")
         assert rc_help == 0, err_help
-        for subcmd in ("new", "validate", "train", "resume", "export", "sample", "ps", "status", "inspect"):
+        for subcmd in ("new", "validate", "train", "resume", "build", "sample", "ps", "status", "inspect"):
             assert subcmd in out_help
 
     def test_tier1_cli_new_list_templates(self, isolated_env):
@@ -562,7 +562,7 @@ class TestTier1FeatureCoverage:
         assert not (run_dir / "server.json").exists()
 
     def test_tier1_export_formats_and_standalone(self, isolated_env, tmp_path):
-        """Verify hypergan export produces standalone bundle, safetensors, and pt2 artifacts."""
+        """Verify hypergan build produces standalone pt, safetensors, and pt2 artifacts."""
         proj_dir = tmp_path / "proj_export"
         rc_new, _, err_new = run_cli(
             "new", "--project", str(proj_dir), "--template", "gaussian-grid", "--device", "cpu"
@@ -580,7 +580,7 @@ class TestTier1FeatureCoverage:
 
         # 1. Standalone .pt bundle + SHA-256 sidecar
         export_pt = tmp_path / "exported_model.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(export_pt))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_pt))
         assert rc_exp == 0, err_exp
         assert export_pt.is_file()
         sha_sidecar = export_pt.with_suffix(".sha256")
@@ -590,10 +590,10 @@ class TestTier1FeatureCoverage:
         assert bundle["kind"] == "ema-inference"
         assert "generator" in bundle["model_states"]
 
-        # 2. SafeTensors export
+        # 2. SafeTensors build
         export_st = tmp_path / "exported_model.safetensors"
         rc_st_exp, _, err_st_exp = run_cli(
-            "export", str(run_dir), "--format", "safetensors", "-o", str(export_st)
+            "build", str(run_dir), "-t", "safetensors", "-o", str(export_st)
         )
         assert rc_st_exp == 0, err_st_exp
         assert export_st.is_file()
@@ -602,7 +602,7 @@ class TestTier1FeatureCoverage:
 
         # 3. PT2 torch.export archive
         export_pt2 = tmp_path / "exported_model.pt2"
-        rc_pt2, _, err_pt2 = run_cli("export", str(run_dir), "--format", "pt2", "-o", str(export_pt2))
+        rc_pt2, _, err_pt2 = run_cli("build", str(run_dir), "-t", "pt2", "-o", str(export_pt2))
         assert rc_pt2 == 0, err_pt2
         assert export_pt2.is_file()
         exported_program = torch.export.load(export_pt2)
@@ -673,9 +673,9 @@ device = "cpu"
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
 
-        # Default export MUST strip raw pixel tensors and omit last_batch
+        # Default build MUST strip raw pixel tensors and omit last_batch
         export_priv = tmp_path / "privacy_model.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(export_priv))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_priv))
         assert rc_exp == 0, err_exp
 
         state = torch.load(export_priv, map_location="cpu", weights_only=True)
@@ -692,7 +692,7 @@ device = "cpu"
         # Explicit opt-in --include-example-inputs proves the checkpoint did contain the raw tensor
         export_raw = tmp_path / "opt_in_raw_model.pt"
         rc_raw, _, err_raw = run_cli(
-            "export", str(run_dir), "--include-example-inputs", "-o", str(export_raw)
+            "build", str(run_dir), "-t", "pt", "--include-example-inputs", "-o", str(export_raw)
         )
         assert rc_raw == 0, err_raw
         state_raw = torch.load(export_raw, map_location="cpu", weights_only=True)
@@ -715,7 +715,7 @@ device = "cpu"
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
         export_out = tmp_path / "callable_model.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(export_out))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
         assert rc_exp == 0, err_exp
 
         gen = hg.load_bundle(export_out, device="cpu")
@@ -773,7 +773,7 @@ device = "cpu"
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
         export_out = tmp_path / "interp_model.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(export_out))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
         assert rc_exp == 0, err_exp
 
         gen = hg.load_bundle(export_out, device="cpu")
@@ -1169,7 +1169,7 @@ class TestTier3Combinations:
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
         bundle_path = tmp_path / "standalone_bundle.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(bundle_path))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(bundle_path))
         assert rc_exp == 0, err_exp
         assert bundle_path.is_file()
 
@@ -1524,7 +1524,7 @@ class TestTier4Scenarios:
         assert rc_st == 0, err_st
         run_dir = Path(json.loads(out_st)["run_dir"])
         export_file = tmp_path / "production_generator.pt"
-        rc_exp, _, err_exp = run_cli("export", str(run_dir), "-o", str(export_file))
+        rc_exp, _, err_exp = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_file))
         assert rc_exp == 0, err_exp
         assert export_file.is_file()
 

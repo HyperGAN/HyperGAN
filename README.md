@@ -17,7 +17,7 @@
 
 ---
 
-HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v20`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 129 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and export standalone EMA generators for serving.
+HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v20`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 131 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
 
 ![HyperGAN logo colorization: grayscale HG to a 4×4 colorized grid](https://raw.githubusercontent.com/HyperGAN/HyperGAN/master/docs/assets/hypergan-colorizer-banner.png)
 
@@ -170,7 +170,7 @@ hypergan model baseline-dcgan32 --write   # build on meta device and save RUN/mo
 hypergan resume baseline-dcgan32 --steps 2000
 ```
 
-### Sampling, Evaluation & Standalone Export
+### Sampling, Evaluation & Building Artifacts
 
 ```sh
 # Draw fresh samples from the EMA generator (writes PNG grid for image models or JSON)
@@ -183,11 +183,12 @@ hypergan sample logos-colorization-128 --input docs/assets/hg-bw-128.png --count
 hypergan eval baseline-dcgan32
 hypergan evaluate baseline-dcgan32 --metric sample_diversity
 
-# Export the EMA inference bundle and its SHA-256 digest
-hypergan export baseline-dcgan32 --checkpoint latest -o exported_model.pt
+# Build a verified edge-compute artifact bundle (dist/baseline-dcgan32/) or standalone EMA .pt
+hypergan build baseline-dcgan32 --checkpoint latest
+hypergan build baseline-dcgan32 -t pt --checkpoint latest -o exported_model.pt
 ```
 
-For HNDL bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide includes separate load commands for Python bundles, PT2, ONNX Runtime and SafeTensors. [Serve an exported generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
+For HNDL `.pt` bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide covers `hypergan-artifact/1` edge bundles (`bundle`), Opset-20 ONNX Runtime (`onnx`), PyTorch `pt2`, SafeTensors (`safetensors`), and standalone Python `.pt` bundles (`pt`). [Build & serve a generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
 
 ### Comparing Runs & Multi-GPU Job Queue
 
@@ -263,7 +264,7 @@ Multi-host training is experimental. The two-node A10 smoke exercised the intern
 
 ## Python Developer API (`import hypergan as hg`)
 
-Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (129 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
+Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (131 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
 
 ```python
 import hypergan as hg
@@ -286,10 +287,10 @@ def main():
     manifest = hg.inspect("exp1")           # dict of the run's manifest.json
     hg.tag("exp1", "my-best-gan")
 
-    # 3. Sample, export, and reload standalone generator
+    # 3. Sample, build, and reload standalone generator
     sample = hg.sample("my-best-gan", count=8, seed=42)
-    bundle_path = hg.export("my-best-gan", checkpoint="latest")
-    generator = hg.load_bundle(bundle_path, device="cuda")    # nn.Module LoadedGenerator
+    built = hg.build("my-best-gan", targets=("pt",), checkpoint="latest")
+    generator = hg.load_bundle(built, device="cuda")          # nn.Module LoadedGenerator
     samples = generator.sample(count=16, seed=42)
     walk = generator.interpolate(seed_a=100, seed_b=200, steps=10, mode="slerp")
 

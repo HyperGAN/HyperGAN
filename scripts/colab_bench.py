@@ -2309,7 +2309,7 @@ class ColabBenchWorker:
                         copied = True
                 if not copied and (run_dir / "checkpoints").is_dir():
                     subprocess.run(
-                        ["hypergan", "export", str(run_dir), "--output", str(run_dir / "model.pt"), "--device", "cpu"],
+                        ["hypergan", "build", str(run_dir), "-t", "pt", "--output", str(run_dir / "model.pt"), "--device", "cpu"],
                         check=False,
                         capture_output=True,
                     )

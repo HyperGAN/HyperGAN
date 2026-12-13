@@ -42,12 +42,14 @@ except ModuleNotFoundError:  # Python 3.10
 
 from .workspace import find_workspace, load_workspace, interpolate_model_paths, interpolate_variables, resolve_device_aliases
 from .model_file import resolve_inheritance, collect_source_files, require_networks
+from .build.spec import BuildResult, BuildTargetResult, VerificationReport
 from .cache import get_cache_dir, ensure_cached_url, resolve_or_cache, OfflineError
 
 PACKAGED = Path(__file__).with_name('models')
 
 __all__ = ['Model', 'Run', 'Sample', 'Image', 'Audio', 'ModelFileError', 'ConfigError',
            'StopTraining', 'TrainResult', 'SampleResult', 'ModelDescription', 'ValidationWarning', 'RunStatus', 'PsSnapshot', 'RunHandle',
+           'BuildResult', 'BuildTargetResult', 'VerificationReport',
            'model', 'load', 'load_bundle', 'packaged', 'packaged_list', 'from_dict', 'override', 'save', 'dumps', 'lower', 'resolve', 'validate',
            'init_project', 'new', 'list_templates',
            'fingerprint', 'explain', 'import_path', 'plain', 'hndl', 'module', 'sampler', 'adversarial',
@@ -60,7 +62,7 @@ __all__ = ['Model', 'Run', 'Sample', 'Image', 'Audio', 'ModelFileError', 'Config
            'preflight', 'serve', 'viewer_status',
            'stop_viewer', 'contributions', 'project', 'request_checkpoint',
            'request_status', 'request_sample', 'request_stop',
-           'export', 'export_generator', 'interpolate', 'LoadedGenerator', 'prune_checkpoints', 'resolve_checkpoint', 'extract_ema_bundle',
+           'build', 'interpolate', 'LoadedGenerator', 'prune_checkpoints', 'resolve_checkpoint', 'extract_ema_bundle',
            'ensure_dashboard_running', 'stop_all_servers', 'dashboard_status', 'stop_dashboard',
            'find_runs_root', 'stop_projector',
            'find_workspace', 'load_workspace', 'interpolate_variables', 'resolve_device_aliases',
@@ -1554,7 +1556,7 @@ def load_inference(target=None):
     import torch
     from .artifacts import _restore_buffers, read_inference_bundle
     from .recipes import ComponentGraph, make_prior
-    from .config import resolve_config
+    from .config import resolve_inference_config
 
     if isinstance(target, Run):
         run_dir = target.path
@@ -1580,7 +1582,7 @@ def load_inference(target=None):
         state, expected = read_inference_bundle(path)
     else:
         # No exported bundle: build it from the latest checkpoint in memory.
-        # Loading never writes into the run; `hypergan export` does that.
+        # Loading never writes into the run; `hypergan build` does that.
         import io
         from .checkpoints import resolve_checkpoint as _resolve_checkpoint, extract_ema_bundle as _extract
         try:
@@ -1598,7 +1600,7 @@ def load_inference(target=None):
             raise ValueError(f"Invalid inference artifact: missing or invalid {key}")
     if "generator" not in state["components"] or set(state["model_states"]) != {name for name, spec in state["components"].items() if 'reuse' not in spec}:
         raise ValueError("Invalid inference artifact: component states must exactly match the generator graph")
-    config = resolve_config(state["config"])
+    config = resolve_inference_config(state["config"])
     graph = ComponentGraph(state["components"]).float().eval().requires_grad_(False)
     for name, weights in state["model_states"].items():
         graph.models[name].load_state_dict(weights)
@@ -1772,27 +1774,68 @@ def generate_run_slug(stem, parent_dir=None):
     return _gen_slug(stem, parent_dir=parent_dir)
 
 
-def export(run=None, target=None, output=None, format="bundle", include_example_inputs=False, device="cpu", *, checkpoint=None):
-    """Export EMA weights. A positional filename is shorthand for output=."""
-    if target is not None:
-        if output is None and isinstance(target, (str, Path)) and str(target).lower().endswith(
-            (".pt", ".safetensors", ".onnx", ".pt2", ".bin")
-        ):
-            output = target
-        elif checkpoint is not None:
-            raise TypeError("Specify the checkpoint only once")
-        else:
-            checkpoint = target
-    if checkpoint is None:
-        checkpoint = "latest"
-    from .artifacts import export_generator as _export
-    return _export(run, output_path=output, format=format, include_example_inputs=include_example_inputs, checkpoint=checkpoint, device=device)
+def build(
+    run=None,
+    *,
+    output=None,
+    targets=None,
+    checkpoint="latest",
+    precision=None,
+    keep_sensitive_fp32=None,
+    opset=None,
+    batch=None,
+    bake_prior=None,
+    output_adapter=None,
+    layout=None,
+    conditioner=None,
+    prompt_bank=None,
+    remote_endpoint=None,
+    include_preprocessor=None,
+    verify=None,
+    budgets=None,
+    unroll_loops=None,
+    moe_lowering=None,
+    window_2d_mode=None,
+    external_data_threshold_mb=None,
+    ort_web_dir=None,
+    include_example_inputs=False,
+    device="cpu",
+    force=False,
+) -> BuildResult:
+    """Build portable, verified edge-compute artifacts from a trained run or EMA bundle.
 
-
-def export_generator(run_dir=None, output_path=None, format="bundle", include_example_inputs=False, checkpoint="latest", device="cpu"):
-    """Export standalone generator across bundle, safetensors, pt2, or onnx formats."""
-    from .artifacts import export_generator as _export
-    return _export(run_dir, output_path=output_path, format=format, include_example_inputs=include_example_inputs, checkpoint=checkpoint, device=device)
+    Supported core targets are ``bundle`` (canonical ``hypergan-artifact/1`` directory),
+    ``onnx`` (Opset-20 dynamo ONNX), ``safetensors``, ``pt`` (standalone EMA ``.pt``),
+    and ``pt2`` (``torch.export.ExportedProgram``).
+    """
+    from .build.pipeline import build as _build
+    return _build(
+        run,
+        output=output,
+        targets=targets,
+        checkpoint=checkpoint,
+        precision=precision,
+        keep_sensitive_fp32=keep_sensitive_fp32,
+        opset=opset,
+        batch=batch,
+        bake_prior=bake_prior,
+        output_adapter=output_adapter,
+        layout=layout,
+        conditioner=conditioner,
+        prompt_bank=prompt_bank,
+        remote_endpoint=remote_endpoint,
+        include_preprocessor=include_preprocessor,
+        verify=verify,
+        budgets=budgets,
+        unroll_loops=unroll_loops,
+        moe_lowering=moe_lowering,
+        window_2d_mode=window_2d_mode,
+        external_data_threshold_mb=external_data_threshold_mb,
+        ort_web_dir=ort_web_dir,
+        include_example_inputs=include_example_inputs,
+        device=device,
+        force=force,
+    )
 
 
 def interpolate(v0, v1, steps=10, *, mode="slerp", t=None):

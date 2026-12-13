@@ -7,7 +7,7 @@ Keep the original environment and complete run directory for exact resume. Hyper
 To keep training, activate the alpha environment and run `hypergan resume runs/my-alpha-run`. To serve its EMA generator after upgrading, export in the alpha environment first. Keep the bundle and its sibling digest together.
 
 ```sh
-hypergan export runs/my-alpha-run --checkpoint latest -o models/alpha-generator.pt
+hypergan build runs/my-alpha-run -t pt --checkpoint latest -o models/alpha-generator.pt
 ```
 
 In a separate GA environment, install the serving dependencies for that model and load the exported file. A Gaussian bundle exported from a2 reproduced the original four samples exactly for the same seed. Conditional generators also require their model-specific inputs. See [deployment requirements and examples](deployment.md).

@@ -11,30 +11,10 @@ import uuid
 import numpy as np
 import torch
 
-from .config import config_values, resolve_config, sampling_bindings, evaluation_bindings
+from .build.spec import prune_export_config, redact_example_input as _redact_example_input
+from .config import config_values, resolve_inference_config, sampling_bindings, evaluation_bindings
 from .recipes import ComponentGraph, generation_output, generation_particle_ids, make_prior
 from .run_state import sync_directory
-
-
-def _redact_example_input(value):
-    """Strip raw training payload from conditioning values, keeping only safe shape/type specs."""
-    if isinstance(value, torch.Tensor):
-        return {"shape": list(value.shape), "dtype": str(value.dtype)}
-    if isinstance(value, np.ndarray):
-        return {"shape": list(value.shape), "dtype": str(value.dtype)}
-    if isinstance(value, dict):
-        if (
-            set(value.keys()) == {"shape", "dtype"}
-            and isinstance(value.get("shape"), list)
-            and isinstance(value.get("dtype"), str)
-        ):
-            return {"shape": list(value["shape"]), "dtype": value["dtype"]}
-        if value.get("redacted") is True and "type" in value:
-            return dict(value)
-        return {str(k): _redact_example_input(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return {"type": type(value).__name__, "length": len(value), "redacted": True}
-    return {"type": type(value).__name__, "redacted": True}
 
 
 def _verify_sha256_file(bundle_path: Path, sha_path: Path, *, stream=None) -> str:
@@ -66,9 +46,9 @@ def read_inference_bundle(path, *, device="cpu", require_checksum=False):
         return torch.load(stream, map_location=device, weights_only=True), digest
 
 
-def bundle_state(trainer, batch, include_example_inputs: bool = False):
+def bundle_state(trainer, batch, include_example_inputs: bool = False, *, include_evaluation_components: bool = False):
     """Assemble inference state; callers own copying and RNG isolation."""
-    # Retain generation/sampling and explicitly selected evaluation dependency
+    # Retain generation/sampling (and optionally evaluation) dependency
     # graphs, omitting unrelated training components from inference artifacts.
     needed_components = set()
     called_components = set()
@@ -87,9 +67,10 @@ def bundle_state(trainer, batch, include_example_inputs: bool = False):
         if binding.startswith('components.'):
             include(binding.split('.')[1])
     sampling_components = set(called_components)
-    for binding in evaluation_bindings(trainer.config):
-        if binding.startswith('components.'):
-            include(binding.split('.')[1])
+    if include_evaluation_components:
+        for binding in evaluation_bindings(trainer.config):
+            if binding.startswith('components.'):
+                include(binding.split('.')[1])
     specs = {name: spec for name, spec in trainer.config["components"].items() if name in needed_components}
     needed = {path.split(".")[1] for name in sampling_components for path in specs[name]["inputs"].values() if path.startswith("batch.")}
     models = {name: trainer.ema_graph.models[name] for name, spec in specs.items() if 'reuse' not in spec}
@@ -98,7 +79,9 @@ def bundle_state(trainer, batch, include_example_inputs: bool = False):
         example_inputs = {k: _redact_example_input(v) for k, v in raw_inputs.items()}
     else:
         example_inputs = raw_inputs
-    state = {"schema_version": 1, "kind": "ema-inference", "resume_supported": False, "step": trainer.step, "config": config_values(trainer.config), "components": specs, "model_states": {name: model.state_dict() for name, model in models.items()}, "prior": trainer.ema_prior.state_dict(), "example_inputs": example_inputs}
+    raw_cfg = config_values(trainer.config)
+    bundle_cfg = raw_cfg if include_evaluation_components else prune_export_config(raw_cfg, keep_components=specs.keys())
+    state = {"schema_version": 1, "kind": "ema-inference", "resume_supported": False, "step": trainer.step, "config": bundle_cfg, "components": specs, "model_states": {name: model.state_dict() for name, model in models.items()}, "prior": trainer.ema_prior.state_dict(), "example_inputs": example_inputs}
     state["identity"] = getattr(trainer, "artifact_identity", {})
     # state_dict deliberately omits nonpersistent buffers; custom inference
     # modules can still use these values in their forward pass.
@@ -107,9 +90,14 @@ def bundle_state(trainer, batch, include_example_inputs: bool = False):
     return state
 
 
-def save_bundle(run_dir, trainer, batch, include_example_inputs: bool = False):
+def save_bundle(run_dir, trainer, batch, include_example_inputs: bool = False, *, include_evaluation_components: bool = False):
     run_dir = Path(run_dir)
-    state = bundle_state(trainer, batch, include_example_inputs=include_example_inputs)
+    state = bundle_state(
+        trainer,
+        batch,
+        include_example_inputs=include_example_inputs,
+        include_evaluation_components=include_evaluation_components,
+    )
     temporary = run_dir / "model.pt.tmp"
     with temporary.open("wb") as stream:
         torch.save(state, stream)
@@ -290,7 +278,7 @@ def _sample(run_dir, count, seed, output, *, inputs, checkpoint=None, default_im
             raise ValueError(f"Invalid inference artifact: missing or invalid {key}")
     if "generator" not in state["components"] or set(state["model_states"]) != {name for name, spec in state["components"].items() if 'reuse' not in spec}:
         raise ValueError("Invalid inference artifact: component states must exactly match the generator graph")
-    config = resolve_config(state["config"])
+    config = resolve_inference_config(state["config"])
     graph = ComponentGraph(state["components"]).to(exec_device).float().eval().requires_grad_(False)
     for name, weights in state["model_states"].items():
         graph.models[name].load_state_dict(weights)
@@ -713,220 +701,3 @@ class LoadedGenerator(torch.nn.Module, dict):
         if device is not None:
             self.device = device
         return result
-
-
-class _UnconditionalExportWrapper(torch.nn.Module):
-    """Thin wrapper avoiding GraphModule.graph attribute collision with LoadedGenerator.graph."""
-
-    def __init__(self, generator: LoadedGenerator):
-        super().__init__()
-        self.generator = generator
-
-    def forward(self, latent: torch.Tensor) -> torch.Tensor:
-        return self.generator(latent)
-
-
-class _ConditionalExportWrapper(torch.nn.Module):
-    """Positional-tensor wrapper mapping (latent, *cond_tensors) to LoadedGenerator(latent, dict)."""
-
-    def __init__(self, generator: LoadedGenerator, cond_keys: list[str] | tuple[str, ...]):
-        super().__init__()
-        self.generator = generator
-        self.cond_keys = tuple(cond_keys)
-
-    def forward(self, latent: torch.Tensor, *cond_tensors: torch.Tensor) -> torch.Tensor:
-        return self.generator(latent, dict(zip(self.cond_keys, cond_tensors)))
-
-
-def _prepare_export_conditioning(lg: LoadedGenerator, bundle: dict) -> tuple[list[str], tuple[torch.Tensor, ...]]:
-    """Extract ordered conditioning keys and batch-1 dummy tensors on lg.device when required."""
-    example_inputs = bundle.get("example_inputs")
-    if isinstance(example_inputs, dict) and example_inputs:
-        cond_keys = list(example_inputs.keys())
-        cond_tensors = []
-        for k in cond_keys:
-            spec = example_inputs[k]
-            if isinstance(spec, dict) and spec.get("redacted") is True and "shape" not in spec:
-                raise ValueError(
-                    f"Cannot trace redacted non-tensor conditioning input {k!r} for export; "
-                    "use tensor conditioning inputs or include_example_inputs=True"
-                )
-            v = _coerce_conditioning_input(spec, spec if isinstance(spec, torch.Tensor) else None)
-            if v.ndim >= 1 and v.shape[0] >= 1:
-                v = v[:1].contiguous().to(lg.device)
-            elif v.ndim >= 1 and v.shape[0] == 0:
-                v = torch.zeros((1, *v.shape[1:]), dtype=v.dtype, device=lg.device)
-            else:
-                v = v.to(lg.device)
-            cond_tensors.append(v)
-        return cond_keys, tuple(cond_tensors)
-
-    inferred_keys: list[str] = []
-    inferred_tensors: list[torch.Tensor] = []
-    components = getattr(lg, "components", None) or bundle.get("components") or {}
-    if isinstance(components, dict):
-        for comp_spec in components.values():
-            if not isinstance(comp_spec, dict):
-                continue
-            comp_inputs = comp_spec.get("inputs") or {}
-            comp_in_shape = (comp_spec.get("args") or {}).get("input_shape")
-            for port_name, binding in comp_inputs.items():
-                if isinstance(binding, str) and binding.startswith("batch."):
-                    batch_key = binding.split(".", 1)[1]
-                    if batch_key in inferred_keys:
-                        continue
-                    port_shape = None
-                    if isinstance(comp_in_shape, dict):
-                        port_shape = comp_in_shape.get(port_name)
-                    elif isinstance(comp_in_shape, (list, tuple)) and len(comp_inputs) == 1:
-                        port_shape = comp_in_shape
-                    if isinstance(port_shape, (list, tuple)) and len(port_shape) >= 2:
-                        concrete = (1, *(int(d) if isinstance(d, int) else 1 for d in port_shape[1:]))
-                    else:
-                        concrete = (1, 1)
-                    inferred_keys.append(batch_key)
-                    inferred_tensors.append(torch.zeros(concrete, dtype=torch.float32, device=lg.device))
-    return inferred_keys, tuple(inferred_tensors)
-
-
-def export_generator(run_dir: Path | str, output_path: Path | str | None = None,
-                     format: str = "bundle", include_example_inputs: bool = False,
-                     checkpoint: str = "latest", device: str = "cpu") -> Path:
-    """Export standalone generator across bundle, safetensors, pt2, or onnx formats."""
-    from .checkpoints import resolve_checkpoint, extract_ema_bundle, export_destination
-    from .api import _run_path
-
-    valid_formats = ("bundle", "safetensors", "pt2", "onnx")
-    if format not in valid_formats:
-        raise ValueError(f"Unknown export format {format!r}; expected one of {valid_formats}")
-
-    resolved_run = _run_path(run_dir)
-    ckpt_dir = resolve_checkpoint(resolved_run, target=checkpoint)
-    bundle = extract_ema_bundle(ckpt_dir, include_example_inputs=include_example_inputs)
-
-    ext_map = {"bundle": ".pt", "safetensors": ".safetensors", "pt2": ".pt2", "onnx": ".onnx"}
-    target_ext = ext_map[format]
-
-    dest = export_destination(output_path if output_path is not None else resolved_run, target_ext, checkpoint=ckpt_dir)
-
-    if format == "bundle":
-        temp_pt = dest.with_suffix(".pt.tmp")
-        with temp_pt.open("wb") as stream:
-            torch.save(bundle, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temp_pt.replace(dest)
-
-        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-        chk = dest.with_name("model.sha256") if dest.name == "model.pt" else dest.with_suffix(".sha256")
-        chk.write_text(digest + "\n", encoding="utf-8")
-        return dest
-
-    elif format == "safetensors":
-        import safetensors.torch
-        tensors = {}
-        for comp_name, wdict in bundle.get("model_states", {}).items():
-            for k, v in wdict.items():
-                if isinstance(v, torch.Tensor):
-                    tensors[f"{comp_name}.{k}"] = v.detach().contiguous().cpu().clone()
-        model_buffers_meta = {}
-        for comp_name, bdict in (bundle.get("model_buffers") or {}).items():
-            if not isinstance(bdict, dict):
-                continue
-            saved_names = []
-            for k, v in bdict.items():
-                if isinstance(v, torch.Tensor):
-                    saved_names.append(k)
-                    key = f"{comp_name}.{k}"
-                    if key not in tensors:
-                        tensors[key] = v.detach().contiguous().cpu().clone()
-            if saved_names:
-                model_buffers_meta[comp_name] = sorted(saved_names)
-        prior_extra_state = None
-        if "prior" in bundle and isinstance(bundle["prior"], dict):
-            for k, v in bundle["prior"].items():
-                if isinstance(v, torch.Tensor):
-                    tensors[f"prior.{k}"] = v.detach().contiguous().cpu().clone()
-                elif k == "_extra_state":
-                    prior_extra_state = v
-        prior_buffers_meta = []
-        if isinstance(bundle.get("prior_buffers"), dict):
-            for k, v in bundle["prior_buffers"].items():
-                if isinstance(v, torch.Tensor):
-                    prior_buffers_meta.append(k)
-                    key = f"prior.{k}"
-                    if key not in tensors:
-                        tensors[key] = v.detach().contiguous().cpu().clone()
-        raw_example_inputs = bundle.get("example_inputs", {})
-        safe_example_inputs = {
-            k: _redact_example_input(v)
-            for k, v in (raw_example_inputs.items() if isinstance(raw_example_inputs, dict) else ())
-        }
-        meta = {
-            "format": "safetensors",
-            "schema_version": "1",
-            "step": str(bundle.get("step", 0)),
-            "config": json.dumps(bundle.get("config", {})),
-            "example_inputs": json.dumps(safe_example_inputs),
-        }
-        if model_buffers_meta:
-            meta["model_buffers"] = json.dumps(model_buffers_meta)
-        if prior_buffers_meta:
-            meta["prior_buffers"] = json.dumps(sorted(prior_buffers_meta))
-        if prior_extra_state is not None:
-            meta["prior_extra_state"] = json.dumps(prior_extra_state)
-        safetensors.torch.save_file(tensors, dest, metadata=meta)
-        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-        chk = dest.with_name(dest.name + ".sha256")
-        chk.write_text(digest + "\n", encoding="utf-8")
-        return dest
-
-    elif format == "pt2":
-        lg = LoadedGenerator(bundle, device=device)
-        z_dim = _resolve_z_dim(lg, bundle.get("config", {}))
-        dummy_z = torch.randn(1, z_dim, device=lg.device)
-        cond_keys, cond_tensors = _prepare_export_conditioning(lg, bundle)
-        if cond_keys:
-            export_mod = _ConditionalExportWrapper(lg, cond_keys)
-            export_args = (dummy_z, *cond_tensors)
-        else:
-            export_mod = _UnconditionalExportWrapper(lg)
-            export_args = (dummy_z,)
-        temp_pt2 = dest.with_name(dest.name + ".tmp")
-        try:
-            exported = torch.export.export(export_mod, export_args, strict=False)
-            torch.export.save(exported, temp_pt2)
-            temp_pt2.replace(dest)
-        except Exception as exc:
-            if temp_pt2.exists():
-                try:
-                    temp_pt2.unlink()
-                except OSError:
-                    pass
-            raise RuntimeError(f"PT2 export failed via torch.export.export: {exc}") from exc
-        return dest
-
-    elif format == "onnx":
-        try:
-            import onnx  # noqa: F401
-        except ImportError:
-            raise ImportError("Exporting to ONNX format requires the onnx package: pip install hypergan[onnx]")
-        lg = LoadedGenerator(bundle, device=device)
-        z_dim = _resolve_z_dim(lg, bundle.get("config", {}))
-        dummy_z = torch.randn(1, z_dim, device=lg.device)
-        cond_keys, cond_tensors = _prepare_export_conditioning(lg, bundle)
-        if cond_keys:
-            export_mod = _ConditionalExportWrapper(lg, cond_keys)
-            export_args = (dummy_z, *cond_tensors)
-        else:
-            export_mod = lg
-            export_args = (dummy_z,)
-        input_names = ["latent", *cond_keys]
-        dynamic_axes = {name: {0: "batch"} for name in [*input_names, "output"]}
-        torch.onnx.export(
-            export_mod, export_args, dest,
-            input_names=input_names, output_names=["output"],
-            dynamic_axes=dynamic_axes,
-            dynamo=False
-        )
-        return dest

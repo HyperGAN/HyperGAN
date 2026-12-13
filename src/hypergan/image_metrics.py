@@ -1256,6 +1256,11 @@ def _normalize_eval_data_spec(data, bundle_config):
     if callable(data):
         return None
     if data == 'train':
+        if not isinstance(bundle_config.get('data'), dict):
+            raise ValueError(
+                "Standalone exported bundle does not include local training dataset paths; "
+                "pass an explicit data={...} specification or evaluate from a run directory with manifest.json"
+            )
         base = deepcopy(bundle_config['data'])
         factory = base.get('factory')
         if factory in (
@@ -1413,7 +1418,7 @@ def evaluate_bundle(
     import torch
 
     from .artifacts import _restore_buffers
-    from .config import resolve_config
+    from .config import resolve_inference_config
     from .evaluation_results import import_scores
     from .metric_evaluation import _sha256
     from .metric_evaluation_worker import _bounded_identity, _draw, _sources
@@ -1441,7 +1446,16 @@ def evaluate_bundle(
     if not isinstance(saved, dict) or saved.get('schema_version') != 1 or saved.get('kind') != 'ema-inference':
         raise ValueError('evaluate_bundle requires a schema_version=1 kind="ema-inference" EMA bundle')
 
-    config = resolve_config(saved['config'])
+    config = resolve_inference_config(saved['config'])
+    if data == 'train' and not isinstance(config.get('data'), dict):
+        sibling_manifest = candidate.parent / 'manifest.json'
+        if sibling_manifest.is_file():
+            try:
+                sib_data = json.loads(sibling_manifest.read_text(encoding='utf-8')).get('config', {}).get('data')
+                if isinstance(sib_data, dict):
+                    config = dict(config, data=sib_data)
+            except Exception:
+                pass
     norm_device = normalize_device(device)
     apply_backend_policy({'training': {**config['training'], 'device': norm_device}})
     exec_device = execution_device(norm_device)

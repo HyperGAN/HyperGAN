@@ -16,7 +16,7 @@ from .particlegan_integration import (PARTICLEGAN_DEFAULT_FIELDS, parse_particle
 from .network_config import packaged_source, read_source, validate_network_args, materialize_networks
 
 from .metrics import DEFAULT_METRICS, evaluation_warnings, objective_id, validate_metrics
-from .model_file import ModelFileError, normalize_checkpoint_policy
+from .model_file import ModelFileError, normalize_build_config, normalize_checkpoint_policy
 
 try:
     import tomllib
@@ -307,7 +307,7 @@ def _recipe_part(config):
 
 def resolve_config(raw):
     """Resolve omitted defaults without importing or executing custom constructors."""
-    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "samplers", "format", "name_map", "checkpoints", "run", "aggregation", "federated", "_source_path"}, "configuration")
+    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "samplers", "format", "name_map", "checkpoints", "build", "run", "aggregation", "federated", "_source_path"}, "configuration")
     raw = dict(raw)
     if "adversarial" in raw:
         raw["adversarial"] = _drop_removed_fields(raw["adversarial"], "adversarial")
@@ -342,6 +342,9 @@ def resolve_config(raw):
         elif key == "checkpoints":
             # Retention is recorded with the run, so store the normalized form.
             result[key] = normalize_checkpoint_policy(value)
+        elif key == "build":
+            # Build defaults are observation-only and never enter numerical fingerprints.
+            result[key] = normalize_build_config(value)
         elif key in ("adversarial_terms", "samplers", "format", "name_map", "run", "aggregation", "federated", "_source_path"):
             result[key] = deepcopy(value)
         elif isinstance(result[key], dict):
@@ -713,10 +716,57 @@ def _listed_values(config, keys, *, observation=False):
     if terms:
         values["adversarial_terms"] = deepcopy(terms)
     if observation:
-        for key in ("samplers", "format", "name_map", "checkpoints"):
+        for key in ("samplers", "format", "name_map", "checkpoints", "build"):
             if config.get(key) is not None:
                 values[key] = deepcopy(config[key])
     return values
+
+
+def resolve_inference_config(raw):
+    """Resolve an inference bundle's configuration (pruned or legacy full)."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("Inference configuration must be a mapping")
+    raw_dict = dict(raw)
+    components = raw_dict.get("components")
+    if isinstance(components, Mapping) and "discriminator" in components:
+        return resolve_config(raw_dict)
+
+    result = {
+        "schema_version": int(raw_dict.get("schema_version", 1)),
+        "name": str(raw_dict.get("name", "custom/model") or "custom/model"),
+        "recipe": deepcopy(raw_dict["recipe"]) if isinstance(raw_dict.get("recipe"), Mapping) else {},
+        "prior": deepcopy(DEFAULT["prior"]),
+        "sampling": deepcopy(DEFAULT["sampling"]),
+        "training": deepcopy(DEFAULT["training"]),
+        "components": deepcopy(dict(components)) if isinstance(components, Mapping) else {},
+    }
+    if result["schema_version"] != 1:
+        raise ValueError("Only schema_version=1 is supported")
+    if isinstance(raw_dict.get("prior"), Mapping):
+        prior_in = dict(raw_dict["prior"])
+        if "args" in prior_in and isinstance(prior_in["args"], Mapping):
+            result["prior"]["args"] = deepcopy(dict(prior_in["args"]))
+            for k, v in prior_in.items():
+                if k != "args":
+                    result["prior"][k] = deepcopy(v)
+        else:
+            for k, v in prior_in.items():
+                if k in ("kind", "initialization_device", "initialization_seed", "fixed_sigma"):
+                    result["prior"][k] = deepcopy(v)
+                else:
+                    result["prior"]["args"][k] = deepcopy(v)
+    if result["prior"]["kind"] not in {"particles", "mog", "gaussian"}:
+        raise ValueError("prior.kind must be particles, mog, or gaussian")
+    if isinstance(raw_dict.get("sampling"), Mapping):
+        result["sampling"].update(deepcopy(dict(raw_dict["sampling"])))
+    if isinstance(raw_dict.get("training"), Mapping):
+        result["training"].update(deepcopy(dict(raw_dict["training"])))
+    for opt_key in ("format", "description", "name_map"):
+        if opt_key in raw_dict and raw_dict[opt_key] is not None:
+            result[opt_key] = deepcopy(raw_dict[opt_key])
+    if raw_dict.get("build") is not None:
+        result["build"] = normalize_build_config(raw_dict["build"])
+    return result
 
 
 def config_values(config):

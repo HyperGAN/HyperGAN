@@ -42,7 +42,8 @@ HyperGAN lowers a model file into an internal resolved recipe before it trains. 
 | **`metrics`** | `[metrics]` | `preset = "standard"` | Scalar training metrics written to `events.jsonl`, plus custom `[metrics.<name>]` functions. | `metrics` |
 | **evaluation** | `[evaluations.<id>]` | *(none)* | A snapshot metric such as FID, computed on an EMA snapshot with its own `[evaluations.<id>.data]`, either every N steps or on demand with `hypergan eval`. | `evaluations` |
 | **`sampling`** | `[sampling]`, `[samplers.<name>]` | `count = 256`, `seed = 123` | Preview grids during training and the inputs used by `hypergan sample`. | `sampling`, `samplers` |
-| **`checkpoints`** | `[checkpoints]` | `keep_last = 3` | Checkpoint retention (`keep_last`, `keep_every`, `keep_best`) and bundle export policy. | `checkpoints` |
+| **`checkpoints`** | `[checkpoints]` | `keep_last = 3` | Checkpoint retention (`keep_last`, `keep_every`, `keep_best`) and automatic in-run EMA bundle policy (`export_bundle`). | `checkpoints` |
+| **`build`** | `[build]` | *(optional)* | Observation-only defaults for `hypergan build` (`default_targets`, `precision`, `keep_sensitive_fp32`, `opset`, `batch`, `bake_prior`, `[build.hndl]`, `[build.verify]`). Excluded from run fingerprints. | `build` |
 | **`run`** | `[run]` | *(optional)* | Operational settings that do not change the numerical recipe: `devices`, `viewer`, `cpu_threads`, cadences, `[run.env]`. Also allowed in `hypergan.toml`. | `run` |
 
 ---
@@ -173,17 +174,19 @@ Distributed runs can be launched across nodes directly from the CLI without auth
 
 ---
 
-## 9. Model Export & Inference
+## 9. Building & Serving Models (`hypergan build`)
 
-Trained generators can be exported into standalone formats for zero-dependency deployment.
+Trained runs can be compiled and verified into portable, privacy-clean edge-compute artifacts with `hypergan build` (`hg.build`).
 
-| Format / Class | Command / File | Definition |
+| Target / Class | Command / File | Definition |
 | :--- | :--- | :--- |
-| **`bundle`** | `hypergan export --format bundle` | Self-contained PyTorch `.pt` bundle embedding EMA generator weights, baked latent particle buffers, and configuration with zero ParticleGAN training dependency (loading an HNDL generator requires `hypergan`, `torch`, `numpy`, and `hndl`; see [deployment](docs/deployment.md)). |
-| **`safetensors`** | `hypergan export --format safetensors` | Memory-mapped, zero-copy tensor archive for high-throughput Rust, WebAssembly, and Hugging Face inference. |
-| **`pt2`** | `hypergan export --format pt2` | PyTorch 2.0 / TorchScript export format for embedded and C++ LibTorch production runtimes. |
-| **`onnx`** | `hypergan export --format onnx` | Open Neural Network Exchange model format for deployment with ONNX Runtime, TensorRT, or CoreML. |
-| **`LoadedGenerator`** | `hg.load_bundle(...)` | Subclass of `torch.nn.Module` wrapping an exported bundle, exposing `.sample(count, seed)` and `.interpolate(seed_a, seed_b, steps, mode)`. |
+| **`bundle`** | `hypergan build -t bundle` | Canonical `hypergan-artifact/1` directory (`manifest.json`, `schema.json`, `SHA256SUMS`, `README.md`, Opset-20 `models/generator.onnx`, `prior/`, `conditioner/`, `verification/`). |
+| **`onnx`** | `hypergan build -t onnx` | Dynamo Opset-20 ONNX graph + weights (optional `.onnx_data` split) with `.onnx.sha256` sidecar and build-time ORT parity verification. |
+| **`safetensors`** | `hypergan build -t safetensors` | Memory-mapped, zero-copy tensor archive with pruned/redacted metadata and `.safetensors.sha256` sidecar. |
+| **`pt`** | `hypergan build -t pt` | Standalone PyTorch EMA `.pt` bundle + `.sha256` embedding generator weights, baked latent particle buffers, and pruned config for `hg.load_bundle` / `hypergan sample`. |
+| **`pt2`** | `hypergan build -t pt2` | PyTorch 2 `torch.export.ExportedProgram` archive (`.pt2` + `.pt2.sha256`) supporting dynamic batch or `static:1`. |
+| **`LoadedGenerator`** | `hg.load_bundle(...)` | Subclass of `torch.nn.Module` wrapping a `.pt` bundle, exposing `.sample(count, seed)` and `.interpolate(seed_a, seed_b, steps, mode)`. |
+| **`BuildResult`** | `hg.build(...)` | Typed, `os.PathLike` mapping-compatible dataclass summarizing built targets, manifest, `SHA256SUMS`, and `VerificationReport`. |
 
 ---
 

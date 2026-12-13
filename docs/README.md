@@ -12,7 +12,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Train on your own images](custom-images.md): image folders, alpha compositing, and dataset checks.
 - [Custom PyTorch modules & datasets](custom-pytorch.md): integrating custom modules, losses, and datasets.
 - [Particle LoRAs and frozen-model hosts](particle-sliders.md): routed shared banks, training ownership, checkpoints and inference.
-- [Deploying exported models](deployment.md): standalone bundles, ONNX, and inference serving with LoadedGenerator.
+- [Building and deploying models](deployment.md): `hypergan build` edge artifacts (`bundle`, `onnx`, `safetensors`, `pt`, `pt2`) and `LoadedGenerator` inference.
 - [Image-folder data](image-data.md): image folders, preprocessing and dataset checks.
 - [Image previews and samples](image-previews.md): preview grids during training and `hypergan sample`.
 - [Image FID evaluation](image-fid.md): the pinned FID protocol and its `fid` extra.

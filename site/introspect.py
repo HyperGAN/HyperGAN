@@ -24,7 +24,7 @@ REPO_URL = "https://github.com/HyperGAN/HyperGAN"
 
 
 # ---------------------------------------------------------------------------
-# API grouping metadata (covers all 129 symbols in hypergan.__all__)
+# API grouping metadata (covers all 131 symbols in hypergan.__all__)
 # ---------------------------------------------------------------------------
 _API_GROUPS: list[tuple[str, str, str, list[str]]] = [
     (
@@ -149,12 +149,11 @@ _API_GROUPS: list[tuple[str, str, str, list[str]]] = [
         ],
     ),
     (
-        "export-serving",
-        "Standalone Export, Inference & Observatory",
-        "Export standalone generators (bundle, safetensors, pt2, onnx), load EMA inference bundles, and manage the Web Observatory.",
+        "build-serving",
+        "Artifact Building, Inference & Observatory",
+        "Build verified edge-compute artifacts (bundle, onnx, safetensors, pt, pt2), load EMA inference bundles, and manage the Web Observatory.",
         [
-            "export",
-            "export_generator",
+            "build",
             "extract_ema_bundle",
             "load_inference",
             "LoadedGenerator",
@@ -208,6 +207,9 @@ _API_GROUPS: list[tuple[str, str, str, list[str]]] = [
             "Audio",
             "TrainResult",
             "SampleResult",
+            "BuildResult",
+            "BuildTargetResult",
+            "VerificationReport",
             "ModelDescription",
             "ValidationWarning",
             "RunStatus",
@@ -293,13 +295,13 @@ _CLI_GROUPS: list[tuple[str, str, str, list[str]]] = [
         ],
     ),
     (
-        "sampling-export",
-        "Sampling, Evaluation & Export",
-        "Sample images or tensors from EMA checkpoints, evaluate FID/metrics, and export standalone inference artifacts.",
+        "sampling-build",
+        "Sampling, Evaluation & Build",
+        "Sample images or tensors from EMA checkpoints, evaluate FID/metrics, and build verified portable edge-compute artifacts.",
         [
             "sample",
             "evaluate",
-            "export",
+            "build",
         ],
     ),
     (
@@ -699,22 +701,22 @@ def _introspect_api(repo_root: Path, repo_url: str, commit: str) -> dict[str, An
     for name in all_symbols:
         aliases = reverse_aliases.get(name, [])
 
-        # Special handling for callable module `metrics`
-        if name == "metrics":
-            api_fn = getattr(hg_api, "metrics", None)
-            mod_obj = getattr(hypergan, "metrics", None)
-            sig = str(inspect.signature(api_fn)) if api_fn is not None else "(run, names=None)"
+        # Special handling for callable modules (`metrics`, `build`)
+        if name in ("metrics", "build"):
+            api_fn = getattr(hg_api, name, None)
+            mod_obj = getattr(hypergan, name, None)
+            sig = str(inspect.signature(api_fn)) if api_fn is not None else "(*args, **kwargs)"
             fn_doc = inspect.cleandoc(api_fn.__doc__ or "") if api_fn is not None else ""
             mod_doc = inspect.cleandoc(getattr(mod_obj, "__doc__", "") or "")
             combined_doc = fn_doc
-            if mod_doc and mod_doc not in fn_doc:
+            if name == "metrics" and mod_doc and mod_doc not in fn_doc:
                 combined_doc = (fn_doc + "\n\n" + mod_doc).strip() if fn_doc else mod_doc
             src_file, src_line, src_url = _source_location(
                 api_fn or mod_obj, repo_root, repo_url, commit
             )
             records[name] = {
                 "name": name,
-                "kind": "module",
+                "kind": "module" if name == "metrics" else "function",
                 "signature": sig,
                 "summary": _first_sentence(fn_doc or mod_doc),
                 "doc": combined_doc,

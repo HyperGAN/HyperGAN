@@ -172,14 +172,14 @@ def evaluate(run_dir, metric_id=None, *, checkpoint=None, devices=None, config_p
             ckpt_manifest = json.loads(ckpt_manifest_path.read_text(encoding='utf-8')) if ckpt_manifest_path.is_file() else manifest
             step = ckpt_manifest.get('step', 0)
             attempt_id = ckpt_manifest.get('attempt_id', attempt_id)
-            bundle_dict = extract_ema_bundle(checkpoint_dir, manifest=dict(ckpt_manifest, config=config))
+            bundle_dict = extract_ema_bundle(checkpoint_dir, manifest=dict(ckpt_manifest, config=config), include_evaluation_components=True)
         elif rank0_file.is_file():
             source_file = rank0_file
             ckpt_manifest_path = checkpoint_dir / 'manifest.json'
             ckpt_manifest = json.loads(ckpt_manifest_path.read_text(encoding='utf-8')) if ckpt_manifest_path.is_file() else manifest
             step = ckpt_manifest.get('step', 0)
             attempt_id = ckpt_manifest.get('attempt_id', attempt_id)
-            bundle_dict = extract_ema_bundle(checkpoint_dir, manifest=dict(ckpt_manifest, config=config))
+            bundle_dict = extract_ema_bundle(checkpoint_dir, manifest=dict(ckpt_manifest, config=config), include_evaluation_components=True)
         elif model_file.is_file():
             source_file = model_file
             bundle_dict = torch.load(model_file, map_location='cpu', weights_only=True)

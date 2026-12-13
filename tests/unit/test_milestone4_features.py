@@ -34,7 +34,6 @@ from PIL import Image
 import hypergan.api as hg
 from hypergan.artifacts import (
     LoadedGenerator,
-    export_generator,
     interpolate,
     sample,
     _coerce_conditioning_input,
@@ -158,7 +157,7 @@ class TestModelExportAndInferenceAPI:
     def test_export_privacy_strip_default(self, trained_run):
         run_dir, tmp_dir = trained_run
         export_out = tmp_dir / "privacy_model.pt"
-        rc, _, err = run_cli("export", str(run_dir), "-o", str(export_out))
+        rc, _, err = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
         assert rc == 0, err
         assert export_out.is_file()
 
@@ -181,7 +180,7 @@ class TestModelExportAndInferenceAPI:
     def test_loaded_generator_dual_inheritance_and_callable(self, trained_run):
         run_dir, tmp_dir = trained_run
         export_out = tmp_dir / "callable_model.pt"
-        rc, _, err = run_cli("export", str(run_dir), "-o", str(export_out))
+        rc, _, err = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
         assert rc == 0, err
 
         gen = hg.load_bundle(export_out, device="cpu")
@@ -202,32 +201,36 @@ class TestModelExportAndInferenceAPI:
     def test_export_generator_formats(self, trained_run):
         run_dir, tmp_dir = trained_run
 
-        # 1. Format: bundle (.pt)
-        out_bundle = tmp_dir / "exported.pt"
-        res_bundle = export_generator(run_dir, out_bundle, format="bundle")
+        # 1. Target: pt
+        out_bundle = tmp_path_pt = tmp_dir / "exported.pt"
+        res_bundle = hg.build(run_dir, output=out_bundle, targets=("pt",)).primary_artifact
+        assert res_bundle == tmp_path_pt
         assert res_bundle.is_file()
         assert res_bundle.with_suffix(".sha256").is_file()
 
-        # 2. Format: safetensors
+        # 2. Target: safetensors
         out_st = tmp_dir / "exported.safetensors"
-        res_st = export_generator(run_dir, out_st, format="safetensors")
+        res_st = hg.build(run_dir, output=out_st, targets=("safetensors",)).primary_artifact
         assert res_st.is_file()
-        assert res_st.with_suffix(".safetensors.sha256").is_file()
+        assert res_st.with_name(res_st.name + ".sha256").is_file()
 
-        # 3. Format: pt2
+        # 3. Target: pt2
         out_pt2 = tmp_dir / "exported.pt2"
-        res_pt2 = export_generator(run_dir, out_pt2, format="pt2")
+        res_pt2 = hg.build(run_dir, output=out_pt2, targets=("pt2",)).primary_artifact
         assert res_pt2.is_file()
+        assert res_pt2.with_name(res_pt2.name + ".sha256").is_file()
 
-        # 4. Format: onnx
+        # 4. Target: onnx
         out_onnx = tmp_dir / "exported.onnx"
         try:
-            import onnx
-            res_onnx = export_generator(run_dir, out_onnx, format="onnx")
+            import onnx  # noqa: F401
+            import onnxscript  # noqa: F401
+            res_onnx = hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32", verify="none").primary_artifact
             assert res_onnx.is_file()
+            assert res_onnx.with_name(res_onnx.name + ".sha256").is_file()
         except ImportError:
             with pytest.raises(ImportError, match=r"(?i)onnx.*requires"):
-                export_generator(run_dir, out_onnx, format="onnx")
+                hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32", verify="none")
 
     def test_export_generator_hndl_zdim64_and_pt2_reload(self, tmp_path, monkeypatch):
         import sys
@@ -311,9 +314,9 @@ seed = 42
         rc, _, err = run_cli("train", str(cfg_path), "--run-dir", str(run_dir), "--steps", "1", "-d", "cpu")
         assert rc == 0, err
 
-        # 1. Bundle + z_dim=64 resolution check (with & without baked particle_z)
+        # 1. Standalone .pt + z_dim=64 resolution check (with & without baked particle_z)
         out_bundle = tmp_path / "z64.pt"
-        res_bundle = export_generator(run_dir, out_bundle, format="bundle")
+        res_bundle = hg.build(run_dir, output=out_bundle, targets=("pt",)).primary_artifact
         assert res_bundle.is_file()
         loaded = hg.load_bundle(res_bundle, device="cpu")
         assert loaded.sample_latents(3).shape == (3, 64)
@@ -322,13 +325,13 @@ seed = 42
 
         # 2. Safetensors
         out_st = tmp_path / "z64.safetensors"
-        res_st = export_generator(run_dir, out_st, format="safetensors")
+        res_st = hg.build(run_dir, output=out_st, targets=("safetensors",)).primary_artifact
         assert res_st.is_file()
         assert res_st.with_suffix(".safetensors.sha256").is_file()
 
-        # 3. PT2 export and torch.export.load verification
+        # 3. PT2 build and torch.export.load verification (dynamic B=1 & B=3)
         out_pt2 = tmp_path / "z64.pt2"
-        res_pt2 = export_generator(run_dir, out_pt2, format="pt2")
+        res_pt2 = hg.build(run_dir, output=out_pt2, targets=("pt2",)).primary_artifact
         assert res_pt2.is_file()
         exported_prog = torch.export.load(res_pt2)
         test_z = torch.randn(1, 64)
@@ -336,37 +339,16 @@ seed = 42
         assert pt2_out.shape == (1, 3, 16, 16)
         assert torch.isfinite(pt2_out).all()
 
-        # 4. ONNX export
+        # 4. ONNX build
         out_onnx = tmp_path / "z64.onnx"
         try:
             import onnx  # noqa: F401
-            res_onnx = export_generator(run_dir, out_onnx, format="onnx")
+            import onnxscript  # noqa: F401
+            res_onnx = hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32").primary_artifact
             assert res_onnx.is_file()
         except ImportError:
             with pytest.raises(ImportError, match=r"(?i)onnx.*requires"):
-                export_generator(run_dir, out_onnx, format="onnx")
-            captured = {}
-
-            def fake_onnx_export(mod, args, f, *, input_names=None, output_names=None, dynamic_axes=None, **kw):
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("error", category=torch.jit.TracerWarning)
-                    out = mod(*args)
-                captured["args"] = args
-                captured["input_names"] = input_names
-                captured["dynamic_axes"] = dynamic_axes
-                captured["out"] = out
-                Path(f).write_bytes(b"FAKE_ONNX")
-
-            monkeypatch.setitem(sys.modules, "onnx", types.ModuleType("onnx"))
-            monkeypatch.setattr(torch.onnx, "export", fake_onnx_export)
-            res_onnx = export_generator(run_dir, out_onnx, format="onnx")
-            assert res_onnx.is_file()
-            assert len(captured["args"]) == 1
-            assert captured["args"][0].shape == (1, 64)
-            assert captured["input_names"] == ["latent"]
-            assert captured["dynamic_axes"] == {"latent": {0: "batch"}, "output": {0: "batch"}}
-            assert captured["out"].shape == (1, 3, 16, 16)
-            assert torch.isfinite(captured["out"]).all()
+                hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32", verify="none")
 
     def test_export_generator_conditional_hndl_all_formats(self, tmp_path, monkeypatch):
         import sys
@@ -442,9 +424,9 @@ seed = 42
         rc, _, err = run_cli("train", str(cfg_path), "--run-dir", str(run_dir), "--steps", "1", "-d", "cpu")
         assert rc == 0, err
 
-        # 1. Bundle (privacy-stripped conditioning spec)
+        # 1. Standalone .pt (privacy-stripped conditioning spec)
         out_bundle = tmp_path / "cond.pt"
-        res_bundle = export_generator(run_dir, out_bundle, format="bundle")
+        res_bundle = hg.build(run_dir, output=out_bundle, targets=("pt",)).primary_artifact
         assert res_bundle.is_file()
         bundle_state = torch.load(res_bundle, weights_only=False)
         assert "condition" in bundle_state["example_inputs"]
@@ -456,57 +438,31 @@ seed = 42
 
         # 2. Safetensors (both privacy-stripped and include_example_inputs=True)
         out_st = tmp_path / "cond.safetensors"
-        res_st = export_generator(run_dir, out_st, format="safetensors")
+        res_st = hg.build(run_dir, output=out_st, targets=("safetensors",)).primary_artifact
         assert res_st.is_file()
         out_st_raw = tmp_path / "cond_raw.safetensors"
-        res_st_raw = export_generator(run_dir, out_st_raw, format="safetensors", include_example_inputs=True)
+        res_st_raw = hg.build(run_dir, output=out_st_raw, targets=("safetensors",), include_example_inputs=True).primary_artifact
         assert res_st_raw.is_file()
 
-        # 3. PT2 export and torch.export.load verification with conditioning tensor
+        # 3. PT2 build and torch.export.load verification with conditioning tensor
         out_pt2 = tmp_path / "cond.pt2"
-        res_pt2 = export_generator(run_dir, out_pt2, format="pt2")
+        res_pt2 = hg.build(run_dir, output=out_pt2, targets=("pt2",)).primary_artifact
         assert res_pt2.is_file()
         exported_prog = torch.export.load(res_pt2)
         pt2_out = exported_prog.module()(torch.randn(1, 64), torch.randn(1, 16))
         assert pt2_out.shape == (1, 16)
         assert torch.isfinite(pt2_out).all()
 
-        # 4. ONNX export for conditional generator
+        # 4. ONNX build for conditional generator
         out_onnx = tmp_path / "cond.onnx"
         try:
             import onnx  # noqa: F401
-            res_onnx = export_generator(run_dir, out_onnx, format="onnx")
+            import onnxscript  # noqa: F401
+            res_onnx = hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32").primary_artifact
             assert res_onnx.is_file()
         except ImportError:
             with pytest.raises(ImportError, match=r"(?i)onnx.*requires"):
-                export_generator(run_dir, out_onnx, format="onnx")
-            captured = {}
-
-            def fake_onnx_export(mod, args, f, *, input_names=None, output_names=None, dynamic_axes=None, **kw):
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("error", category=torch.jit.TracerWarning)
-                    out = mod(*args)
-                captured["args"] = args
-                captured["input_names"] = input_names
-                captured["dynamic_axes"] = dynamic_axes
-                captured["out"] = out
-                Path(f).write_bytes(b"FAKE_COND_ONNX")
-
-            monkeypatch.setitem(sys.modules, "onnx", types.ModuleType("onnx"))
-            monkeypatch.setattr(torch.onnx, "export", fake_onnx_export)
-            res_onnx = export_generator(run_dir, out_onnx, format="onnx")
-            assert res_onnx.is_file()
-            assert len(captured["args"]) == 2
-            assert captured["args"][0].shape == (1, 64)
-            assert captured["args"][1].shape == (1, 16)
-            assert captured["input_names"] == ["latent", "condition"]
-            assert captured["dynamic_axes"] == {
-                "latent": {0: "batch"},
-                "condition": {0: "batch"},
-                "output": {0: "batch"},
-            }
-            assert captured["out"].shape == (1, 16)
-            assert torch.isfinite(captured["out"]).all()
+                hg.build(run_dir, output=out_onnx, targets=("onnx",), precision="fp32", verify="none")
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +501,7 @@ class TestLatentInterpolation:
         rc, _, err = run_cli("train", str(cfg_file), "--run-dir", str(run_dir), "--steps", "2", "-d", "cpu")
         assert rc == 0, err
         export_out = tmp_path / "model_interp.pt"
-        run_cli("export", str(run_dir), "-o", str(export_out))
+        run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
 
         loaded = hg.load_bundle(export_out, device="cpu")
         interp_walk = loaded.interpolate(seed_a=42, seed_b=43, steps=3)

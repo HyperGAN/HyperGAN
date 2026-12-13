@@ -26,7 +26,6 @@ import torch.nn as nn
 import hypergan.api as hg
 from hypergan.artifacts import (
     LoadedGenerator,
-    export_generator,
     interpolate,
     sample,
     _coerce_conditioning_input,
@@ -116,7 +115,7 @@ class TestAdversarialExportPrivacy:
         """Default export must never leak raw image tensors in example_inputs or last_batch."""
         run_dir, tmp_dir = trained_dcgan_fixture
         export_out = tmp_dir / "privacy_stripped_bundle.pt"
-        rc, _, err = run_cli("export", str(run_dir), "-o", str(export_out))
+        rc, _, err = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out))
         assert rc == 0, f"Export failed: {err}"
         assert export_out.is_file()
 
@@ -158,7 +157,7 @@ class TestAdversarialExportPrivacy:
         """Passing --include-example-inputs must explicitly retain the real conditioning tensors."""
         run_dir, tmp_dir = trained_dcgan_fixture
         export_out = tmp_dir / "unstripped_bundle.pt"
-        rc, _, err = run_cli("export", str(run_dir), "-o", str(export_out), "--include-example-inputs")
+        rc, _, err = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_out), "--include-example-inputs")
         assert rc == 0, f"Export with --include-example-inputs failed: {err}"
         assert export_out.is_file()
 
@@ -503,7 +502,7 @@ class TestAdversarialBatchPngSamplingCli:
         """hypergan sample --output-dir <nonexistent_dir> must create the dir and write valid PNGs."""
         run_dir, tmp_dir = trained_dcgan_fixture
         export_pt = tmp_dir / "model_batch.pt"
-        rc_e, _, err_e = run_cli("export", str(run_dir), "-o", str(export_pt))
+        rc_e, _, err_e = run_cli("build", str(run_dir), "-t", "pt", "-o", str(export_pt))
         assert rc_e == 0, f"Export failed: {err_e}"
 
         target_out_dir = tmp_dir / "batch_png_output_nonexistent_sub" / "nested"

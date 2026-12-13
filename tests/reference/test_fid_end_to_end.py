@@ -208,7 +208,7 @@ def snapshot(tmp_path, config):
     trainer = ReferenceTrainer(resolve_config(config))
     trainer.artifact_identity = {'run_id': 'fixture', 'attempt_id': 'attempt'}
     path = tmp_path / 'snapshot.pt'
-    torch.save(bundle_state(trainer, {'real': torch.zeros(2, 2)}), path)
+    torch.save(bundle_state(trainer, {'real': torch.zeros(2, 2)}, include_evaluation_components=True), path)
     return trainer, path
 
 

@@ -22,8 +22,8 @@ def test_sampler_recovers_metadata_and_prefers_newer_checkpoint(tmp_path):
 
     run = tmp_path / "run"
     hg.train(hg.packaged("gaussian-grid"), run, steps=2, devices="cpu", checkpoint_every=1, previews=0)
-    old_export = hg.export(run, checkpoint=1, output=run / "bundles" / "step1" / "model.pt")
-    hg.export(run, checkpoint=1)
+    old_export = hg.build(run, targets=("pt",), checkpoint=1, output=run / "bundles" / "step1" / "model.pt").primary_artifact
+    hg.build(run, targets=("pt",), checkpoint=1)
     selected = find_latest_bundle_or_checkpoint(run)
     assert selected == hg.resolve_checkpoint(run, 2)
     for path, step in [(selected, 2), (selected / "state.pt", 2), (old_export, 1)]:

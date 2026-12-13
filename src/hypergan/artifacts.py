@@ -13,6 +13,7 @@ import torch
 
 from .build.spec import prune_export_config, redact_example_input as _redact_example_input
 from .config import config_values, resolve_inference_config, sampling_bindings, evaluation_bindings
+from .model_description import redact
 from .recipes import ComponentGraph, generation_output, generation_particle_ids, make_prior
 from .run_state import sync_directory
 
@@ -81,7 +82,8 @@ def bundle_state(trainer, batch, include_example_inputs: bool = False, *, includ
         example_inputs = raw_inputs
     raw_cfg = config_values(trainer.config)
     bundle_cfg = raw_cfg if include_evaluation_components else prune_export_config(raw_cfg, keep_components=specs.keys())
-    state = {"schema_version": 1, "kind": "ema-inference", "resume_supported": False, "step": trainer.step, "config": bundle_cfg, "components": specs, "model_states": {name: model.state_dict() for name, model in models.items()}, "prior": trainer.ema_prior.state_dict(), "example_inputs": example_inputs}
+    bundle_components = specs if include_evaluation_components else redact(specs)
+    state = {"schema_version": 1, "kind": "ema-inference", "resume_supported": False, "step": trainer.step, "config": bundle_cfg, "components": bundle_components, "model_states": {name: model.state_dict() for name, model in models.items()}, "prior": trainer.ema_prior.state_dict(), "example_inputs": example_inputs}
     state["identity"] = getattr(trainer, "artifact_identity", {})
     # state_dict deliberately omits nonpersistent buffers; custom inference
     # modules can still use these values in their forward pass.

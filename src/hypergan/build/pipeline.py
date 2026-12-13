@@ -368,9 +368,13 @@ def build(
 
     kept_components = bundle["components"].keys() if isinstance(bundle.get("components"), Mapping) else None
     pruned_config = prune_export_config(bundle.get("config") or orig_cfg, keep_components=kept_components)
-    # Ensure exported bundle always carries the pruned/redacted config.
+    # Ensure exported bundle always carries the pruned/redacted config and redacted components.
+    from ..model_description import redact
+
     clean_bundle = dict(bundle)
     clean_bundle["config"] = pruned_config
+    if isinstance(clean_bundle.get("components"), Mapping):
+        clean_bundle["components"] = redact(clean_bundle["components"])
     step = int(clean_bundle.get("step", 0))
     model_name = str(pruned_config.get("name") or orig_cfg.get("name") or slug)
 
@@ -1014,12 +1018,7 @@ def build(
             "fp32_islands": list(prec_report.fp32_islands),
             "overflow_protected": list(prec_report.overflow_protected),
         }
-        # Normalize verification smoke_grid_path to final dest_dir before serializing manifest.
-        if ver_report is not None and ver_report.smoke_grid_path is not None and ver_report.smoke_grid_path.is_relative_to(staging):
-            rel_grid = ver_report.smoke_grid_path.relative_to(staging)
-            ver_report = VerificationReport(**{**dict(ver_report), "smoke_grid_path": dest_dir / rel_grid})
-
-        _, _, all_files = finalize_artifact_directory(
+        _, _, all_files, ver_report = finalize_artifact_directory(
             staging,
             name=model_name,
             step=step,
@@ -1041,8 +1040,6 @@ def build(
 
         # Final size budget check over the complete packaged directory.
         total_dir_bytes = sum(int(entry["bytes"]) for entry in all_files.values())
-        if ver_report is not None:
-            ver_report = VerificationReport(**{**dict(ver_report), "total_size_bytes": total_dir_bytes})
         if eff_budgets.get("max_size_mb") is not None:
             if total_dir_bytes > float(eff_budgets["max_size_mb"]) * 1024.0 * 1024.0:
                 raise RuntimeError(

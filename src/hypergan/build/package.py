@@ -263,7 +263,7 @@ def finalize_artifact_directory(
     verification: VerificationReport | None,
     model_summary: Mapping[str, Any],
     versions: Mapping[str, str | None],
-) -> tuple[Path, Path, dict[str, dict[str, Any]]]:
+) -> tuple[Path, Path, dict[str, dict[str, Any]], VerificationReport | None]:
     """Write ``schema.json``, ``README.md``, ``manifest.json``, and ``SHA256SUMS`` into ``staging_dir``."""
     atomic_write_json(staging_dir / "schema.json", dict(schema))
 
@@ -282,6 +282,23 @@ def finalize_artifact_directory(
         model_summary=model_summary,
     )
     atomic_write_text(staging_dir / "README.md", readme_text)
+
+    # Converge verification.total_size_bytes to the finalized payload size and persist
+    # verification/report.json before snapshotting payload_files so report.json, manifest.json,
+    # and BuildResult.verification agree identically.
+    final_verification = verification
+    if final_verification is not None:
+        report_file = staging_dir / "verification" / "report.json"
+        for _ in range(3):
+            payload_files = inventory_directory(staging_dir, exclude={"manifest.json", "SHA256SUMS"})
+            payload_bytes = sum(int(entry["bytes"]) for entry in payload_files.values())
+            if final_verification.total_size_bytes == payload_bytes and report_file.is_file():
+                break
+            final_verification = VerificationReport(
+                **{**dict(final_verification), "total_size_bytes": payload_bytes}
+            )
+            if report_file.parent.is_dir():
+                atomic_write_json(report_file, final_verification.to_dict())
 
     # Inventory all payload files before writing manifest.json so manifest.json records exact digests.
     payload_files = inventory_directory(staging_dir, exclude={"manifest.json", "SHA256SUMS"})
@@ -303,7 +320,7 @@ def finalize_artifact_directory(
         "model_summary": dict(model_summary),
         "prior": dict(prior_info),
         "conditioner": dict(conditioner_info),
-        "verification": verification.to_dict() if verification is not None else None,
+        "verification": final_verification.to_dict() if final_verification is not None else None,
         "config": dict(pruned_config),
         "files": payload_files,
     }
@@ -312,7 +329,7 @@ def finalize_artifact_directory(
     # Full inventory including manifest.json for SHA256SUMS.
     all_files = inventory_directory(staging_dir, exclude={"SHA256SUMS"})
     sums_path = write_sha256sums(staging_dir, all_files)
-    return manifest_path, sums_path, all_files
+    return manifest_path, sums_path, all_files, final_verification
 
 
 def commit_staging_dir(staging_dir: Path, output_dir: Path, *, force: bool = False) -> Path:

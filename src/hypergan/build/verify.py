@@ -300,12 +300,17 @@ def verify_onnx_build(
                 if not np.issubdtype(grid_out.dtype, np.floating) or np.isfinite(grid_out).all():
                     grid_arr = grid_out
             verification_dir.mkdir(parents=True, exist_ok=True)
-            smoke_grid_path = _save_smoke_grid(
+            saved_grid = _save_smoke_grid(
                 grid_arr,
                 verification_dir / "smoke_grid.png",
                 output_adapter=output_adapter,
                 layout=layout,
                 metadata={"schema_version": 1, "kind": "build-smoke-grid", "precision": precision},
+            )
+            smoke_grid_path = (
+                Path(f"{verification_dir.name}/{saved_grid.name}")
+                if saved_grid is not None
+                else None
             )
 
         if mode == "full":
@@ -356,10 +361,22 @@ def verify_onnx_build(
     bmap = dict(budgets or {})
     if mode == "full" and smoke_ok:
         if precision == "fp32":
-            max_allowed = bmap.get("max_abs_err")
-            limit = float(max_allowed) if max_allowed is not None else DEFAULT_FP32_MAX_ABS_ERR
-            if max_abs_err > limit:
-                failures.append(f"FP32 parity failed: max_abs_err={max_abs_err:.3e} > {limit:.3e}")
+            if output_adapter == "rgba_u8":
+                max_allowed = bmap.get("max_abs_err")
+                limit = float(max_allowed) if max_allowed is not None else 1.0
+                if max_abs_err > limit:
+                    failures.append(f"FP32 uint8 parity failed: max_abs_err={max_abs_err:.3e} > {limit:.3e}")
+                min_psnr = float(bmap["min_psnr"]) if bmap.get("min_psnr") is not None else 55.0
+                min_ssim = float(bmap["min_ssim"]) if bmap.get("min_ssim") is not None else 0.995
+                if psnr_db is not None and psnr_db < min_psnr:
+                    failures.append(f"FP32 uint8 parity failed: PSNR={psnr_db:.2f} dB < {min_psnr:.2f} dB")
+                if ssim is not None and ssim < min_ssim:
+                    failures.append(f"FP32 uint8 parity failed: SSIM={ssim:.5f} < {min_ssim:.5f}")
+            else:
+                max_allowed = bmap.get("max_abs_err")
+                limit = float(max_allowed) if max_allowed is not None else DEFAULT_FP32_MAX_ABS_ERR
+                if max_abs_err > limit:
+                    failures.append(f"FP32 parity failed: max_abs_err={max_abs_err:.3e} > {limit:.3e}")
         else:
             min_psnr = float(bmap["min_psnr"]) if bmap.get("min_psnr") is not None else DEFAULT_FP16_MIN_PSNR
             min_ssim = float(bmap["min_ssim"]) if bmap.get("min_ssim") is not None else DEFAULT_FP16_MIN_SSIM

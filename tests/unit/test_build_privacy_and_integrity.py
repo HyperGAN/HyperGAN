@@ -224,6 +224,7 @@ def test_pruned_config_and_atomic_sha256_sidecars_across_all_formats(tmp_path):
     assert "metrics" not in pt_state["config"]
     assert "data" not in pt_state["config"]
     assert secret_marker not in json.dumps(pt_state["config"])
+    assert secret_marker not in json.dumps(pt_state["components"])
     # Reload via load_bundle, load_inference, and sample cleanly on pruned config!
     loaded = hg.load_bundle(res_pt, device="cpu")
     assert loaded.sample(count=2, seed=1, conditioning={"condition": torch.zeros(2, 2)}).shape == (2, 2)
@@ -300,3 +301,90 @@ def test_pruned_config_and_atomic_sha256_sidecars_across_all_formats(tmp_path):
     os.link(pt_out, hard_pt)
     with pytest.raises(ValueError, match="training checkpoint"):
         hg.build(run_dir, output=hard_pt, targets=("pt",))
+
+
+def test_4d_image_bundle_privacy_relative_smoke_grid_and_consistent_total_size(tmp_path):
+    """4D image builds emit relative smoke_grid_path, consistent total_size_bytes, and zero host paths."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("onnxruntime")
+    from PIL import Image
+
+    secret_dir = tmp_path / "secret_img_host" / "dataset"
+    secret_dir.mkdir(parents=True)
+    for i in range(4):
+        Image.new("RGB", (8, 8), (30 + i * 50, 90, 200 - i * 40)).save(secret_dir / f"im_{i}.png")
+
+    cfg = resolve_config({
+        "name": "img-privacy-4d",
+        "training": {"steps": 1, "batch_size": 2, "device": "cpu", "seed": 9},
+        "prior": {"kind": "particles", "args": {"num_particles": 16, "z_dim": 8}},
+        "data": {"factory": "image_folder", "args": {"root": str(secret_dir), "height": 8, "width": 8}},
+        "components": {
+            "generator": {
+                "factory": "hndl",
+                "args": {
+                    "source": (
+                        f"h = linear(x, 192, name='g_rgb')\n"
+                        f"h = reshape(h, 3, 8, 8)\n"
+                        f"out = tanh(h)\n"
+                        f'# trained on "{secret_dir.as_posix()}"'
+                    ),
+                    "input_shape": ["B", 8],
+                    "output_shape": ["B", 3, 8, 8],
+                },
+                "inputs": {"x": "latent"},
+            },
+            "discriminator": {
+                "factory": "hndl",
+                "args": {"source": "flatten()\nlinear(1)", "input_shape": ["B", 3, 8, 8], "output_shape": ["B", 1]},
+                "inputs": {"x": "candidate"},
+            },
+        },
+    })
+    run_dir = tmp_path / "run_4d_priv"
+    hg.train(cfg, run_dir, steps=1, devices="cpu", checkpoint_every=1, previews=0)
+
+    bundle_dir = tmp_path / "dist_4d_priv"
+    res = hg.build(run_dir, output=bundle_dir, targets=("bundle", "pt"), precision="fp32")
+    assert res.verification is not None and res.verification.passed
+
+    report_path = bundle_dir / "verification" / "report.json"
+    manifest_path = bundle_dir / "manifest.json"
+    report_data = json.loads(report_path.read_text(encoding="utf-8"))
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Relative POSIX smoke_grid_path everywhere (zero absolute host or .staging- paths)
+    assert (bundle_dir / "verification" / "smoke_grid.png").is_file()
+    assert report_data["smoke_grid_path"] == "verification/smoke_grid.png"
+    assert manifest_data["verification"]["smoke_grid_path"] == "verification/smoke_grid.png"
+    assert res.verification.smoke_grid_path == Path("verification/smoke_grid.png")
+
+    # total_size_bytes matches identically across report.json, manifest.json, and BuildResult
+    assert report_data["total_size_bytes"] > 0
+    assert report_data["total_size_bytes"] == manifest_data["verification"]["total_size_bytes"]
+    assert report_data["total_size_bytes"] == res.verification.total_size_bytes
+
+    # Zero host/tmp/staging paths anywhere across all text/JSON artifacts and model.pt
+    forbidden = (str(tmp_path), "secret_img_host", ".staging-")
+    for rel in (
+        "manifest.json",
+        "schema.json",
+        "README.md",
+        "verification/report.json",
+        "conditioner/spec.json",
+    ):
+        text = (bundle_dir / rel).read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"Leaked {token!r} in {rel}"
+
+    pt_state = torch.load(bundle_dir / "models" / "model.pt", map_location="cpu", weights_only=True)
+    assert "secret_img_host" not in json.dumps(pt_state["config"])
+    assert "secret_img_host" not in json.dumps(pt_state["components"])
+
+    # SHA256SUMS matches finalized verification/report.json and every other file
+    for line in (bundle_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        digest, rel = line.split("  ", 1)
+        assert hashlib.sha256((bundle_dir / rel).read_bytes()).hexdigest() == digest

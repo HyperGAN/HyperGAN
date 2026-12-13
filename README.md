@@ -32,7 +32,7 @@ HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML
 | **v12 Whitepaper Benchmarks** | Pure-HNDL `unified_v12` vs `Adam + R1` matrix across 11 EMA bundles (`InceptionSuite` + `DINOv2Suite`, 50k samples): `0` NaNs / `0` collapses with zero overrides, beats `Adam + R1` on unnormalized 13.5M scratch ResNet-GAN (**FID `150.63`** vs `314.03`), plus full diagnostic audit | [Benchmark & diagnostic report](https://github.com/HyperGAN/HyperGAN/blob/master/docs/benchmarks.md) |
 | **CIFAR-10 32×32 Benchmarks** | `cifar10-tiny-transformer`: **FID-50k `14.56`** @ 15k steps (BISPF) · **`15.16`** @ 12.5k steps (EMPF, `3.32 steps/s`) on 2× RTX A6000, global batch 256 | [CIFAR recipes & results](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cifar-recipe.md) |
 | **Multi-GPU NCCL Scaling** | **2.20×** single-GPU throughput (`1,517.19 img/s`, 110.2% efficiency) on 2× RTX A6000 at global batch 256 (`0.79×` at batch 64) | [Scaling measurements](https://github.com/HyperGAN/HyperGAN/blob/master/docs/scaling-benchmark.md) |
-| **4 Standalone Export Formats** | Privacy-clean EMA generator exports to Python `bundle` (`.pt`), PyTorch `pt2`, `onnx`, and `safetensors` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
+| **Verified Edge-Compute Builds** | Privacy-clean EMA generator builds (`hypergan build`) to canonical `hypergan-artifact/1` bundles (`bundle`), Opset-20 `onnx` (FP32/FP16), PyTorch `pt2`, `safetensors`, and standalone `pt` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
 
 ---
 

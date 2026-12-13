@@ -715,7 +715,20 @@ def _sanitize_and_normalize_onnx(
     model = onnx.load(str(staged_onnx), load_external_data=False)
     model.doc_string = ""
     del model.metadata_props[:]
-    _strip_onnx_graph_metadata(model.graph, old_name, desired_data_name if staged_data is not None else None)
+    target_data_name = desired_data_name if staged_data is not None else None
+    _strip_onnx_graph_metadata(model.graph, old_name, target_data_name)
+    for fn in getattr(model, "functions", ()):
+        fn.doc_string = ""
+        if hasattr(fn, "metadata_props"):
+            del fn.metadata_props[:]
+        for node in getattr(fn, "node", ()):
+            node.doc_string = ""
+            del node.metadata_props[:]
+            for attr in node.attribute:
+                if attr.HasField("g"):
+                    _strip_onnx_graph_metadata(attr.g, old_name, target_data_name)
+                for subgraph in attr.graphs:
+                    _strip_onnx_graph_metadata(subgraph, old_name, target_data_name)
 
     out_data = staged_data
     if staged_data is not None and staged_data.name != desired_data_name:

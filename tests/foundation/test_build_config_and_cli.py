@@ -346,3 +346,21 @@ def test_export_directory_destination_protections(tmp_path):
     os.link(victim, linked_dir / "victim.bin")
     with pytest.raises(ValueError, match="hardlinked"):
         export_directory_destination(linked_dir, force=True)
+
+
+def test_prune_export_config_follows_transitive_reuse_chains():
+    from hypergan.build.spec import prune_export_config
+
+    cfg = {
+        "name": "reuse-chain",
+        "components": {
+            "base": {"factory": "linear", "args": {"in_features": 4, "out_features": 4}, "inputs": {"x": "latent"}},
+            "mid": {"reuse": "base", "inputs": {"x": "latent"}},
+            "generator": {"reuse": "mid", "inputs": {"x": "latent"}},
+            "discriminator": {"factory": "linear", "args": {"in_features": 4, "out_features": 1}, "inputs": {"x": "candidate"}},
+        },
+        "sampling": {"generated": "components.generator"},
+    }
+    pruned = prune_export_config(cfg)
+    assert set(pruned["components"]) == {"base", "mid", "generator"}
+    assert "discriminator" not in pruned["components"]

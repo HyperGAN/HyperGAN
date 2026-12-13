@@ -168,6 +168,36 @@ def test_colorization_fp16_preserves_bt601_luminance_lock_and_halves_size(tmp_pa
     size16 = (dist_fp16 / "models" / "generator.onnx").stat().st_size
     assert size16 < size32 * 0.70, f"Expected FP16 ONNX ({size16}) to be much smaller than FP32 ({size32})"
 
+    # --include-preprocessor --precision fp16 keeps parameter-free luma in FP32 so BT.601 lock holds
+    dist_fp16_prep = tmp_path / "dist_col_fp16_prep"
+    res16_prep = hg.build(
+        run_dir,
+        output=dist_fp16_prep,
+        targets=("bundle",),
+        precision="fp16",
+        keep_sensitive_fp32=True,
+        include_preprocessor=True,
+    )
+    assert res16_prep.verification is not None and res16_prep.verification.passed
+    prep_luma_inv = res16_prep.verification.domain_invariants["bt601_luminance_lock"]
+    assert prep_luma_inv["passed"] is True
+    assert prep_luma_inv["max_abs_err"] <= 1e-4
+
+    # --precision fp32 --output-adapter rgba_u8 --layout nhwc tolerates 1-LSB uint8 tie rounding
+    dist_u8 = tmp_path / "dist_col_fp32_rgba_u8"
+    res_u8 = hg.build(
+        run_dir,
+        output=dist_u8,
+        targets=("bundle",),
+        precision="fp32",
+        output_adapter="rgba_u8",
+        layout="nhwc",
+    )
+    assert res_u8.verification is not None and res_u8.verification.passed
+    assert res_u8.verification.max_abs_err is not None and res_u8.verification.max_abs_err <= 1.0
+    assert res_u8.verification.psnr_db is not None and res_u8.verification.psnr_db >= 55.0
+    assert res_u8.verification.ssim is not None and res_u8.verification.ssim >= 0.999
+
 
 def test_output_adapters_layouts_budgets_direct_pt_and_cli_json(tmp_path, capsys):
     from PIL import Image

@@ -393,6 +393,10 @@ def apply_precision_lowering(
         for comp_name in list(components.keys()):
             comp = components[comp_name]
             comp_prefix = f"components.{comp_name}"
+            if keep_sensitive_fp32 and comp_name != "generator" and sum(p.numel() for p in comp.parameters()) == 0:
+                components[comp_name] = _DtypeBridge(comp, torch.float32)
+                recorded_islands.append(comp_prefix)
+                continue
             meta = getattr(comp, "export_metadata", None)
             if isinstance(meta, Mapping) and isinstance(getattr(comp, "nodes", None), nn.ModuleDict):
                 fp32_rel_paths, ov_prot = (

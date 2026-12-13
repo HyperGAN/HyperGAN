@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from ..colorspace import LUMA_FORMULA
+from ..model_description import redact_text
 from .package import atomic_write_bytes, atomic_write_json, sha256_file
 from .spec import CONDITIONER_MODES
 
@@ -120,7 +121,7 @@ def _resolve_train_mean(
                 mean_vec = _compute_train_text_mean(root_path, image_size=image_size)
                 return mean_vec.detach().to(device="cpu", dtype=torch.float32).reshape(1, -1), None
             except Exception as exc:
-                return None, f"Failed to compute SigLIP2 train_mean from dataset cache: {exc}"
+                return None, f"Failed to compute SigLIP2 train_mean from dataset cache: {redact_text(str(exc))}"
 
     return None, (
         "Model uses center_text=true but the SigLIP2 dataset cache is unavailable on this host; "

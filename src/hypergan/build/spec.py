@@ -187,7 +187,10 @@ class VerificationReport(dict):
         raise AttributeError(f"'VerificationReport' object has no attribute {name!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return _json_safe(dict(self))
+        out = _json_safe(dict(self))
+        if isinstance(self.smoke_grid_path, Path):
+            out["smoke_grid_path"] = self.smoke_grid_path.as_posix()
+        return out
 
 
 @dataclass
@@ -600,7 +603,7 @@ def prune_export_config(
             if not isinstance(spec, Mapping):
                 return
             if isinstance(spec.get("reuse"), str):
-                needed.add(spec["reuse"])
+                _include(spec["reuse"])
             inputs = spec.get("inputs")
             if isinstance(inputs, Mapping):
                 for path in inputs.values():

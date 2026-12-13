@@ -14,6 +14,7 @@ ARTIFACT_FORMAT = "hypergan-artifact/1"
 ARTIFACT_SCHEMA_VERSION = 1
 
 CORE_TARGETS = ("bundle", "onnx", "safetensors", "pt", "pt2")
+LAYER_TARGETS = ("web", "unity", "unreal", "godot")
 SINGLE_FILE_TARGETS = ("onnx", "safetensors", "pt", "pt2")
 PHASE2_UNSUPPORTED_TARGETS = (
     "ios",
@@ -687,6 +688,7 @@ __all__ = [
     "DEFAULT_MAX_LUMA_ERR",
     "DEFAULT_OPSET",
     "FP16_ACTIVATION_OVERFLOW_THRESHOLD",
+    "LAYER_TARGETS",
     "LAYOUTS",
     "MAX_OPSET",
     "MIN_OPSET",

@@ -90,6 +90,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "hypergan" = ["py.typed", "networks/*.hndl", "models/*.toml", "_build_provenance.json", "web_assets/*.html", "web_assets/*.css", "web_assets/*.js", "web_assets/*.txt", "web_assets/*.json", "web_assets/*.png", "web_assets/*.svg", "web_assets/*.woff2"]
+"hypergan.build_templates" = ["web/*", "unity/*", "unreal/*", "godot/*", "godot/shaders/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

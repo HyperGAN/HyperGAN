@@ -32,7 +32,7 @@ HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML
 | **v12 Whitepaper Benchmarks** | Pure-HNDL `unified_v12` vs `Adam + R1` matrix across 11 EMA bundles (`InceptionSuite` + `DINOv2Suite`, 50k samples): `0` NaNs / `0` collapses with zero overrides, beats `Adam + R1` on unnormalized 13.5M scratch ResNet-GAN (**FID `150.63`** vs `314.03`), plus full diagnostic audit | [Benchmark & diagnostic report](https://github.com/HyperGAN/HyperGAN/blob/master/docs/benchmarks.md) |
 | **CIFAR-10 32×32 Benchmarks** | `cifar10-tiny-transformer`: **FID-50k `14.56`** @ 15k steps (BISPF) · **`15.16`** @ 12.5k steps (EMPF, `3.32 steps/s`) on 2× RTX A6000, global batch 256 | [CIFAR recipes & results](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cifar-recipe.md) |
 | **Multi-GPU NCCL Scaling** | **2.20×** single-GPU throughput (`1,517.19 img/s`, 110.2% efficiency) on 2× RTX A6000 at global batch 256 (`0.79×` at batch 64) | [Scaling measurements](https://github.com/HyperGAN/HyperGAN/blob/master/docs/scaling-benchmark.md) |
-| **Verified Edge-Compute Builds** | Privacy-clean EMA generator builds (`hypergan build`) to canonical `hypergan-artifact/1` bundles (`bundle`), Opset-20 `onnx` (FP32/FP16), PyTorch `pt2`, `safetensors`, and standalone `pt` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
+| **Verified Edge-Compute Builds** | Privacy-clean EMA generator builds (`hypergan build`) to canonical `hypergan-artifact/1` bundles (`bundle`), offline WebGPU/WASM apps + `hypergan-web.mjs` SDK (`web`), game-engine kits (`unity`, `unreal`, `godot`), Opset-20 `onnx` (FP32/FP16), PyTorch `pt2`, `safetensors`, and standalone `pt` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
 
 ---
 
@@ -183,12 +183,13 @@ hypergan sample logos-colorization-128 --input docs/assets/hg-bw-128.png --count
 hypergan eval baseline-dcgan32
 hypergan evaluate baseline-dcgan32 --metric sample_diversity
 
-# Build a verified edge-compute artifact bundle (dist/baseline-dcgan32/) or standalone EMA .pt
+# Build a verified edge-compute artifact bundle, browser WebGPU/WASM + game kits, or standalone EMA .pt
 hypergan build baseline-dcgan32 --checkpoint latest
+hypergan build baseline-dcgan32 -t bundle,web,unity,unreal,godot --checkpoint latest
 hypergan build baseline-dcgan32 -t pt --checkpoint latest -o exported_model.pt
 ```
 
-For HNDL `.pt` bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide covers `hypergan-artifact/1` edge bundles (`bundle`), Opset-20 ONNX Runtime (`onnx`), PyTorch `pt2`, SafeTensors (`safetensors`), and standalone Python `.pt` bundles (`pt`). [Build & serve a generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
+For HNDL `.pt` bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide covers `hypergan-artifact/1` edge bundles (`bundle`), offline WebGPU/WASM apps & `hypergan-web.mjs` SDK (`web`), thin game-engine kits (`unity`, `unreal`, `godot`), Opset-20 ONNX Runtime (`onnx`), PyTorch `pt2`, SafeTensors (`safetensors`), and standalone Python `.pt` bundles (`pt`). [Build & serve a generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
 
 ### Comparing Runs & Multi-GPU Job Queue
 

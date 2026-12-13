@@ -524,7 +524,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
             "fields": {
                 "default_targets": {
                     "type": "array",
-                    "description": "Default build target list when `-t/--target` is not passed on the CLI.",
+                    "description": "Default build target list when `-t/--target` is not passed on the CLI (`bundle`, `onnx`, `safetensors`, `pt`, `pt2`, `web`, `unity`, `unreal`, `godot`).",
                     "default": ["bundle"],
                 },
                 "precision": {
@@ -545,7 +545,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "batch": {
                     "type": "string",
-                    "description": "Batch dimension contract (`auto`, `dynamic`, or `static:1`).",
+                    "description": "Batch dimension contract (`auto`, `dynamic`, or `static:1`; `auto` picks `static:1` for `web`/`unity`/`unreal`/`godot` and `dynamic` otherwise).",
                     "choices": ["auto", "dynamic", "static:1"],
                     "default": "auto",
                 },

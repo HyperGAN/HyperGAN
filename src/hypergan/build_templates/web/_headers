@@ -1,0 +1,16 @@
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: {{CSP_POLICY}}
+
+/models/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/prior/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/targets/web/assets/*
+  Cache-Control: public, max-age=31536000, immutable

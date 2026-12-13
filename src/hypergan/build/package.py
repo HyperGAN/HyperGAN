@@ -38,6 +38,7 @@ _CONTENT_TYPES: dict[str, str] = {
     ".h": "text/plain",
     ".cpp": "text/plain",
     ".cfg": "text/plain",
+    ".snippet": "text/plain",
     ".woff2": "font/woff2",
     ".onnx": "application/octet-stream",
     ".onnx_data": "application/octet-stream",
@@ -212,6 +213,21 @@ def render_model_card(
     prior_mode = prior_info.get("mode", "none")
     cond_kind = conditioner_info.get("kind", "none")
 
+    kit_lines: list[str] = []
+    for kit_name, kit_desc in (
+        ("web", "Offline WebGPU/WASM static app & `hypergan-web.mjs` SDK (`targets/web/`)"),
+        ("unity", "Unity Inference Engine (`>= 2.6.0`) C# & HLSL compute kit (`targets/unity/`)"),
+        ("unreal", "Unreal Engine 5.5–5.8 NNE (`NNERuntimeORT` / `NNERuntimeTRT`) C++ kit (`targets/unreal/`)"),
+        ("godot", "Godot 4 GDScript/RenderingDevice + C# ONNX Runtime plugin kit (`targets/godot/`)"),
+    ):
+        if kit_name in targets:
+            kit_lines.append(f"- **`{kit_name}`**: {kit_desc}")
+    kits_section = (
+        "\n\n## Emitted Target Kits\n\n" + "\n".join(kit_lines)
+        if kit_lines
+        else ""
+    )
+
     return (
         f"# {name}\n\n"
         f"Portable edge-compute artifact built with `hypergan build` (`{ARTIFACT_FORMAT}`).\n\n"
@@ -228,7 +244,8 @@ def render_model_card(
         f"{output_rows}\n\n"
         "## Prior & Conditioner\n\n"
         f"- **Prior**: kind=`{prior_kind}`, mode=`{prior_mode}`, z_dim=`{prior_info.get('z_dim')}`\n"
-        f"- **Conditioner**: kind=`{cond_kind}` (see `conditioner/spec.json`)\n\n"
+        f"- **Conditioner**: kind=`{cond_kind}` (see `conditioner/spec.json`)"
+        f"{kits_section}\n\n"
         "## Verification\n\n"
         + "\n".join(ver_lines)
         + "\n\n## Integrity Check\n\n"

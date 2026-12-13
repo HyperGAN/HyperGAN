@@ -1,0 +1,17 @@
+{
+  "name": "com.hypergan.generated.{{PACKAGE_SLUG}}",
+  "version": "1.0.0",
+  "displayName": "HyperGAN — {{MODEL_NAME_JSON}}",
+  "description": "Generated Unity Inference Engine (>= 2.6.0) runtime kit for {{MODEL_NAME_JSON}} (hypergan-artifact/1, Opset {{OPSET}}, {{PRECISION}}, {{BATCH}}).",
+  "unity": "6000.0",
+  "dependencies": {
+    "com.unity.ai.inference": "2.6.0"
+  },
+  "keywords": [
+    "hypergan",
+    "onnx",
+    "inference-engine",
+    "generative",
+    "webgpu"
+  ]
+}

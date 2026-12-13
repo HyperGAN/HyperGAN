@@ -12,6 +12,7 @@ import hypergan as hg
 from hypergan.build.spec import (
     ARTIFACT_FORMAT,
     CORE_TARGETS,
+    LAYER_TARGETS,
     BuildResult,
     BuildTargetResult,
     TargetPlugin,
@@ -87,6 +88,7 @@ def test_export_hard_removed_from_api_and_cli():
         "--moe-lowering", "dense",
         "--window-2d-mode", "unfold",
         "--external-data-threshold-mb", "256",
+        "--ort-web-dir", "vendor/ort",
         "--force",
         "--json",
     ])
@@ -95,6 +97,7 @@ def test_export_hard_removed_from_api_and_cli():
     assert ns.keep_sensitive_fp32 is False
     assert ns.unroll_loops is False
     assert ns.window_2d_mode == "unfold"
+    assert ns.ort_web_dir == Path("vendor/ort")
     assert ns.force is True
     assert ns.json is True
 
@@ -170,12 +173,18 @@ def test_build_config_validation_rejects_bad_values():
 
 def test_target_registry_normalization_and_extensibility():
     assert set(CORE_TARGETS) <= set(list_targets())
+    assert set(LAYER_TARGETS) <= set(list_targets())
     assert normalize_targets(None) == ("bundle",)
     assert normalize_targets("bundle,onnx,pt,onnx") == ("bundle", "onnx", "pt")
     assert normalize_targets(["bundle,pt2", "safetensors"]) == ("bundle", "pt2", "safetensors")
+    assert normalize_targets("bundle,web,unity,unreal,godot") == ("bundle", "web", "unity", "unreal", "godot")
     assert resolve_precision_for_targets("auto", ("bundle",)) == "fp16"
     assert resolve_precision_for_targets("auto", ("pt", "safetensors")) == "fp32"
     assert resolve_batch_for_targets("auto", ("onnx",)) == "dynamic"
+    for edge_target in ("web", "unity", "unreal", "godot"):
+        assert resolve_batch_for_targets("auto", (edge_target,)) == "static:1"
+        assert resolve_batch_for_targets("auto", ("bundle", edge_target)) == "static:1"
+        assert resolve_precision_for_targets("auto", (edge_target,)) == "fp16"
 
     for p2 in ("ios", "coreml", "android", "litert", "executorch", "pt2-aot"):
         with pytest.raises(ValueError, match="Phase 1"):
@@ -364,3 +373,21 @@ def test_prune_export_config_follows_transitive_reuse_chains():
     pruned = prune_export_config(cfg)
     assert set(pruned["components"]) == {"base", "mid", "generator"}
     assert "discriminator" not in pruned["components"]
+
+
+def test_web_csp_origin_validation_blocks_injection():
+    from hypergan.build.targets.web import _build_csp
+
+    ok = _build_csp("https://encoder.example.com:8443/v1/siglip2")
+    assert "connect-src 'self' https://encoder.example.com:8443;" in ok
+    assert "connect-src 'self';" in _build_csp(None)
+
+    for malicious in (
+        "https://evil.com;script-src 'unsafe-inline'/api",
+        'https://evil.com"inject/api',
+        "https://evil.com\r\nX-Injected: 1",
+        "https://user:pass@evil.com/api",
+        "javascript:alert(1)",
+    ):
+        with pytest.raises(ValueError):
+            _build_csp(malicious)

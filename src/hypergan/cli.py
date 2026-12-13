@@ -838,16 +838,16 @@ def _parser():
     build_cmd.add_argument("run_dir", nargs="?", type=Path, default=None, help="run directory, slug, short ID, tag, or standalone .pt bundle path")
     build_cmd.add_argument("--checkpoint", default="latest", help="target checkpoint: best, latest, step number, or path")
     build_cmd.add_argument("-t", "--target", dest="targets", action="append", default=None,
-                           help="build target(s), repeatable or comma-separated: bundle, onnx, safetensors, pt, pt2 (default: bundle)")
+                           help="build target(s), repeatable or comma-separated: bundle, onnx, safetensors, pt, pt2, web, unity, unreal, godot (default: bundle)")
     build_cmd.add_argument("-o", "--output", type=Path, default=None,
                            help="output directory (default: dist/<slug>/) or file path for single-file targets")
     build_cmd.add_argument("--precision", choices=["auto", "fp16", "fp32"], default=None,
-                           help="weight and compute precision (auto: fp16 for edge targets, fp32 for pt/safetensors/pt2)")
+                           help="weight and compute precision (auto: fp16 for edge targets bundle/onnx/web/unity/unreal/godot, fp32 for pt/safetensors/pt2)")
     build_cmd.add_argument("--keep-sensitive-fp32", action=argparse.BooleanOptionalAction, default=None,
                            help="keep RGB/palette heads, luminance lock, norms, softmax, and overflow-flagged nodes in FP32 (default: true)")
     build_cmd.add_argument("--opset", type=int, default=None, help="ONNX opset version (18-25; default: 20)")
     build_cmd.add_argument("--batch", choices=["auto", "dynamic", "static:1"], default=None,
-                           help="batch dimension contract: auto, dynamic, or static:1")
+                           help="batch dimension contract: auto (static:1 for web/unity/unreal/godot, dynamic otherwise), dynamic, or static:1")
     build_cmd.add_argument("--bake-prior", choices=["sidecar", "inline", "both", "none"], default=None,
                            help="particle prior packaging mode (default: sidecar; auto-skipped for fresh_gaussian/gaussian)")
     build_cmd.add_argument("--output-adapter", choices=["none", "rgb01", "rgba01", "rgba_u8"], default=None,

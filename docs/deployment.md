@@ -12,6 +12,9 @@ hypergan train gaussian-grid --device cpu --run-dir runs/toy --stop-after-steps 
 # Canonical hypergan-artifact/1 edge-compute directory bundle (default target)
 hypergan build runs/toy -o dist/toy
 
+# Browser WebGPU/WASM static app + SDK & thin game-engine kits (auto static:1 batch)
+hypergan build runs/toy -t bundle,web,unity,unreal,godot -o dist/toy-edge
+
 # Single-file targets with atomic SHA-256 sidecars
 hypergan build runs/toy -t pt -o models/bundle/toy.pt
 hypergan build runs/toy -t pt2 -o models/pt2/toy.pt2
@@ -34,6 +37,32 @@ The default `bundle` target emits a self-contained `hypergan-artifact/1` directo
 - `prior/prior.bin` & `prior/prior.safetensors` — pre-standardized FP16 particle centers + `sigma` (or inline deterministic `Gather+Mul+Add` via `--bake-prior inline|both`; auto-skipped for `fresh_gaussian`/`gaussian`)
 - `conditioner/spec.json` — split conditioning contract (BT.601 luma spec for colorization, SigLIP2 `train_mean.bin` + optional `--prompt-bank` / `--remote-endpoint` for text-to-image, or generic tensor specs)
 - `verification/report.json` & `verification/smoke_grid.png` — ORT parity (`PSNR`, `SSIM`, `max_abs_err`), colorization BT.601 luminance-lock check (`<= 1e-4`), latency p50/p95, and size/FLOP metrics
+
+## Browser WebGPU / WASM app & SDK (`-t web`)
+
+Layering `-t web` onto a build automatically resolves `--batch auto` to `static:1` (enabling ONNX Runtime Web `enableGraphCapture` and static GPU buffer reuse) and emits a self-contained offline static app plus standalone ES module SDK under `targets/web/`:
+
+```sh
+# Emit offline WebGPU/WASM app + hypergan-web.mjs SDK (optionally vendoring onnxruntime-web dist/)
+hypergan build runs/toy -t bundle,web -o dist/toy-web
+hypergan build runs/toy -t bundle,web --ort-web-dir node_modules/onnxruntime-web/dist -o dist/toy-web-offline --force
+```
+
+- **Zero-CDN offline assets**: copies 255labs v2 tokens, self-hosted Manrope & IBM Plex Mono `.woff2` fonts, and lockups directly from `hypergan.web_assets` into `targets/web/assets/`.
+- **`targets/web/hypergan-web.mjs` SDK**: importable in Three.js, Babylon.js, or custom WebGPU apps via `HyperGANModel.load(manifestUrl, { gpuDevice, cache: "opfs", ortBaseUrl })`. Supports shared `GPUDevice` + `ort.Tensor.fromGpuBuffer()` zero-copy IO binding, explicit `adapter.limits.maxBufferSize` request, `shader-f16` capability check with FP32/WASM fallback, runtime `window.crossOriginIsolated` guard (multi-threaded WASM when isolated; silent `numThreads = 1` fallback on GitHub Pages, iframes, or OBS Browser Source), deterministic JS PCG32 + Box-Muller + FP16 `prior.bin` sampling (`sidecar`, `inline`, and `fresh_gaussian`), SLERP/LERP interpolation, `.onnx_data` external-data fetch, OPFS caching keyed by manifest SHA-256, and `blit_nchw_to_rgba.wgsl`.
+- **Schema-driven demo & static headers**: `index.html`, `app.mjs`, `worker.mjs`, and `style.css` adapt automatically to unconditional (seed + SLERP walk), colorization (drag-and-drop image -> client-side BT.601 luma + white alpha composite), and text-to-image (`prompt_bank.json`, remote endpoint, or opt-in lazy Transformers.js SigLIP2 + `train_mean.bin` centering) models, accompanied by `_headers` (COOP/COEP/CORP + CSP) and `nginx.conf.snippet`.
+
+## Game-engine runtime kits (`-t unity`, `-t unreal`, `-t godot`)
+
+Game-engine targets default `--batch auto` to `static:1` and `--precision auto` to `fp16`, parameterizing thin runtime wrappers directly from `schema.json` with deterministic PCG32 + Box-Muller + FP16 `prior.bin` loaders (and inline prior bindings when built with `--bake-prior inline`):
+
+```sh
+hypergan build runs/toy -t bundle,unity,unreal,godot -o dist/toy-games
+```
+
+- **Unity (`targets/unity/`)**: UPM `package.json` (`com.unity.ai.inference >= 2.6.0`), `HyperGANGenerator.cs` (`BackendType.GPUCompute`, frame-budgeted `Worker.ScheduleIterable()`, `TextureConverter.RenderToTexture`, FP16 `prior.bin` + PCG32/Box-Muller/SLERP), `HyperGANBlit.compute` HLSL shader, and `README.md`.
+- **Unreal Engine 5.5–5.8 (`targets/unreal/`)**: `HyperGANGenerator.h/.cpp` (`UNNEModelData`, `NNERuntimeTRT` [TensorRT-RTX] and `NNERuntimeORT`, with explicit caveats against `NNERuntimeRDG` op coverage on Opset-20 Transformer/MoE graphs, plus `FFloat16` `prior.bin` loader) and `README.md`.
+- **Godot 4 (`targets/godot/`)**: `plugin.cfg`, `hypergan_generator.gd` (`WorkerThreadPool` + `RenderingDevice` / `Texture2DRD`), `HyperGANGenerator.cs` (`Microsoft.ML.OnnxRuntime` C# runner), `shaders/nchw_to_rgba.glsl` compute shader, and `README.md`.
 
 ## Standalone Python `.pt` bundle (`-t pt`)
 

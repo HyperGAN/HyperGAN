@@ -368,13 +368,13 @@ def build(
 
     kept_components = bundle["components"].keys() if isinstance(bundle.get("components"), Mapping) else None
     pruned_config = prune_export_config(bundle.get("config") or orig_cfg, keep_components=kept_components)
-    # Ensure exported bundle always carries the pruned/redacted config and redacted components.
-    from ..model_description import redact
+    # Ensure exported bundle carries the pruned/redacted config and sanitized components.
+    from .spec import sanitize_export_components
 
     clean_bundle = dict(bundle)
     clean_bundle["config"] = pruned_config
     if isinstance(clean_bundle.get("components"), Mapping):
-        clean_bundle["components"] = redact(clean_bundle["components"])
+        clean_bundle["components"] = sanitize_export_components(clean_bundle["components"])
     step = int(clean_bundle.get("step", 0))
     model_name = str(pruned_config.get("name") or orig_cfg.get("name") or slug)
 

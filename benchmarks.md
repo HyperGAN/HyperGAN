@@ -24,7 +24,7 @@ Across **20 exported 50k-evaluated bundles** (9 new `unified_v17`/`v16` snapshot
 
 ## Protocol & Fairness Contract
 
-All scratch-critic benchmark configurations live under [`benchmarks/whitepaper/`](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/benchmarks/whitepaper/README.md) and adhere to strict declarative and statistical fairness rules:
+All scratch-critic benchmark configurations live under [`benchmarks/whitepaper/`](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/benchmarks/whitepaper/README.md) and adhere to strict declarative and statistical fairness rules:
 
 1. **Pure Declarative HNDL Architectures:** Every generator and discriminator is defined natively in `format = "hypergan-model/1"` + HNDL (`factory = "hndl"`), with **no custom PyTorch `nn.Module` shortcuts, no spectral normalization, no LR annealing (`lr_floor = 1.0`, `network_lr_floor = 1.0`), and no Adaptive Discriminator Augmentation (ADA)** (paired TransGAN configs include identical fixed in-graph `diff_augment(transforms="translation,cutout,color")` in the discriminator). Every `*-v17.toml`, `*-v12.toml`, and `*-adam.toml` trio uses **byte-identical Generator and Discriminator HNDL graphs**, identical initialization, identical CIFAR-10 data pipelines (`batch_size = 256` except `36.3M` at `batch_size = 128`, random horizontal flips during training), and `seed = 0` (zero seed sweeps).
 2. **Zero-Override ParticleGAN Presets vs Fair `Adam + R1`:**
@@ -207,7 +207,7 @@ hypergan train benchmarks/whitepaper/cifar10-resnet-scratch-v17.toml --run-dir r
 Export exact best checkpoint and run single-pass 50k `InceptionSuite` + `DINOv2Suite` evaluation:
 
 ```sh
-hypergan export runs/wp-cifar10-resnet-scratch-v17 --checkpoint best -o runs/wp-cifar10-resnet-scratch-v17/model.pt -d cpu
+hypergan build runs/wp-cifar10-resnet-scratch-v17 -t pt --checkpoint best -o runs/wp-cifar10-resnet-scratch-v17/model.pt -d cpu
 python -m hypergan.image_metrics runs/wp-cifar10-resnet-scratch-v17/model.pt \
   --metrics inception dinov2 \
   --samples 50000 \

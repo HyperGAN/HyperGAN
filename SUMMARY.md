@@ -16,7 +16,7 @@
 
 * [Particle LoRAs and frozen-model hosts](particle-sliders.md)
 
-* [Deploying exported generators](deployment.md)
+* [Building and deploying generators](deployment.md)
 
 * [Image-folder data (`image_folder`)](image-data.md)
 
@@ -67,6 +67,8 @@
 * [RGB logo AE-GAN at 256×256](logos-ae-gan.md)
 
 * [Eight-color words](color-words.md)
+
+* [Text-to-Image ParticleGAN (`unified_v20`) with SigLIP2 & Jev-Vision-0.8B](text-to-image-jev-siglip2.md)
 
 * [Simple StyleTransformer at 128px](simple-styletransformer.md)
 

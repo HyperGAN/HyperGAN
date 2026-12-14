@@ -90,14 +90,14 @@ print("Trained to step:", result.step)
 ```
 
 ### Programmatic Early Stopping (`on_event`)
-The `on_event` callback receives real-time event dictionaries. Return `False` or raise `hg.StopTraining("reason")` to trigger a clean, graceful early stop with checkpoint commit:
+The `on_event` callback receives published events. A step limit takes effect at the first observed training event at or beyond the threshold. Return `False` or raise `hg.StopTraining("reason")` to stop cleanly and save a checkpoint.
 
 ```python
 def check_divergence(event):
     if event.get("event") == "train":
         metrics = event.get("metrics", {})
-        d_loss = metrics.get("loss_d", 0.0)
-        if d_loss > 10.0:
+        d_loss = metrics.get("loss/d_total")
+        if d_loss is not None and d_loss > 10.0:
             raise hg.StopTraining("Discriminator exploded")
         if event.get("step", 0) >= 5000:
             return False  # Graceful early stop
@@ -166,15 +166,21 @@ sample = hg.sample(
 print("Saved sample to:", sample.path)
 ```
 
-### `hg.export(...)`
-Exports a trained run to a standalone format:
+### `hg.build(...) -> BuildResult`
+Compiles and verifies portable edge-compute artifacts from a trained run or standalone `.pt` bundle:
 ```python
-hg.export("runs/experiment_1", output="models/gen.pt", format="bundle")
-hg.export("runs/experiment_1", output="models/gen.safetensors", format="safetensors")
-hg.export("runs/experiment_1", output="models/gen.onnx", format="onnx")
+result = hg.build("runs/experiment_1", output="dist/experiment_1")
+pt_res = hg.build("runs/experiment_1", output="models/gen.pt", targets=("pt",))
+st_res = hg.build("runs/experiment_1", output="models/gen.safetensors", targets=("safetensors",))
+onnx_res = hg.build("runs/experiment_1", output="models/gen.onnx", targets=("onnx",), precision="fp16")
 ```
 
+`BuildResult` is a typed mapping-compatible dataclass implementing `os.PathLike` (`os.fspath(res)` returns `primary_artifact`), so `hg.load_bundle(pt_res)` works directly. Use `checkpoint=1` or `checkpoint=path_to_state_pt` to select a training step, keep destinations outside training checkpoint directories, and pass `budgets={"max_size_mb": ..., "max_latency_ms": ..., "min_psnr": ...}` to enforce build-time verification gates. Building the single-file outputs above writes `gen.sha256`, `gen.safetensors.sha256`, and `gen.onnx.sha256` sidecars automatically.
+
 ### `hg.load_bundle(...) -> LoadedGenerator`
+
+When given a run, HyperGAN selects the latest training checkpoint by default. A failed integrity check raises an error. Only a run without checkpoints falls back to the published bundle. Pass the exported file directly to select that version. Both Python and CLI readers verify its checksum when present.
+
 Loads an exported `.pt` bundle as an autonomous `torch.nn.Module`:
 ```python
 generator = hg.load_bundle("models/gen.pt", device="cuda")

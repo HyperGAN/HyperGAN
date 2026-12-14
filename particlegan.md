@@ -2,7 +2,7 @@
 
 HyperGAN consumes ParticleGAN's GAN recipe through
 `defaults = "particlegan"`. The `train` and `all` extras require
-`particlegan>=0.18.0,<0.19`.
+`particlegan>=0.18.1,<0.19`.
 ParticleGAN owns the formulation and its selected
 loss, learning rates, hyperparameters, normalization, regularizers and optimizer
 implementations. HyperGAN owns networks and bindings, datasets, task objectives,
@@ -65,7 +65,7 @@ previously omitted `defaults = "particlegan"`, so the Round 1 CIFAR runs
 (`amber-heron`, `marble-anchor`, `coral-crest`) used KA2 despite installing
 ParticleGAN 0.9.3/0.9.4. Their saved critic optimizer records explicitly contain
 `formulation = "ka2"`; their results do not evaluate BISPF. See the
-[QA report](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/reports/qa-2026-10-30.md). Fresh runs now inherit the dependency's
+[QA report](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/reports/qa-2026-10-30.md). Fresh runs now inherit the dependency's
 loss, optimizer, rates, penalty and prior regularization instead of the old
 model-specific overrides. Architecture, reconstruction objective and prior
 dimensions are still declared by the model. Use a new run directory to test
@@ -79,7 +79,7 @@ ParticleGAN 0.9.5 adds `Recipe.from_dict(saved_fields)` and rejects partial
 and retains the legacy restoration fallback for 0.9.4. Install the released package:
 
 ```sh
-python -m pip install --upgrade "particlegan>=0.18.0,<0.19"
+python -m pip install --upgrade "particlegan>=0.18.1,<0.19"
 ```
 
 Fresh parameter initialization uses ParticleGAN's public initializer when

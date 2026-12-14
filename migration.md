@@ -7,7 +7,7 @@ Keep the original environment and complete run directory for exact resume. Hyper
 To keep training, activate the alpha environment and run `hypergan resume runs/my-alpha-run`. To serve its EMA generator after upgrading, export in the alpha environment first. Keep the bundle and its sibling digest together.
 
 ```sh
-hypergan export runs/my-alpha-run --checkpoint latest -o models/alpha-generator.pt
+hypergan build runs/my-alpha-run -t pt --checkpoint latest -o models/alpha-generator.pt
 ```
 
 In a separate GA environment, install the serving dependencies for that model and load the exported file. A Gaussian bundle exported from a2 reproduced the original four samples exactly for the same seed. Conditional generators also require their model-specific inputs. See [deployment requirements and examples](deployment.md).
@@ -19,7 +19,7 @@ generator = hg.load_bundle("models/alpha-generator.pt", device="cpu")
 points = generator.sample(count=4, seed=42)
 ```
 
-To train with GA's ParticleGAN preset, install `hypergan[all]==2.0.0` with the [documented Torch wheels](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/README.md#install) in a fresh environment. Start a new run directory with your model. For example, this creates a short Gaussian run:
+To train with GA's ParticleGAN preset, install `hypergan[all]==2.0.0` with the [documented Torch wheels](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/README.md#install) in a fresh environment. Start a new run directory with your model. For example, this creates a short Gaussian run:
 
 ```sh
 hypergan train gaussian-grid --device cpu --run-dir runs/ga-toy --stop-after-steps 2 --checkpoint-every 1 --no-server
@@ -27,4 +27,4 @@ hypergan train gaussian-grid --device cpu --run-dir runs/ga-toy --stop-after-ste
 
 ## Access a legacy 1.x experiment
 
-HyperGAN 2 uses TOML model files, HNDL networks and a HyperGAN-owned training loop. Legacy JSON configurations, dynamic layer strings, viewers and training checkpoints require the archived 1.x code and its original environment. Port the model and input bindings to a new configuration to train it under 2.0. [Preserved master commit](https://github.com/HyperGAN/HyperGAN/tree/291ddccda847e4f4ccb273bb26121a0a0d738164) · [Archive tags and preservation record](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/reports/archive/resurrection-preservation-2026-09-18.md)
+HyperGAN 2 uses TOML model files, HNDL networks and a HyperGAN-owned training loop. Legacy JSON configurations, dynamic layer strings, viewers and training checkpoints require the archived 1.x code and its original environment. Port the model and input bindings to a new configuration to train it under 2.0. [Preserved master commit](https://github.com/HyperGAN/HyperGAN/tree/291ddccda847e4f4ccb273bb26121a0a0d738164) · [Archive tags and preservation record](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/reports/archive/resurrection-preservation-2026-09-18.md)

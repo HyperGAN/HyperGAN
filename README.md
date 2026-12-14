@@ -1,6 +1,6 @@
 # HyperGAN documentation
 
-Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
+Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
 
 ## User guide
 
@@ -12,7 +12,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Train on your own images](custom-images.md): image folders, alpha compositing, and dataset checks.
 - [Custom PyTorch modules & datasets](custom-pytorch.md): integrating custom modules, losses, and datasets.
 - [Particle LoRAs and frozen-model hosts](particle-sliders.md): routed shared banks, training ownership, checkpoints and inference.
-- [Deploying exported models](deployment.md): standalone bundles, ONNX, and inference serving with LoadedGenerator.
+- [Building and deploying models](deployment.md): `hypergan build` edge artifacts (`bundle`, `onnx`, `safetensors`, `pt`, `pt2`) and `LoadedGenerator` inference.
 - [Image-folder data](image-data.md): image folders, preprocessing and dataset checks.
 - [Image previews and samples](image-previews.md): preview grids during training and `hypergan sample`.
 - [Image FID evaluation](image-fid.md): the pinned FID protocol and its `fid` extra.
@@ -41,6 +41,7 @@ Measured, production, or exploratory model recipes under `examples/` (canonical 
 - [Logo colorization](colorization.md)
 - [RGB logo AE-GAN at 256×256](logos-ae-gan.md)
 - [Eight-color words](color-words.md)
+- [Text-to-Image ParticleGAN with SigLIP2 & Jev-Vision-0.8B](text-to-image-jev-siglip2.md)
 - [Simple StyleTransformer at 128px](simple-styletransformer.md)
 - [TransGAN 128px with the section 3.4 recipe](transgan-stable.md) and its [comparison with the official TransGAN implementation](transgan-upstream-comparison.md)
 - [Image recipe numerical controls](image-core.md): trainable and frozen components, and the numerical settings the image recipes share.
@@ -61,4 +62,4 @@ Contracts for contributors working on the engine, distributed execution and stor
 - [CI and PyPI releases](releasing.md)
 - [Versioned API docs and assets on S3](s3-releases.md)
 
-The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/6c65dbadf89ef6669930b0f4be2f89f527c632ba/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/6c65dbadf89ef6669930b0f4be2f89f527c632ba/reports), with older ones under `reports/archive/`.
+The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/ee8455e8685b3ee76a44fb634f793389c82bf9f0/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/ee8455e8685b3ee76a44fb634f793389c82bf9f0/reports), with older ones under `reports/archive/`.

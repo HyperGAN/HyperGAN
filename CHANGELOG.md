@@ -4,6 +4,12 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Eliminate redundant training-step overhead in `objective_program.py`, `distributed_training.py`, `particlegan_runtime.py`, and `training.py`:
+  - Reuse detached draw-cache components (`detach(context)`) for critic-phase `detach_sample=True` bindings (e.g., `fake = "generator"` compiled to `components.generator`) instead of wiping `components` and re-executing upstream conditioning + generator forwards, while keeping attached critic-phase real component samples on a private cache.
+  - Skip `_bound_scores` and `g_loss` in the generator phase for multi-term adversarial entries with `generator_weight == 0.0` (preserving single-term and all-zero-weight semantics across both native and distributed trainers).
+  - Remove blanket `sdpa_kernel(SDPBackend.MATH)` from `critic_penalty_context()` (scoping `SDPBackend.MATH` only to legacy second-order `create_graph=True` penalties via `invoke_critic_penalty`) so primal-only attention inside conditional critics retains Flash/MemEfficient SDPA while `DualSafeSoftmaxMode` handles dual-tensor softmax/log-softmax/SDPA (including dual `attn_mask`).
+  - Align `_pg_uses_bf16_autocast` and `_pg_uses_channels_last` fallbacks with ParticleGAN's Transformer/wide-Linear BF16 policy (keeping `uses_channels_last` Conv2d-only while enabling BF16 autocast on wide Linear/MHA modules when delegating fallback runs).
+
 - Add `hypergan.federated.AcceptedSyncGoal` for embedded hosts that require both a minimum master step and a minimum number of accepted worker updates. A separate stop reason signals a missed target at the master step limit.
 
 - **Add `--target web` (offline WebGPU/WASM app + `hypergan-web.mjs` SDK) and thin game-engine kits (`unity`, `unreal`, `godot`) to `hypergan build` (`src/hypergan/build/targets/`, `src/hypergan/build_templates/`, `src/hypergan/build/{package,spec}.py`, `src/hypergan/{cli,schema_info}.py`, `pyproject.toml`, `MANIFEST.in`, `.github/workflows/ci.yml`, `docs/deployment.md`, `README.md`, `llms.txt`, `tests/unit/test_build_targets_web_and_games.py`).**

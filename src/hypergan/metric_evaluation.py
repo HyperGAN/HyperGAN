@@ -8,6 +8,7 @@ lock. Both paths use a fresh supervised worker, then atomically register an
 independent result stream. No trainer state, training sampler, or training
 event writer is reused.
 """
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -191,7 +192,17 @@ def evaluate(run_dir, metric_id=None, *, checkpoint=None, devices=None, config_p
     sanitized_metric = re.sub(r'[^A-Za-z0-9_-]', '_', metric_id)
     short_uuid = uuid.uuid4().hex[:8]
     dir_name = f"step-{step:08d}-{sanitized_metric}-{short_uuid}"
-    bundle_dict.setdefault('identity', {})
+    bundle_dict = dict(bundle_dict)
+    # Pruned inference bundles omit the training section for export privacy;
+    # restore the run's configured training policy into the ephemeral snapshot
+    # so evaluation workers apply and record configured_training_backend.
+    if isinstance(bundle_dict.get('config'), dict) and 'training' not in bundle_dict['config']:
+        training_cfg = config.get('training')
+        if isinstance(training_cfg, dict):
+            bundle_cfg = dict(bundle_dict['config'])
+            bundle_cfg['training'] = copy.deepcopy(training_cfg)
+            bundle_dict['config'] = bundle_cfg
+    bundle_dict['identity'] = dict(bundle_dict.get('identity') or {})
     bundle_dict['identity']['evaluation_id'] = dir_name
     if not bundle_dict['identity'].get('attempt_id'):
         bundle_dict['identity']['attempt_id'] = attempt_id

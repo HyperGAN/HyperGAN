@@ -480,7 +480,13 @@ class DualSafeSoftmaxMode(TorchFunctionMode):
             q = args[0] if len(args) > 0 else kw.get("query")
             k = args[1] if len(args) > 1 else kw.get("key")
             v = args[2] if len(args) > 2 else kw.get("value")
-            if _is_dual_tensor(q) or _is_dual_tensor(k) or _is_dual_tensor(v):
+            attn_mask = args[3] if len(args) > 3 else kw.get("attn_mask")
+            if (
+                _is_dual_tensor(q)
+                or _is_dual_tensor(k)
+                or _is_dual_tensor(v)
+                or _is_dual_tensor(attn_mask)
+            ):
                 return _dual_safe_sdpa(*args, **kw)
         elif func in _PASSTHROUGH_COMPOSITES and _contains_dual(args, kw):
             unwrapped = _unwrap_composite(func)
@@ -489,17 +495,68 @@ class DualSafeSoftmaxMode(TorchFunctionMode):
         return func(*args, **kw)
 
 
+_DOUBLE_BACKPROP_PENALTY_MODULES = frozenset(
+    {
+        "particlegan.ka2",
+        "particlegan.k3p",
+        "particlegan.grad_regularizers",
+        "particlegan._bispf.penalty",
+        "particlegan._empf.penalty",
+        "particlegan._rhbi.penalty",
+        "particlegan._t1_coupling.penalty",
+        "particlegan._t3_dynamics.penalty",
+        "particlegan._t4_nash.penalty",
+        "particlegan._r4_ablation.penalty",
+    }
+)
+
+
+def _penalty_needs_math_sdpa(penalty_fn: Any) -> bool:
+    """Return True only for legacy second-order (``create_graph=True``) penalties.
+
+    Modern ``fwAD`` / secant critic penalties differentiate attention analytically
+    via ``DualSafeSoftmaxMode`` (or ParticleGAN's own attention mode) and must
+    not force non-dual attention onto ``SDPBackend.MATH``.
+    """
+    if penalty_fn is None:
+        return False
+    seen = set()
+    queue = [penalty_fn]
+    while queue:
+        obj = queue.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if getattr(obj, "_requires_math_sdpa", False):
+            return True
+        if type(obj).__module__ in _DOUBLE_BACKPROP_PENALTY_MODULES:
+            return True
+        for attr in ("regularizer", "inner", "__wrapped__"):
+            child = getattr(obj, attr, None)
+            if child is not None:
+                queue.append(child)
+    return False
+
+
 @contextlib.contextmanager
-def critic_penalty_context():
-    """Enter math SDPA backend (when available) and ``DualSafeSoftmaxMode`` for critic penalties."""
+def critic_penalty_context(*, math_sdpa: bool = False):
+    """Enter ``DualSafeSoftmaxMode`` (and optionally ``SDPBackend.MATH``) for critic penalties.
+
+    By default ``math_sdpa=False`` so primal-only (non-dual) attention inside
+    conditional critics keeps Flash / MemEfficient SDPA kernels while
+    ``DualSafeSoftmaxMode`` intercepts dual-tensor softmax / log-softmax / SDPA.
+    Set ``math_sdpa=True`` only for second-order ``create_graph=True`` penalties
+    whose double backward is unsupported by fused CUDA SDPA kernels.
+    """
     with contextlib.ExitStack() as stack:
-        try:
-            from torch.nn.attention import SDPBackend, sdpa_kernel
-        except Exception:
-            sdpa_kernel = None
-            SDPBackend = None
-        if sdpa_kernel is not None and SDPBackend is not None:
-            stack.enter_context(sdpa_kernel(SDPBackend.MATH))
+        if math_sdpa:
+            try:
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+            except Exception:
+                sdpa_kernel = None
+                SDPBackend = None
+            if sdpa_kernel is not None and SDPBackend is not None:
+                stack.enter_context(sdpa_kernel(SDPBackend.MATH))
         stack.enter_context(DualSafeSoftmaxMode())
         yield
 
@@ -522,7 +579,7 @@ def invoke_critic_penalty(
     **condition_kwargs: Any,
 ) -> torch.Tensor:
     """Invoke a ParticleGAN critic penalty under ``critic_penalty_context()``."""
-    with critic_penalty_context():
+    with critic_penalty_context(math_sdpa=_penalty_needs_math_sdpa(penalty_fn)):
         if (condition or condition_kwargs) and _accepts_condition_kwargs(penalty_fn):
             return penalty_fn(critic, real, fake, *condition, **condition_kwargs)
         return penalty_fn(critic, real, fake)

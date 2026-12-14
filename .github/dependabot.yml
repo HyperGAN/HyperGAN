@@ -1,0 +1,70 @@
+# Managed by 255BITS/inventory (`inventory dependabot render HyperGAN/HyperGAN`).
+# Tier: published | Schedule: monthly 06:00 America/Denver
+# Security updates bypass cooldowns automatically.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "America/Denver"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "America/Denver"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "docker"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "America/Denver"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 3
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "America/Denver"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns:
+          - "*"

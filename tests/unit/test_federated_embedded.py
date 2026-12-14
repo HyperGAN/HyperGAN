@@ -6,7 +6,7 @@ import time
 import pytest
 import torch
 
-from hypergan.federated import EmbeddedMaster, EmbeddedWorker
+from hypergan.federated import AcceptedSyncGoal, EmbeddedMaster, EmbeddedWorker
 from hypergan.federated.transport import (
     AuthenticationError, HandshakeMismatchError, ReRegisterRequiredError, WorkerQuarantinedError,
 )
@@ -90,6 +90,27 @@ def test_known_delta_reaches_live_owner_and_checkpoint_once():
     for values, step in [(native, 1), (native + 1, 2)]:
         with pytest.raises(ValueError, match="checkpoint"):
             EmbeddedMaster({"x": values}, step=step, checkpoint=state, **KW)
+
+
+def test_accepted_sync_goal_survives_resume_and_worker_loss():
+    goal = AcceptedSyncGoal(min_master_steps=1, min_accepted_syncs=2, max_master_steps=3)
+    owner, shadow = torch.ones(1), torch.zeros(1)
+    with ThreadPoolExecutor() as pool, EmbeddedMaster({"x": owner}, **KW) as m:
+        with _worker(m, shadow) as w:
+            shadow.add_(2)
+            _drain(m, pool.submit(w.sync, local_steps=4))
+            assert m.status()["worker_steps"] == 4
+            assert goal.stop_reason(m.status()) is None
+            unchanged, = _drain(m, pool.submit(w.sync, local_steps=4))
+            assert unchanged["merge_status"] == "rejected_no_change"
+            state = m.state_dict()
+            assert state["accepted_syncs"] == 1
+            assert goal.stop_reason(state) is None
+    with EmbeddedMaster({"x": owner}, step=2, checkpoint=state, **KW) as restored:
+        assert restored.status()["accepted_syncs"] == 1
+        assert goal.stop_reason(restored.status()) is None
+        assert restored.advance(step=3) == []
+        assert goal.stop_reason(restored.status()) == "max_master_steps"
 
 
 def test_two_workers_share_the_committed_result_and_release_slots():

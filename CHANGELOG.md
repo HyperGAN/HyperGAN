@@ -4,6 +4,12 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+## 2.6.0 — 2026-12-14
+
+HyperGAN 2.6.0 upgrades **HNDL to `0.19.1`** (`>=0.19.1,<1`, contention-free grouped MoE bias backward and `prepare_for_export`), **ParticleGAN to `0.18.1`** (`>=0.18.1,<0.19`, Transformer/wide-Linear BF16 autocast, `_penalty_highd_general` live endpoint reuse, and non-dual SDPA/LayerNorm passthrough), and **Foldlite DB to `0.6.0`** (`>=0.6.0,<0.7`), introduces the unified **`hypergan build`** (`hg.build`) edge-compute artifact engine with `bundle`, `web` (offline WebGPU/WASM SDK), `unity`, `unreal`, `godot`, `onnx`, `safetensors`, `pt`, and `pt2` targets, ships embedded TLS federation (`EmbeddedMaster`, `EmbeddedWorker`, `AcceptedSyncGoal`), updates the Web Observatory to the 255labs v2 design system, adds the 128×128 text-to-image `unified_v20` baseline, and eliminates major training-step overhead across conditional multi-term GANs. Install with `python -m pip install "hypergan[all]==2.6.0"` after installing the matching Torch wheels for your hardware. [Installation](https://github.com/HyperGAN/HyperGAN/blob/v2.6.0/README.md#install)
+
+- **Upgrade dependencies to `hndl>=0.19.1,<1` and `particlegan>=0.18.1,<0.19` and bump HyperGAN to `2.6.0` (`pyproject.toml`, `src/hypergan/__init__.py`, `.github/`, `scripts/`, `README.md`, `llms.txt`, `docs/`, `site/`, `tests/`).**
+
 - Preserve executable constructor `args` for custom Python components in inference bundles (`bundle["components"]`) across `bundle_state`, `extract_ema_bundle`, and `hg.build` (`src/hypergan/build/spec.py`, `src/hypergan/artifacts.py`, `src/hypergan/checkpoints.py`, `src/hypergan/build/pipeline.py`, `src/hypergan/api.py`): added `sanitize_export_components` so HNDL `args["source"]` comments and non-runtime metadata still redact local host paths while custom component filesystem path args (e.g. `cache_dir`, `root`) stay runnable during `save_bundle` -> `sample(bundle_dir)` and `load_bundle`; also forwarded `include_example_inputs` and `include_evaluation_components` on `hypergan.extract_ema_bundle`.
 
 - Eliminate redundant training-step overhead in `objective_program.py`, `distributed_training.py`, `particlegan_runtime.py`, and `training.py`:

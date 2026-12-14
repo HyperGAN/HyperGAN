@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields
 import math
 import os
 import re
-from typing import Any
+from typing import Any, Literal, Mapping
 
 ROLES: tuple[str, ...] = ("master", "worker", "local")
 MERGE_RULES: tuple[str, ...] = ("delta_sgd", "delayed_nesterov", "weight_average", "quorum_diloco")
@@ -86,6 +86,40 @@ def default_outer_momentum(merge_rule: str) -> float:
     ``delayed_nesterov`` and other rules default to ``0.9``.
     """
     return 0.0 if merge_rule == "quorum_diloco" else 0.9
+
+
+@dataclass(frozen=True, kw_only=True)
+class AcceptedSyncGoal:
+    """Optional stopping rule for a host running an EmbeddedMaster.
+
+    Use absolute counters across resumes. Each accepted worker delta counts
+    once, regardless of the number of local steps it represents.
+    """
+
+    min_master_steps: int
+    min_accepted_syncs: int
+    max_master_steps: int
+
+    def __post_init__(self) -> None:
+        _check_int(self.min_master_steps, "min_master_steps", minimum=0)
+        _check_int(self.min_accepted_syncs, "min_accepted_syncs", minimum=0)
+        _check_int(self.max_master_steps, "max_master_steps", minimum=1)
+        if self.max_master_steps < self.min_master_steps:
+            raise ValueError("max_master_steps must be at least min_master_steps")
+
+    def stop_reason(self, status: Mapping[str, Any]) -> Literal["target_met", "max_master_steps"] | None:
+        """Check master.status() after restore and after each committed step.
+
+        None means continue. Only target_met satisfies both minima. Reaching
+        max_master_steps with too few accepted syncs is a bounded fallback.
+        """
+        step = _check_int(status.get("master_step"), "master_step", minimum=0)
+        accepted = _check_int(status.get("accepted_syncs"), "accepted_syncs", minimum=0)
+        if step >= self.min_master_steps and accepted >= self.min_accepted_syncs:
+            return "target_met"
+        if step >= self.max_master_steps:
+            return "max_master_steps"
+        return None
 
 
 @dataclass(frozen=True)

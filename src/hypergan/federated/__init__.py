@@ -27,6 +27,7 @@ from .config import (
     TRANSPORTS,
     WIRE_COMPRESSIONS,
     WIRE_DTYPES,
+    AcceptedSyncGoal,
     FederatedConfig,
     parse_island_spec,
     register_federated_merge_rule_name,
@@ -62,6 +63,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "AcceptedSyncGoal",
     "EmbeddedMaster",
     "EmbeddedWorker",
     "ROLES",

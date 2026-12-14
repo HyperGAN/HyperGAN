@@ -73,6 +73,49 @@ def test_live_manual_evaluation_is_not_recovered_as_abandoned(tmp_path):
     assert json.loads((directory/'receipt.json').read_text())['status']=='failed'
 
 
+def test_catalog_publish_rechecks_concurrent_winner_after_transient_access_errors(tmp_path, monkeypatch):
+    from hypergan import evaluation_results as results
+
+    catalog = {"schema_version": 1, "metrics": {}}
+    read = results.read_catalog
+    calls = []
+
+    def lost_rename(path, value):
+        calls.append("replace")
+        atomic_json(path, value)
+        raise PermissionError("sharing violation")
+
+    def busy_read(*args):
+        calls.append("read")
+        if calls.count("read") == 1:
+            raise PermissionError("reader sharing violation")
+        return read(*args)
+
+    monkeypatch.setattr(results, "atomic_json", lost_rename)
+    monkeypatch.setattr(results, "read_catalog", busy_read)
+    revision = results.write_catalog(tmp_path, catalog)
+    assert calls == ["replace", "read", "read"]
+    assert read(tmp_path, revision) == catalog
+
+    monkeypatch.setattr(results, "read_catalog", lambda *_: {})
+    with pytest.raises(ValueError, match="differs"):
+        results.write_catalog(tmp_path, catalog)
+
+
+def test_catalog_persistent_access_failure_is_bounded(tmp_path, monkeypatch):
+    from hypergan import evaluation_results as results
+
+    calls = []
+    def denied(*args):
+        calls.append(1)
+        raise PermissionError("permanently read-only")
+
+    monkeypatch.setattr(results, "atomic_json", denied)
+    with pytest.raises(PermissionError, match="permanently read-only"):
+        results.write_catalog(tmp_path, {"schema_version": 1, "metrics": {}})
+    assert 1 < len(calls) <= 6
+
+
 def test_import_scores_without_checkpoint_or_factory_is_atomic_and_idempotent(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     import hypergan as hg

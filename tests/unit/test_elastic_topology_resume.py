@@ -14,7 +14,8 @@ import torch
 
 import hypergan.api as hg
 from hypergan import cli
-from hypergan.artifacts import export_generator, sample
+import hypergan as hg
+from hypergan.artifacts import sample
 from hypergan.checkpoints import (
     file_sha256,
     read_checkpoint,
@@ -157,12 +158,12 @@ def test_scale_down_2_to_1_rank_and_artifacts_status(tmp_path, monkeypatch):
     assert not (run_dir / "distributed-checkpoints").exists()
     assert (run_dir / "checkpoints" / "latest.json").is_file()
 
-    # Verify sample, export_generator, and run_status work seamlessly on distributed-only checkpoints!
+    # Verify sample, hg.build, and run_status work seamlessly on distributed-only checkpoints!
     sample_path_dist = sample(run_dir, count=4, seed=7, output=tmp_path / "dist_samples.json")
     assert sample_path_dist.is_file()
     assert json.loads(sample_path_dist.read_text(encoding="utf-8"))["step"] == 4
 
-    export_path_dist = export_generator(run_dir, tmp_path / "dist_exported.pt")
+    export_path_dist = hg.build(run_dir, output=tmp_path / "dist_exported.pt", targets=("pt",)).primary_artifact
     assert export_path_dist.is_file()
 
     status_dist = run_status(run_dir)
@@ -498,5 +499,5 @@ def test_cli_e2e_elastic_resume_sample_export_status(tmp_path, monkeypatch):
     assert cli.main(["sample", str(run_dir), "--count", "4", "--output", str(out_sample)]) == 0
     assert out_sample.is_file()
     out_export = tmp_path / "cli_export.pt"
-    assert cli.main(["export", str(run_dir), "--output", str(out_export)]) == 0
+    assert cli.main(["build", str(run_dir), "-t", "pt", "--output", str(out_export)]) == 0
     assert out_export.is_file()

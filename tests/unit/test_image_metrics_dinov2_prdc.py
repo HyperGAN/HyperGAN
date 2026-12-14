@@ -746,7 +746,7 @@ def test_evaluate_snapshot_worker_and_catalog_for_suites(tmp_path):
         trainer = ReferenceTrainer(resolved)
         trainer.artifact_identity = {'run_id': 'run-suite', 'attempt_id': 'att-1'}
         snap = tmp_path / f'{metric_id}_snap.pt'
-        torch.save(bundle_state(trainer, {'real': torch.zeros(2, 2)}), snap)
+        torch.save(bundle_state(trainer, {'real': torch.zeros(2, 2)}, include_evaluation_components=True), snap)
 
         spec = trainer.config['metrics']['custom'][metric_id]
         expected = _factory(spec['factory'], spec['args'])[1]
@@ -789,7 +789,7 @@ def test_evaluate_bundle_json_receipt_and_run_publication(tmp_path, monkeypatch)
     trainer = ReferenceTrainer(resolve_config(cfg))
     trainer.step = 420
     trainer.artifact_identity = {'run_id': 'run-bundle', 'attempt_id': 'att-7'}
-    save_bundle(run_dir, trainer, {'real': torch.zeros(2, 2)})
+    save_bundle(run_dir, trainer, {'real': torch.zeros(2, 2)}, include_evaluation_components=True)
 
     receipt_path = tmp_path / 'receipt.json'
     cache_dir = tmp_path / 'ref_cache'

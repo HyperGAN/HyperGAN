@@ -1530,9 +1530,11 @@ class ReplicatedTrainer(ReferenceTrainer):
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
+        from .objective_program import critic_conditioning_kwargs
         def penalty_fn(term, real_sample, fake_sample):
             critic_fn = make_scored_critic(term, context, self.graph, noise=(input_std, noise_stream))
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample)
+            cond_kwargs = critic_conditioning_kwargs(term, context, self.graph)
+            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
 
         def discriminator_forward():
             unweighted = []
@@ -1716,10 +1718,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                     self, rhbi_mod, is_discrete_prior, use_rhbi_simplex, global_ids_for_axiom, global_real_for_axiom
                 )
 
+                eval_g_terms = [term for term in terms if term.generator_weight != 0.0] or [terms[0]]
+
                 def generator_adversarial_forward():
                     unweighted = []
                     weighted = []
-                    for term in terms:
+                    for term in eval_g_terms:
                         r_s, f_s, r_sc, f_sc = _bound_scores(
                             term, gen_context, self.graph, "generator", term.generator_phase, first="fake", noise=noise)
                         r_sc, f_sc = self._logits(r_sc, f_sc)
@@ -1749,13 +1753,13 @@ class ReplicatedTrainer(ReferenceTrainer):
 
                 coupled_g = bool(
                     getattr(self.aggregation_strategy, 'reduces_gradients', False)
-                    and any(self._uses_coupled_generator_loss(term, self._term_real_sample(term.generator_phase, gen_context)) for term in terms)
+                    and any(self._uses_coupled_generator_loss(term, self._term_real_sample(term.generator_phase, gen_context)) for term in eval_g_terms)
                 )
                 if coupled_g:
                     def generator_scores_only():
                         return [
                             _bound_scores(term, gen_context, self.graph, "generator", term.generator_phase, first="fake", noise=noise)
-                            for term in terms
+                            for term in eval_g_terms
                         ]
 
                     with self._folded('generator critic scores'):
@@ -1763,9 +1767,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                     g_global_pairs = [
                         self._gather_coupled_pair(term, f_sc, r_sc, fake_sample=f_s, real_sample=r_s)
                         if self._uses_coupled_generator_loss(term, r_s) else None
-                        for term, (r_s, f_s, r_sc, f_sc) in zip(terms, g_scored)
+                        for term, (r_s, f_s, r_sc, f_sc) in zip(eval_g_terms, g_scored)
                     ]
-                    self._sync_coupled_generator_latents(terms)
+                    self._sync_coupled_generator_latents(eval_g_terms)
                     global_simplex_real = (
                         self._all_gather_coupled(gen_real.detach())
                         if (effective_simplex and rhbi_mod is not None)
@@ -1775,7 +1779,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                     def generator_coupled_adversarial():
                         unweighted = []
                         weighted = []
-                        for term, (_, _, r_sc, f_sc), g_pair in zip(terms, g_scored, g_global_pairs):
+                        for term, (_, _, r_sc, f_sc), g_pair in zip(eval_g_terms, g_scored, g_global_pairs):
                             if g_pair is not None:
                                 gf_sc, gr_sc = g_pair
                                 loss = self._scale_coupled_backward(term.gan.g_loss(gf_sc, gr_sc))
@@ -2035,9 +2039,11 @@ class ReplicatedTrainer(ReferenceTrainer):
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
+        from .objective_program import critic_conditioning_kwargs
         def penalty_fn_acc(term, real_sample, fake_sample, micro_context):
             critic_fn = make_scored_critic(term, micro_context, self.graph, noise=(0, None))
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample)
+            cond_kwargs = critic_conditioning_kwargs(term, micro_context, self.graph)
+            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
 
         def discriminator_micro(index, start, *, capture_moments=False):
             local_batch = self._microbatch(batch, start)
@@ -2149,8 +2155,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                     fake = context['generated']
                     if self._digest(fake) != d_records[index][1][1]:
                         raise ValueError('Generator replay did not reproduce the fake used by the discriminator')
+                    eval_g_terms = [term for term in terms if term.generator_weight != 0.0] or [terms[0]]
                     term_records = []
-                    for term in terms:
+                    for term in eval_g_terms:
                         r_s, f_s, r_sc, f_sc = _bound_scores(
                             term, context, self.graph, "generator", term.generator_phase, first="fake", noise=acc_noise)
                         self._micro_logits(f_sc, r_sc)
@@ -2180,9 +2187,10 @@ class ReplicatedTrainer(ReferenceTrainer):
                                 fake_digest
                             )
                         g_records.append((rng, self._phase(f'G micro {index} discovery', prepass)))
+                    eval_g_terms = [term for term in terms if term.generator_weight != 0.0] or [terms[0]]
                     all_gf = []
                     g_unweighted, g_weighted = [], []
-                    for t, term in enumerate(terms):
+                    for t, term in enumerate(eval_g_terms):
                         gf_t = torch.cat([rec[1][0][t][0] for rec in g_records]).requires_grad_(True)
                         gr_t = torch.cat([rec[1][0][t][1] for rec in g_records])
                         global_gr_t, global_gf_t = self._logits(gr_t, gf_t)

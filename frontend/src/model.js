@@ -3,7 +3,7 @@
 // configuration; per-layer tables appear when training (or `hypergan model
 // RUN --write`) recorded model.json. Run-owned strings only ever reach
 // textContent, so the page stays inside the viewer's strict CSP.
-import { renderInlineHndlViewer, resolveSourceAndSubgraph } from "./hndl_viewer.js";
+import { isFrozenNode, isKeyNode, renderInlineHndlViewer, resolveSourceAndSubgraph } from "./hndl_viewer.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const node = (tag, text, className) => {
@@ -205,25 +205,7 @@ function sourceBlock(source, label) {
   return details;
 }
 
-function isFrozenNode(item) {
-  return item.trainable === false || (finite(item.params) && item.params > 0 && item.trainable_params === 0);
-}
-
-const KEY_ARCHITECTURAL_OPS = new Set([
-  "attention", "cross_attention", "self_attention", "multi_head_attention",
-  "transformer_block", "resblock", "residual_block",
-  "conv", "conv2d", "conv1d", "conv_transpose", "conv_transpose2d",
-  "linear", "dense", "embedding", "pos_embed", "feed_forward", "mlp",
-  "pixel_shuffle", "upsample", "downsample", "avg_pool", "max_pool", "adaptive_avg_pool",
-]);
 const GLUE_CATEGORIES = new Set(["arithmetic", "shape", "activation", "spatial"]);
-
-function isKeyLayer(item) {
-  if (finite(item.params) && item.params > 0) return true;
-  if (item.category === "pretrained") return true;
-  const op = String(item.op || "").toLowerCase();
-  return KEY_ARCHITECTURAL_OPS.has(op);
-}
 
 function summarizeOps(subgraphs) {
   const counts = new Map();
@@ -232,9 +214,8 @@ function summarizeOps(subgraphs) {
       const hasParams = finite(item.params) && item.params > 0;
       const isPretrained = item.category === "pretrained";
       const op = String(item.op || "");
-      const opLower = op.toLowerCase();
       if (!hasParams && !isPretrained) {
-        if (GLUE_CATEGORIES.has(item.category) || !KEY_ARCHITECTURAL_OPS.has(opLower)) continue;
+        if (GLUE_CATEGORIES.has(item.category) || !isKeyNode(item)) continue;
       }
       const existing = counts.get(op) || {
         op,
@@ -252,6 +233,7 @@ function summarizeOps(subgraphs) {
     }
   }
   return [...counts.values()].sort((a, b) => {
+    if (a.op === "loop" || b.op === "loop") return Number(b.op === "loop") - Number(a.op === "loop");
     if (a.pretrained !== b.pretrained) return a.pretrained ? -1 : 1;
     if (b.params !== a.params) return b.params - a.params;
     return b.count - a.count || a.op.localeCompare(b.op);
@@ -276,7 +258,7 @@ const ARG_SHORT_NAMES = {
   qkv_bias: "qkv_bias",
 };
 const FALLBACK_ARG_KEYS = [
-  "model", "out_channels", "out_features", "kernel_size", "stride", "heads",
+  "steps", "experts", "top_k", "model", "out_channels", "out_features", "kernel_size", "stride", "heads",
   "hidden", "num_groups", "shape", "scale_factor", "negative_slope", "max_len",
 ];
 
@@ -471,7 +453,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
     jump.href = "#model-section";
     jump.addEventListener("click", (event) => {
       event.preventDefault();
-      document.getElementById("model-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById("model-section")?.scrollIntoView({ block: "start" });
     });
 
     el.replaceChildren(strip, jump);
@@ -565,7 +547,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       nameLink.href = `#model-net-${entry.name}`;
       nameLink.addEventListener("click", (event) => {
         event.preventDefault();
-        document.getElementById(`model-net-${entry.name}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        document.getElementById(`model-net-${entry.name}`)?.scrollIntoView({ block: "start" });
       });
       head.append(nameLink, node("span", entry.role, `model-badge model-role-${entry.role}`));
       card.append(head);
@@ -685,7 +667,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
     details.append(summary);
 
     const shapes = nodes.some((n) => n.out);
-    const keyNodes = nodes.filter(isKeyLayer);
+    const keyNodes = nodes.filter(isKeyNode);
     const canFilter = nodes.length > 16 && keyNodes.length > 0 && keyNodes.length < nodes.length;
     let showAll = !canFilter;
 
@@ -847,28 +829,26 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       }
       if (opSummary.length) {
         const chips = node("div", undefined, "model-op-chips");
-        const chipButtons = [];
+        inlineViewer?.addEventListener("highlight-op", ({ detail }) => {
+          for (const button of chips.querySelectorAll("button")) {
+            const active = button.dataset.op === detail;
+            button.classList.toggle("is-active", active);
+            button.setAttribute("aria-pressed", String(active));
+          }
+        });
         const shown = opSummary.slice(0, 8);
         for (const item of shown) {
           const frozenSuffix = item.frozenCount === item.count && item.count > 0 ? " (frozen)" : "";
           const labelText = `${item.count}× ${item.op}${frozenSuffix}`;
           const catClass = `model-op-${String(item.category || "other").replace(/[^a-z]/g, "")}`;
-          if (inlineViewer && typeof inlineViewer.highlightOp === "function") {
+          if (inlineViewer?.hasOp(item.op)) {
             const chip = node("button", labelText, `model-op-chip model-op-chip-btn ${catClass}`);
             chip.type = "button";
             chip.dataset.op = item.op;
             chip.setAttribute("aria-pressed", "false");
             const paramHint = item.params > 0 ? `${params(item.params)} params · ` : "";
             chip.title = `${paramHint}Click to locate ${item.op} in HNDL`;
-            chip.addEventListener("click", () => {
-              const active = inlineViewer.highlightOp(item.op);
-              for (const b of chipButtons) {
-                const isAct = b.dataset.op === active;
-                b.classList.toggle("is-active", isAct);
-                b.setAttribute("aria-pressed", String(isAct));
-              }
-            });
-            chipButtons.push(chip);
+            chip.addEventListener("click", () => inlineViewer.highlightOp(item.op));
             chips.append(chip);
           } else {
             const chip = node("span", labelText, `model-op-chip ${catClass}`);
@@ -1155,7 +1135,7 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       link.href = `#${heading.id}`;
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        heading.scrollIntoView({ behavior: "smooth", block: "start" });
+        heading.scrollIntoView({ block: "start" });
       });
       nav.append(link);
     }

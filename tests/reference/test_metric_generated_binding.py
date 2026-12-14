@@ -66,7 +66,7 @@ def recipe():
 def snapshot(tmp_path, config):
     trainer = ReferenceTrainer(resolve_config(config))
     trainer.artifact_identity = {'run_id': 'fixture', 'attempt_id': 'attempt'}
-    bundle = bundle_state(trainer, {'real': torch.zeros(2, 2)})
+    bundle = bundle_state(trainer, {'real': torch.zeros(2, 2)}, include_evaluation_components=True)
     path = tmp_path / 'snapshot.pt'
     torch.save(bundle, path)
     return trainer, bundle, path
@@ -130,6 +130,9 @@ def test_snapshot_retains_metric_component_dependencies_without_sampler_inputs(t
     trainer = ReferenceTrainer(resolve_config(config))
     assert set(bundle_state(trainer, {})['components']) == {'generator'}
     config['metrics']['custom']['distance']['evaluation']['generated'] = 'components.reconstruction'
+    trainer = ReferenceTrainer(resolve_config(config))
+    # Default shipped inference bundle excludes evaluation-only components; snapshot evaluation opts in.
+    assert set(bundle_state(trainer, {})['components']) == {'generator'}
     trainer, bundle, path = snapshot(tmp_path, config)
     assert set(bundle['components']) == {'generator', 'reference_copy', 'reconstruction'}
     assert bundle['example_inputs'] == {}  # Evaluation supplies its own data.

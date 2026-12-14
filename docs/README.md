@@ -12,7 +12,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Train on your own images](custom-images.md): image folders, alpha compositing, and dataset checks.
 - [Custom PyTorch modules & datasets](custom-pytorch.md): integrating custom modules, losses, and datasets.
 - [Particle LoRAs and frozen-model hosts](particle-sliders.md): routed shared banks, training ownership, checkpoints and inference.
-- [Deploying exported models](deployment.md): standalone bundles, ONNX, and inference serving with LoadedGenerator.
+- [Building and deploying models](deployment.md): `hypergan build` edge artifacts (`bundle`, `onnx`, `safetensors`, `pt`, `pt2`) and `LoadedGenerator` inference.
 - [Image-folder data](image-data.md): image folders, preprocessing and dataset checks.
 - [Image previews and samples](image-previews.md): preview grids during training and `hypergan sample`.
 - [Image FID evaluation](image-fid.md): the pinned FID protocol and its `fid` extra.
@@ -41,6 +41,7 @@ Measured, production, or exploratory model recipes under `examples/` (canonical 
 - [Logo colorization](colorization.md)
 - [RGB logo AE-GAN at 256×256](logos-ae-gan.md)
 - [Eight-color words](color-words.md)
+- [Text-to-Image ParticleGAN with SigLIP2 & Jev-Vision-0.8B](text-to-image-jev-siglip2.md)
 - [Simple StyleTransformer at 128px](simple-styletransformer.md)
 - [TransGAN 128px with the section 3.4 recipe](transgan-stable.md) and its [comparison with the official TransGAN implementation](transgan-upstream-comparison.md)
 - [Image recipe numerical controls](image-core.md): trainable and frozen components, and the numerical settings the image recipes share.

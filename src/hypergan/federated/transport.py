@@ -1444,6 +1444,8 @@ class WorkerRecord:
     sync_stall_ms_ema: float | None = None
     async_overlap_enabled: bool = False
     transport_proto: str = "tcp"
+    last_reply_version: int = 0
+    round_started: float = field(default_factory=time.monotonic, repr=False, compare=False)
 
 
 @dataclass
@@ -1474,6 +1476,7 @@ class PendingSync:
     disconnect_reason: str | None = None
     round_metrics: dict[str, Any] = field(default_factory=dict)
     abandoned: bool = False
+    claimed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1749,6 +1752,7 @@ class FederatedCoordinatorServer:
         master_batch_size: int | None = None,
         master_precision: str | None = None,
         capability_validator: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
+        admission_validator: Callable[[str | None, tuple[str | None, ...]], str | None] | None = None,
         swarm_policy: dict[str, Any] | None = None,
         contract_payload: dict[str, Any] | None = None,
         on_swarm_event: Callable[[dict[str, Any]], None] | None = None,
@@ -1872,6 +1876,7 @@ class FederatedCoordinatorServer:
             str(master_precision) if master_precision is not None else None
         )
         self._capability_validator = capability_validator
+        self._admission_validator = admission_validator
         self._swarm_policy: dict[str, Any] | None = (
             dict(swarm_policy) if swarm_policy is not None else None
         )
@@ -2854,11 +2859,15 @@ class FederatedCoordinatorServer:
         quorum: int = 1,
         grace_seconds: float = 0.0,
         max_items: int | None = None,
+        claim: bool = False,
     ) -> list[PendingSync]:
         """Non-blockingly pop pending worker syncs in FIFO order.
 
         When ``quorum > 1``, returns items only once ``len(sync_queue) >= quorum``
         or the oldest queued item has waited at least ``grace_seconds``.
+        With ``claim=True``, the caller commits to completing each item or
+        stopping the coordinator. A timed-out wait cannot free its sync ID
+        for resubmission while the training thread is applying the update.
         """
         with self._cond:
             # Drop any abandoned entries at the front before evaluating quorum/grace.
@@ -2881,6 +2890,7 @@ class FederatedCoordinatorServer:
             for _ in range(count):
                 item = self._sync_queue.popleft()
                 if not item.abandoned:
+                    item.claimed = claim
                     drained.append(item)
             return drained
 
@@ -2931,6 +2941,8 @@ class FederatedCoordinatorServer:
             if not is_unmerged:
                 self._total_syncs += 1
                 if rec is not None:
+                    rec.last_reply_version = max(rec.last_reply_version, int(master_version))
+                    rec.round_started = time.monotonic()
                     rec.sync_count += 1
                     rec.last_seen = now
                     rec.lease_deadline = now + self._worker_lease_seconds
@@ -3474,13 +3486,24 @@ class FederatedCoordinatorServer:
                                 break
                             self._cond.wait(timeout=remaining)
 
+            label_val = header.get("label") or cap_dict.get("label") or meta_dict.get("label")
+            if early_reply is None and self._admission_validator is not None:
+                # Admit under the roster lock after any snapshot wait. A joining
+                # peer already occupies a slot during its initial transfer.
+                occupied = tuple(
+                    r.label for r in self._workers.values() if r.active or r.state == "joining"
+                )
+                reason = self._admission_validator(label_val, occupied)
+                if reason is not None:
+                    early_reply = {"status": "mismatch", "error": reason}
+
+            if early_reply is None:
                 now = time.time()
                 session_id = uuid.uuid4().hex
                 stagger_peers_before = sum(
                     1 for r in self._workers.values() if r.active or r.state == "joining"
                 )
 
-                label_val = header.get("label") or cap_dict.get("label") or meta_dict.get("label")
                 hostname_val = header.get("hostname") or cap_dict.get("hostname") or meta_dict.get("hostname")
                 gpu_name_val = cap_dict.get("gpu_name") or meta_dict.get("gpu_name")
                 gpu_count_raw = cap_dict.get("gpu_count", meta_dict.get("gpu_count", 0))
@@ -4456,9 +4479,9 @@ class FederatedCoordinatorServer:
             assert pending is not None
             signaled = pending.reply_event.wait(timeout=self._sync_timeout)
             if not signaled:
-                timed_out = False
                 with self._cond:
-                    if not pending.reply_event.is_set():
+                    timed_out = not pending.reply_event.is_set()
+                    if timed_out and not pending.claimed:
                         pending.abandoned = True
                         self._inflight_syncs.pop(id(pending), None)
                         if pending.sync_id is not None and self._inflight_sync_ids.get(pending.sync_id) is pending:
@@ -4470,7 +4493,6 @@ class FederatedCoordinatorServer:
                         rec = self._workers.get(worker_id)
                         if rec is not None and rec.active and rec.state == "syncing":
                             rec.state = "training"
-                        timed_out = True
                 if timed_out:
                     return self._send_reply(
                         responder,

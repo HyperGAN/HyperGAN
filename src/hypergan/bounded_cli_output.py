@@ -488,8 +488,8 @@ class TrainingOutput:
                     lines.append(f"  {best_label}    {best_str}")
                 lines.append(f"  Checkpoint:  {ckpt_path}")
                 if run_dir:
-                    export_ckpt = "best" if has_best else "latest"
-                    lines.append(f"  Export:      hypergan export {run_dir} --checkpoint {export_ckpt}")
+                    build_ckpt = "best" if has_best else "latest"
+                    lines.append(f"  Build:       hypergan build {run_dir} --checkpoint {build_ckpt}")
                     dash_url = dashboard_url if dashboard_url is not None else self.dashboard_url
                     if dash_url is None and self.viewer_enabled is not False:
                         no_server = "--no-server" in sys.argv or (

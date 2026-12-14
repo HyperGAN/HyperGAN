@@ -27,6 +27,7 @@ from .config import (
     TRANSPORTS,
     WIRE_COMPRESSIONS,
     WIRE_DTYPES,
+    AcceptedSyncGoal,
     FederatedConfig,
     parse_island_spec,
     register_federated_merge_rule_name,
@@ -36,6 +37,7 @@ from .config import (
 )
 
 _RUNTIME_SUBMODULES: tuple[str, ...] = (
+    "embedded",
     "guard",
     "state",
     "merge",
@@ -48,6 +50,8 @@ _RUNTIME_SUBMODULES: tuple[str, ...] = (
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EmbeddedMaster": ("embedded", "EmbeddedMaster"),
+    "EmbeddedWorker": ("embedded", "EmbeddedWorker"),
     "GuardDecision": ("guard", "GuardDecision"),
     "StrikeResult": ("guard", "StrikeResult"),
     "SwarmSubmissionGuard": ("guard", "SwarmSubmissionGuard"),
@@ -59,6 +63,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "AcceptedSyncGoal",
+    "EmbeddedMaster",
+    "EmbeddedWorker",
     "ROLES",
     "MERGE_RULES",
     "STALENESS_MODES",

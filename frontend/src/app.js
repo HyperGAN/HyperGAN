@@ -1,7 +1,7 @@
 import { evaluationShelf } from "./evaluations.js";
 import { modelPanel } from "./model.js";
 import { buildSwarmMarkLines, mergeSwarmEvents, swarmPanel } from "./swarm.js";
-import { chartColors as colors, chartOptions, init } from "./chart.js";
+import { chartColors as colors, chartOptions, init, syncChartTheme } from "./chart.js";
 import {
   attemptsAfterLoad,
   canCoarsen,
@@ -220,6 +220,13 @@ const evaluations = evaluationShelf(api, base);
 const model = modelPanel(api, base, { catalog: () => state.catalog, onPlot: plotMetric });
 // The Federated Swarm section tracks heterogeneous islands, guard outliers, and live heartbeats.
 const swarm = swarmPanel();
+window.addEventListener("viewer-theme-change", () => {
+  syncChartTheme();
+  if (!state.catalog) return;
+  render();
+  evaluations.setSwarmMarkers(state.swarmEvents, state.swarmMarkerMode);
+  swarm.renderCharts();
+});
 
 function metricDefinitions() {
   return state.catalog?.metrics || {};
@@ -292,7 +299,7 @@ function plotMetric(id) {
     syncUrlState();
     reconfigure();
   }
-  $("learning-curves")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  $("learning-curves")?.scrollIntoView({ block: "start" });
   if (replaced) {
     // Kept past the reload, which otherwise clears the notice.
     state.loadedNotice = `Showing ${id} in place of ${replaced}; a view charts at most 8 series.`;
@@ -377,6 +384,12 @@ function updateTotalStepsSubtext(run, active) {
       : null;
   const stopOnEff = Boolean(fed && fed.stop_on === "effective_steps" && effSteps !== null);
   const progressStep = stopOnEff ? effSteps : masterStep;
+  const progress = $("training-progress");
+  progress.hidden = !Number.isFinite(progressStep) || !(Number.isFinite(run.total_steps) && run.total_steps > 0);
+  if (!progress.hidden) {
+    progress.max = run.total_steps;
+    progress.value = progressStep;
+  }
 
   if (fed && effSteps !== null) {
     const parts = [];
@@ -580,6 +593,7 @@ function updateRun(run, { skipSwarm = false } = {}) {
   syncEvaluationsJumpAndFid();
   $("run-name").textContent =
     run.config?.name || run.name || "Training experiment";
+  document.title = `${$("run-name").textContent} · HyperGAN`;
   if ($("run-id").textContent !== run.run_id) {
     $("run-id").textContent = run.run_id;
     $("run-id-status").textContent = "";
@@ -2375,6 +2389,22 @@ $("copy-run-id").addEventListener("click", async () => {
 });
 
 if ($("section-nav")) {
+  const links = [...$("section-nav").querySelectorAll("a")];
+  const updateLocation = () => {
+    const current = links.filter((link) => !link.hidden &&
+      $(link.hash.slice(1))?.getBoundingClientRect().top <= 76).at(-1) || links[0];
+    if (current.hasAttribute("aria-current")) return;
+    for (const link of links) {
+      if (link === current) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+    const nav = $("section-nav");
+    if (nav.scrollWidth > nav.clientWidth) {
+      nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
+    }
+  };
+  window.addEventListener("scroll", updateLocation, { passive: true });
+  new ResizeObserver(updateLocation).observe($("workspace"));
   $("section-nav").addEventListener("click", (event) => {
     const link = event.target.closest("a[href^='#']");
     if (!link) return;
@@ -2385,7 +2415,7 @@ if ($("section-nav")) {
     try {
       history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
     } catch {}
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.scrollIntoView({ block: "start" });
   });
 }
 

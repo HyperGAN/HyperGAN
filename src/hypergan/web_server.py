@@ -38,7 +38,7 @@ from .web_session import LocalSession
 
 STATIC_ASSETS = {
     'index.html', 'app.js', 'view-worker.js', 'style.css', 'runs.js', 'runs.css', 'logo.png',
-    'brand.css', '255labs-tokens.css', '255labs-lockup.svg',
+    'brand.css', 'theme.js', '255labs-tokens.css', '255labs-lockup.svg',
     'manrope-latin-variable.woff2', 'ibm-plex-mono-latin-400.woff2',
 }
 
@@ -637,12 +637,13 @@ def render_run_index_html(runs: list[dict], runs_root: Path, *, login: bool = Fa
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#101110">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#090A0B">
   <title>HyperGAN Runs — Observatory</title>
   <link rel="icon" type="image/png" href="/assets/logo.png">
   <link rel="stylesheet" href="/assets/brand.css">
   <link rel="stylesheet" href="/assets/runs.css">
+  <script src="/assets/theme.js"></script>
   <script src="/assets/runs.js" defer></script>
 </head>
 <body>
@@ -650,21 +651,30 @@ def render_run_index_html(runs: list[dict], runs_root: Path, *, login: bool = Fa
     <a class="brand" href="/" aria-label="HyperGAN home"><img class="brand-mark" src="/assets/logo.png" width="30" height="30" alt="" />HyperGAN<span class="brand-separator">/</span><span class="brand-detail">EXPERIMENTS</span></a>
     <span class="root-path" title="{root}">{root}</span>
     <span id="live-indicator" class="{indicator_cls}" role="status"><i aria-hidden="true"></i><span id="refresh-status">{initial_status}</span></span>
+    <button id="theme-toggle" type="button" hidden aria-label="Switch theme">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+        <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+        <path class="moon" d="M21 13A9.2 9.2 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
+      </svg>
+    </button>
   </header>
   <main class="container">
     <div class="page-heading">
       <div>
-        <span class="eyebrow">WORKSPACE OBSERVATORY</span>
+        <span class="eyebrow">WORKSPACE / OVERVIEW</span>
         <h1>Training runs</h1>
-        <p>Find an experiment and follow its progress.</p>
       </div>
       <div class="refresh-controls">
+        <div class="quick-filters" role="group" aria-label="Quick filters" hidden>
+          <button type="button" class="btn" data-filter="running" aria-pressed="false"><strong></strong> Running</button>
+          <button type="button" class="btn" data-filter="failed" aria-pressed="false"><strong></strong> Failed</button>
+        </div>
         <button id="refresh" type="button" class="btn">Refresh</button>
       </div>
     </div>
     <div class="controls" role="search" aria-label="Find training runs">
       <label class="search-control" for="search">Search runs
-        <input type="search" id="search" placeholder="Name, slug, or ID" autocomplete="off"></label>
+        <input type="search" id="search" placeholder="Name, slug, ID or host" autocomplete="off"></label>
       <div class="control"><label for="status-filter">Status</label><select id="status-filter">
         <option value="">All statuses</option>
         <option value="running">Running</option>

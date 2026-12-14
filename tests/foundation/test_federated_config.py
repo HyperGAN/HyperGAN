@@ -31,6 +31,7 @@ from hypergan.federated import (
     STALENESS_MODES,
     STOP_ON_MODES,
     WIRE_DTYPES,
+    AcceptedSyncGoal,
     FederatedConfig,
     parse_island_spec,
     register_federated_merge_rule_name,
@@ -39,6 +40,41 @@ from hypergan.federated import (
 )
 from hypergan.model_file import ModelFileError, lower
 from hypergan.schema_info import get_schema
+
+
+# ==============================================================================
+# Embedded stopping rule
+# ==============================================================================
+
+
+def test_accepted_sync_goal_requires_both_minima_and_honors_the_cap():
+    goal = AcceptedSyncGoal(min_master_steps=3, min_accepted_syncs=5, max_master_steps=6)
+    assert goal.stop_reason({"master_step": 2, "accepted_syncs": 8}) is None
+    assert goal.stop_reason({"master_step": 3, "accepted_syncs": 4, "worker_steps": 12}) is None
+    assert goal.stop_reason({"master_step": 3, "accepted_syncs": 7}) == "target_met"
+    assert goal.stop_reason({"master_step": 6, "accepted_syncs": 5}) == "target_met"
+    assert goal.stop_reason({"master_step": 6, "accepted_syncs": 0}) == "max_master_steps"
+    assert goal.stop_reason({"master_step": 7, "accepted_syncs": 4}) == "max_master_steps"
+
+
+@pytest.mark.parametrize("change", [
+    {"min_master_steps": -1}, {"min_accepted_syncs": True}, {"min_accepted_syncs": -1},
+    {"max_master_steps": 0}, {"max_master_steps": 4.5}, {"max_master_steps": 2},
+])
+def test_accepted_sync_goal_rejects_bad_limits(change):
+    limits = {"min_master_steps": 3, "min_accepted_syncs": 2, "max_master_steps": 4}
+    with pytest.raises(ValueError, match=next(iter(change))):
+        AcceptedSyncGoal(**{**limits, **change})
+
+
+@pytest.mark.parametrize("status", [
+    {"master_step": 1}, {"accepted_syncs": 0}, {"master_step": True, "accepted_syncs": 0},
+    {"master_step": 1, "accepted_syncs": -1},
+])
+def test_accepted_sync_goal_requires_valid_counters(status):
+    goal = AcceptedSyncGoal(min_master_steps=1, min_accepted_syncs=0, max_master_steps=1)
+    with pytest.raises(ValueError):
+        goal.stop_reason(status)
 
 
 # ==============================================================================
@@ -823,6 +859,8 @@ assert cfg.bind == '127.0.0.1:0'
 assert cfg.islands == ('0,1', '2,3')
 assert fed.parse_island_spec('0,1', None) == ('0', '1')
 assert fed_cfg.validate_federated_table({'role': 'master'})['role'] == 'master'
+goal = fed.AcceptedSyncGoal(min_master_steps=1, min_accepted_syncs=0, max_master_steps=1)
+assert goal.stop_reason({'master_step': 1, 'accepted_syncs': 0}) == 'target_met'
 
 resolved = resolve_config({'federated': {'role': 'master', 'sync_every_steps': 50}})
 assert fingerprint(resolved) == fingerprint(resolve_config({}))

@@ -21,14 +21,25 @@ use([
   MarkPointComponent,
   CanvasRenderer,
 ]);
-export const chartColors = [
-  "#d7ff3f", // Signal
-  "#aacbfa", // Sky
-  "#d7bdf6", // Lilac
-  "#f0b28a", // Semantic warning / additional data series
-  "#f1f2ea", // Paper
-  "#a0a69a", // Stone
-];
+// Canvas cannot resolve CSS custom properties. Read once per theme change,
+// keeping DOM-free defaults for the Node chart tests.
+export const palette = {};
+export let chartColors;
+export function syncChartTheme() {
+  const styles = typeof document === "undefined" ? null : getComputedStyle(document.documentElement);
+  const token = (name, fallback) => styles?.getPropertyValue(`--${name}`).trim() || fallback;
+  Object.assign(palette, {
+    bg: token("bg", "#090a0b"), surface2: token("surface-2", "#202225"),
+    line: token("line", "#2b2d31"), lineStrong: token("line-strong", "#747981"),
+    ink: token("ink", "#f5f6f4"), muted: token("muted", "#a7abb1"),
+    accent: token("accent", "#d7ff3f"), blue: token("blue", "#aacbfa"),
+    lilac: token("lilac", "#d7bdf6"), live: token("live", "#b9e4a0"),
+    warn: token("warn", "#f2d18b"), danger: token("danger", "#ffb4a6"),
+  });
+  chartColors = [palette.accent, palette.blue, palette.lilac, palette.warn, palette.live, palette.danger];
+}
+syncChartTheme();
+
 const stepTooltip = (entries) => {
   if (!Array.isArray(entries)) {
     if (entries && typeof entries === "object") {
@@ -55,23 +66,23 @@ export function chartStyle(formatter) {
     tooltip: {
       trigger: "axis",
       renderMode: "richText",
-      backgroundColor: "#22251f",
-      borderColor: "#7c8471",
-      textStyle: { color: "#f1f2ea", fontSize: 10 },
+      backgroundColor: palette.surface2,
+      borderColor: palette.lineStrong,
+      textStyle: { color: palette.ink, fontSize: 12 },
       formatter: formatter || stepTooltip,
     },
     xAxis: {
       type: "value",
-      axisLabel: { color: "#a0a69a", fontSize: 9 },
-      axisLine: { lineStyle: { color: "#35392f" } },
+      axisLabel: { color: palette.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: palette.line } },
       splitLine: { show: false },
       axisTick: { show: false },
     },
     yAxis: {
       type: "value",
       scale: false,
-      axisLabel: { color: "#a0a69a", fontSize: 9 },
-      splitLine: { lineStyle: { color: "#35392f" } },
+      axisLabel: { color: palette.muted, fontSize: 11 },
+      splitLine: { lineStyle: { color: palette.line } },
       axisLine: { show: false },
     },
   };
@@ -94,10 +105,10 @@ function attachOverlays(outSeries, { markLines, markPoints, symlog = false } = {
         label: {
           show: true,
           position: "insideEndTop",
-          fontSize: 9,
-          color: "#f1f2ea",
-          backgroundColor: "#22251f",
-          borderColor: "#7c8471",
+          fontSize: 11,
+          color: palette.ink,
+          backgroundColor: palette.surface2,
+          borderColor: palette.lineStrong,
           borderWidth: 1,
           padding: [2, 5],
           borderRadius: 3,

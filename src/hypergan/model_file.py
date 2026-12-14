@@ -58,11 +58,12 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
+from .build.spec import BUILD_FIELDS, normalize_build_config
 from .network_config import read_source
 
 FORMAT = 'hypergan-model/1'
 TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
-             'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'run', 'aggregation', 'federated', 'extends'}
+             'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'build', 'run', 'aggregation', 'federated', 'extends'}
 
 CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'export_bundle'}
 ROLES = ('generator', 'critic', 'encoder', 'auxiliary')
@@ -835,6 +836,14 @@ class _Lowering:
         except ValueError as exc:
             raise ModelFileError(f'checkpoints.{exc}') from None
 
+    def build(self, table):
+        """Validate observation-only [build] defaults without affecting run fingerprints."""
+        _table(table, 'build', BUILD_FIELDS)
+        try:
+            return normalize_build_config(table)
+        except ValueError as exc:
+            raise ModelFileError(str(exc)) from None
+
     def federated(self, table):
         """Validate [federated] using the canonical federated config validator."""
         from .federated.config import FEDERATED_FIELDS, validate_federated_table
@@ -893,6 +902,8 @@ class _Lowering:
             recipe.setdefault('metrics', {})['every_steps'] = 10
         if 'checkpoints' in raw:
             recipe['checkpoints'] = self.checkpoints(raw['checkpoints'])
+        if 'build' in raw:
+            recipe['build'] = self.build(raw['build'])
         if 'aggregation' in raw:
             _table(raw['aggregation'], 'aggregation', AGGREGATION_FIELDS)
             agg = deepcopy(raw['aggregation'])
@@ -931,6 +942,8 @@ def lower(raw, base=None):
         res = deepcopy(raw) if isinstance(raw, dict) else raw
         if isinstance(res, dict) and 'checkpoints' in res:
             res['checkpoints'] = normalize_checkpoint_policy(res['checkpoints'])
+        if isinstance(res, dict) and 'build' in res:
+            res['build'] = normalize_build_config(res['build'])
         return res
     return _Lowering(raw, base).run()
 

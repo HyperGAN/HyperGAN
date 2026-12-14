@@ -422,7 +422,7 @@ def test_ci_pages_release_dockerfile_and_manifest_hardening(tmp_path, monkeypatc
     assert "github.head_ref == 'develop'" not in ci
     assert "benchmarks/whitepaper" in ci
     # PARTICLEGAN_SOURCE install must come AFTER wheel[train,...] install.
-    wheel_install_idx = ci.index("[train,image,cifar,fid,web,test]")
+    wheel_install_idx = ci.index("[train,build,image,cifar,fid,web,test]")
     pg_install_idx = ci.index("install_particlegan.py")
     assert pg_install_idx > wheel_install_idx
     # InceptionFID verification must actually import scipy.linalg & torch_fidelity and compute frechet_distance.
@@ -669,9 +669,9 @@ def test_docs_and_site_version_preset_drift_resolved():
     assert "111 fields" not in llms
     assert "112 fields" not in llms
     assert "113 fields" not in llms
-    assert "178 fields" in llms
-    assert "ParticleGAN (`0.18.0`, `unified_v20`)" in llms
-    assert "HNDL (`0.18.0`)" in llms
+    assert "191 fields" in llms
+    assert "ParticleGAN (`0.18.1`, `unified_v20`)" in llms
+    assert "HNDL (`0.19.1`)" in llms
     assert "89 HNDL operators" in llms
 
     readme_line20 = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[19]

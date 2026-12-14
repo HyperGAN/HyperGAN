@@ -5,7 +5,7 @@ from pathlib import Path
 
 CORE_ASSETS = (
     'app.js', 'index.html', 'style.css', 'view-worker.js', 'runs.js', 'runs.css',
-    'brand.css', '255labs-tokens.css', '255labs-lockup.svg',
+    'brand.css', 'theme.js', '255labs-tokens.css', '255labs-lockup.svg',
     'manrope-latin-variable.woff2', 'ibm-plex-mono-latin-400.woff2',
 )
 

@@ -20,7 +20,7 @@ def capture_evaluation_state(trainer, identity):
             artifact_identity=copy.deepcopy(identity))
         # Evaluation supplies its own explicit conditioning/data. No current
         # training batch or live model crosses the supervised worker boundary.
-        return _freeze_cpu_state(bundle_state(snapshot, {}))
+        return _freeze_cpu_state(bundle_state(snapshot, {}, include_evaluation_components=True))
     finally:
         restore_rng(rng)
         for name, value in streams.items():

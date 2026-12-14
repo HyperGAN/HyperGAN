@@ -54,9 +54,25 @@ cadences use that same unit. Steps/s measures completed global training updates;
 samples/s multiplies that rate by the global batch size, which already includes
 every rank.
 
-When serving a workspace or runs directory (or when runs are registered in the global registry), the Web Observatory exposes both the multi-run dashboard and per-run observatories:
+Use the theme button in the header to switch between dark and light mode.
+Both pages remember your preference in this browser when local storage is available.
+Switching themes redraws the charts without reconnecting the live stream.
 
-- **`GET /` (Global Runs Dashboard)**: Lists discovered and registered runs with labeled search (name, slug, or ID), status filters, result counts, and clear-filter feedback. Complete includes `completed`; Stopped includes `interrupted` and cancelled runs. Creation times appear in the browser's time zone, with UTC timestamps in tooltips; missing recorded times show `Unknown`. Sort newest first (default), oldest first, or by name. The responsive table becomes run cards on narrow screens. While the tab is visible, `/api/runs` refreshes every 3 seconds, including empty dashboards, adding and removing runs and updating progress, throughput (`it/s`), disk usage, and available controls without resetting filters. A Refresh button and visible failure/retry messages support recovery. FID columns are omitted from this overview.
+The **Training runs** dashboard at `GET /` lists discovered and registered runs.
+Search by name, slug, ID or remote host. The **Running** and **Failed** counts
+follow your search. Select either count to filter the table and select it again
+to clear that status. **Complete** includes completed runs, and **Stopped**
+includes interrupted and cancelled runs. Sort by creation time, name, FID,
+progress, speed or disk use. Creation times use the browser's time zone with
+UTC in the tooltip. Missing times show `Unknown`.
+
+The dashboard refreshes every three seconds while visible. You can also select
+**Refresh** to retry immediately. The table becomes a list of cards on narrow
+screens. Open a run, then use your browser's Back button to return to the same
+search, status and sort order.
+
+The dashboard and per-run pages use the following routes.
+
 - **`GET /api/runs` and `GET /api/v1/runs`**: Returns a JSON array of all discovered/registered runs with their `run_id`, `short_id`, `slug`, `name`, `status`, `active`, `running`, `pid`, `created_at`, `step`, `total_steps`, `steps_per_second`, `latest_fid`, `best_fid`, `best_step`, `disk_bytes`, `disk_formatted`, `run_dir`, and `url`. `created_at` is an ISO 8601 UTC timestamp from recorded creation metadata or the first launch receipt (`launch/0001.json`), or `null` when unavailable. It does not use the manifest's modification time, which changes during training. FID fields remain available to API clients.
 - **`GET /runs/<id_or_slug_or_tag>`**: Opens the per-run Web Observatory UI for any run addressed by its full `run_id`, 8-character `short_id`, Docker-style `slug` (e.g. `fleet-hawk`), custom tag (`hypergan tag <run> <tag>`, stored in the run's `tag.json`), or directory name. Automatically ensures built-in scalar projections are up to date before serving.
 - **`POST /api/runs/<id>/checkpoint` (and `POST /api/v1/runs/<id>/checkpoint`)**: Submits an idempotent, attempt-bound durable checkpoint request to an active run at the next completed update boundary (returns HTTP 400 if the run is not active). Accepts an optional JSON body `{"request_id": "...", "attempt_id": "..."}`.
@@ -409,8 +425,8 @@ Learning curves and printed on the CLI progress line; see
 
 ### Model tab
 
-Beside **Metrics**, the **Model** tab (`#model` links straight to it) shows what
-the run trains, read from the configuration recorded in its manifest:
+Choose **Model & configuration** in the section navigation or open the run
+with `#model` to inspect the recorded configuration.
 
 - **GAN formulation**: ParticleGAN as the formulation provider, its recorded
   package version and recipe-snapshot status, plus the prior. Formulation
@@ -423,14 +439,21 @@ the run trains, read from the configuration recorded in its manifest:
 - **Optimizers & hyperparameters**: generator, prior and critic groups,
   learning-rate schedule, noise and EMA. A Gaussian or frozen
   (`learnable = false`) prior has no prior group.
-- **Networks**: one card per component with its role, input → output contract,
-  matched source file, parameter totals, a per-layer table (op, output shape,
-  parameters, source line, grouped by the source's comment paragraphs) and the
-  raw HNDL source.
+- **Networks** shows the role, input and output shapes, and trainable and frozen
+  parameter counts for each component. Select an HNDL line for the exact counts
+  and arguments. Use **Key ops** to fold smaller operations or **Table** to see
+  every recorded node, including nodes without a source line.
 - **Data & training**: the remaining settings and configuration warnings.
 
-The per-layer table needs torch and hndl, so the viewer never computes it:
-training writes `RUN/model.json` when it builds the networks. For runs started
+Find HNDL source text or a node ID in the network's search box. Enter and
+Shift+Enter move between matching lines. Escape clears the search. Select
+a structured `loop` call and choose **Loop body** to inspect its layers.
+**Caller** returns to the call site. The step label shows the configured
+iteration count. Loop and block-MoE parameters include their nested layers,
+and shared weights count once in the network total. **Copy** uses the displayed
+source without the shape and parameter columns.
+
+The per-layer table needs torch and hndl. Training writes `RUN/model.json` when it builds the networks. For runs started
 before that, record it once with
 
 ```bash

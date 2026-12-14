@@ -7,7 +7,7 @@
 
 **Train generative models. Follow their progress. Export the result.**
 
-[![PyPI v2.5.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
+[![PyPI v2.6.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
 [![Python 3.11–3.14](https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776ab)](https://pypi.org/project/hypergan/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a)](https://github.com/HyperGAN/HyperGAN/blob/master/LICENSE)
 [![CI](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml/badge.svg)](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v20`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 129 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and export standalone EMA generators for serving.
+HyperGAN 2.6.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v20`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 131 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
 
 ![HyperGAN logo colorization: grayscale HG to a 4×4 colorized grid](https://raw.githubusercontent.com/HyperGAN/HyperGAN/master/docs/assets/hypergan-colorizer-banner.png)
 
@@ -32,7 +32,7 @@ HyperGAN 2.5.0 trains generative models from declarative `hypergan-model/1` TOML
 | **v12 Whitepaper Benchmarks** | Pure-HNDL `unified_v12` vs `Adam + R1` matrix across 11 EMA bundles (`InceptionSuite` + `DINOv2Suite`, 50k samples): `0` NaNs / `0` collapses with zero overrides, beats `Adam + R1` on unnormalized 13.5M scratch ResNet-GAN (**FID `150.63`** vs `314.03`), plus full diagnostic audit | [Benchmark & diagnostic report](https://github.com/HyperGAN/HyperGAN/blob/master/docs/benchmarks.md) |
 | **CIFAR-10 32×32 Benchmarks** | `cifar10-tiny-transformer`: **FID-50k `14.56`** @ 15k steps (BISPF) · **`15.16`** @ 12.5k steps (EMPF, `3.32 steps/s`) on 2× RTX A6000, global batch 256 | [CIFAR recipes & results](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cifar-recipe.md) |
 | **Multi-GPU NCCL Scaling** | **2.20×** single-GPU throughput (`1,517.19 img/s`, 110.2% efficiency) on 2× RTX A6000 at global batch 256 (`0.79×` at batch 64) | [Scaling measurements](https://github.com/HyperGAN/HyperGAN/blob/master/docs/scaling-benchmark.md) |
-| **4 Standalone Export Formats** | Privacy-clean EMA generator exports to Python `bundle` (`.pt`), PyTorch `pt2`, `onnx`, and `safetensors` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
+| **Verified Edge-Compute Builds** | Privacy-clean EMA generator builds (`hypergan build`) to canonical `hypergan-artifact/1` bundles (`bundle`), offline WebGPU/WASM apps + `hypergan-web.mjs` SDK (`web`), game-engine kits (`unity`, `unreal`, `godot`), Opset-20 `onnx` (FP32/FP16), PyTorch `pt2`, `safetensors`, and standalone `pt` | [Deployment guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) |
 
 ---
 
@@ -48,7 +48,7 @@ Use Python 3.12+ for the tested training runtime. Lightweight package checks cov
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan[all]==2.5.0"
+python -m pip install "hypergan[all]==2.6.0"
 hypergan --help
 python -m hypergan --version
 ```
@@ -57,7 +57,7 @@ python -m hypergan --version
 
 ```sh
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
-python -m pip install "hypergan[all]==2.5.0"
+python -m pip install "hypergan[all]==2.6.0"
 ```
 
 ### From a Source Checkout
@@ -85,40 +85,35 @@ For a local CPU correctness fixture from source, install the CPU PyTorch wheel i
 
 ## 60-Second Quickstart
 
-The core install can scaffold and validate `gaussian-grid`. For image templates using `defaults = "particlegan"`, install the `train` extra (included in `all`) so structural validation can read the installed ParticleGAN preset.
+### Save a CPU checkpoint
 
-Explore starter templates (`dcgan`, `tiny-transformer`, `resnet`, `gaussian-grid`) and packaged wheel recipes:
-
-```sh
-hypergan new --list
-hypergan recipes
-```
-
-Scaffold a project workspace (`hypergan.toml`, `runs/`, and `configs/<template>.toml`). When `--dataset` points at an image folder, `hypergan new` inspects image headers without loading pixels into RAM, auto-detects the resolution (`32`, `64`, `128`, or `256`) and color mode (`RGB` or `L`), and sizes the HNDL generator and critic automatically:
+With Torch installed as above, install the training extra and try the self-contained 2D toy. The core install alone supports the first two HyperGAN commands.
 
 ```sh
-# Image GAN project sized automatically from a folder of images
-hypergan new --project my_gan --dataset ./images
-
-# Or specify an explicit template and resolution (or 2D toy fixture on CPU)
-hypergan new --project my_transformer --template tiny-transformer --resolution 64
+python -m pip install "hypergan[train]"
 hypergan new --project my_toy --template gaussian-grid --device cpu
+hypergan validate my_toy/configs/gaussian-grid.toml
+hypergan train my_toy/configs/gaussian-grid.toml --steps 1 --checkpoint-every 1 --run-dir runs/toy --no-server
+hypergan status runs/toy
 ```
 
-Validate the generated `format = "hypergan-model/1"` configuration before launching training:
+Check for step 1 in `runs/toy/checkpoints/latest.json`. Use `hypergan new --list` for starter templates and `hypergan recipes` for packaged recipes.
+
+### Try your own images
+
+Start with a folder named `images/` containing at least two RGB PNG or JPEG files. Install `hypergan[train,image]` or `hypergan[all]` before creating the project. Pillow reads the headers during setup and ParticleGAN supplies the image training preset.
 
 ```sh
-# Fast structural validation (no Torch imports)
-hypergan validate my_gan/configs/dcgan.toml
-hypergan validate my_gan
-
-# Validate with inline overrides and emit resolved JSON
-hypergan validate my_gan/configs/dcgan.toml -s train.batch_size=32 -s optimizer.lr=0.0002 --json
-
-# Verify image dataset inventory/hashes (--data) and construct networks in a worker (--runtime)
+python -m pip install "hypergan[train,image]"
+hypergan new --project my_gan --template dcgan --dataset ./images --resolution 32 --device cpu
 hypergan validate my_gan/configs/dcgan.toml --data
 hypergan validate my_gan/configs/dcgan.toml --runtime
+hypergan train my_gan/configs/dcgan.toml -s train.batch_size=2 --steps 1 --run-dir runs/images --no-server
 ```
+
+Omit `--resolution` to size the networks from image headers. Use `--data` to check the image inventory and `--runtime` to construct the trainer. The one-step training command also exercises batch loading, forward passes and an optimizer update.
+
+The `conditional` and `paired-image` starters use an ordinary image folder for restoration. The `low_resolution` network averages each 2×2 block and scales the result back up. Both the generator and critic receive this condition alongside the full-resolution training target. The paired starter adds an L1 reconstruction loss. For external pairs, use a data factory returning aligned `real` and `condition` tensors, change both condition bindings to `batch.condition` and remove `networks.low_resolution`. The `colorization` starter derives its grayscale input from RGB targets.
 
 ---
 
@@ -175,7 +170,7 @@ hypergan model baseline-dcgan32 --write   # build on meta device and save RUN/mo
 hypergan resume baseline-dcgan32 --steps 2000
 ```
 
-### Sampling, Evaluation & Standalone Export
+### Sampling, Evaluation & Building Artifacts
 
 ```sh
 # Draw fresh samples from the EMA generator (writes PNG grid for image models or JSON)
@@ -188,11 +183,13 @@ hypergan sample logos-colorization-128 --input docs/assets/hg-bw-128.png --count
 hypergan eval baseline-dcgan32
 hypergan evaluate baseline-dcgan32 --metric sample_diversity
 
-# Export the EMA inference bundle and its SHA-256 digest
-hypergan export baseline-dcgan32 --checkpoint latest -o exported_model.pt
+# Build a verified edge-compute artifact bundle, browser WebGPU/WASM + game kits, or standalone EMA .pt
+hypergan build baseline-dcgan32 --checkpoint latest
+hypergan build baseline-dcgan32 -t bundle,web,unity,unreal,godot --checkpoint latest
+hypergan build baseline-dcgan32 -t pt --checkpoint latest -o exported_model.pt
 ```
 
-For HNDL bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide includes separate load commands for Python bundles, PT2, ONNX Runtime and SafeTensors. [Serve an exported generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
+For HNDL `.pt` bundles, install HyperGAN, Torch, NumPy and HNDL on the serving host. The deployment guide covers `hypergan-artifact/1` edge bundles (`bundle`), offline WebGPU/WASM apps & `hypergan-web.mjs` SDK (`web`), thin game-engine kits (`unity`, `unreal`, `godot`), Opset-20 ONNX Runtime (`onnx`), PyTorch `pt2`, SafeTensors (`safetensors`), and standalone Python `.pt` bundles (`pt`). [Build & serve a generator](https://github.com/HyperGAN/HyperGAN/blob/master/docs/deployment.md) · [Upgrade an alpha run](https://github.com/HyperGAN/HyperGAN/blob/master/docs/migration.md)
 
 ### Comparing Runs & Multi-GPU Job Queue
 
@@ -268,7 +265,7 @@ Multi-host training is experimental. The two-node A10 smoke exercised the intern
 
 ## Python Developer API (`import hypergan as hg`)
 
-Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (129 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
+Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (131 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
 
 ```python
 import hypergan as hg
@@ -291,10 +288,10 @@ def main():
     manifest = hg.inspect("exp1")           # dict of the run's manifest.json
     hg.tag("exp1", "my-best-gan")
 
-    # 3. Sample, export, and reload standalone generator
+    # 3. Sample, build, and reload standalone generator
     sample = hg.sample("my-best-gan", count=8, seed=42)
-    bundle_path = hg.export("my-best-gan", checkpoint="latest")
-    generator = hg.load_bundle(bundle_path, device="cuda")    # nn.Module LoadedGenerator
+    built = hg.build("my-best-gan", targets=("pt",), checkpoint="latest")
+    generator = hg.load_bundle(built, device="cuda")          # nn.Module LoadedGenerator
     samples = generator.sample(count=16, seed=42)
     walk = generator.interpolate(seed_a=100, seed_b=200, steps=10, mode="slerp")
 
@@ -339,14 +336,14 @@ Explore the full documentation on [hypergan.github.io/HyperGAN](https://hypergan
 
 ## Development and Migration
 
-HyperGAN uses **Foldlite DB** (`foldlitedb>=0.5.2,<0.6`) for append-only event journals, `.fold` views, and shared Rust/WASM reducers:
+HyperGAN uses **Foldlite DB** (`foldlitedb>=0.6.0,<0.7`) for append-only event journals, `.fold` views, and shared Rust/WASM reducers:
 
 ```sh
-python -m pip install "foldlitedb>=0.5.2,<0.6"
+python -m pip install "foldlitedb>=0.6.0,<0.7"
 python -m pip install -e '.[dev,web]'
 ```
 
-For testing unpublished Foldlite revisions in CI or local development, set `FOLDLITEDB_SOURCE` to an accessible wheel URL, a pip source reference pinned to an exact revision, or a local Foldlite checkout path; when unset, `foldlitedb>=0.5.2,<0.6` is installed from the configured package index. See the [Foldlite integration and cache contract](https://github.com/HyperGAN/HyperGAN/blob/master/docs/foldlitedb.md).
+For testing unpublished Foldlite revisions in CI or local development, set `FOLDLITEDB_SOURCE` to an accessible wheel URL, a pip source reference pinned to an exact revision, or a local Foldlite checkout path; when unset, `foldlitedb>=0.6.0,<0.7` is installed from the configured package index. See the [Foldlite integration and cache contract](https://github.com/HyperGAN/HyperGAN/blob/master/docs/foldlitedb.md).
 
 Install `.[dev,train,image,web]` in the tested runtime environment, then run `python -m pytest` for CPU and lightweight correctness tests. That default selection deselects the `heavy` marker, which gates tests that start real subprocesses, multi-rank jobs, and worker services; run those deliberately with `python -m pytest -m heavy`. The default run covers `tests/foundation`, `tests/reference`, `tests/unit`, `tests/playbooks`, `tests/e2e`, and `tests/e2e_integration`; the viewer, browser, reducer, and CUDA tiers need extra dependencies or hardware and are run by path. [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/master/tests/README.md) lists every tier and how to run it; see also [CUDA execution and validation](https://github.com/HyperGAN/HyperGAN/blob/master/docs/cuda.md) and [CI and PyPI releases](https://github.com/HyperGAN/HyperGAN/blob/master/docs/releasing.md). All guides are indexed in [docs/README.md](https://github.com/HyperGAN/HyperGAN/blob/master/docs/README.md), and [CONTRIBUTING.md](https://github.com/HyperGAN/HyperGAN/blob/master/CONTRIBUTING.md) covers the pull-request workflow.
 

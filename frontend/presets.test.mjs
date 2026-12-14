@@ -23,7 +23,7 @@ import {
   buildWorkerSpeedStalenessOption,
   mergeSwarmEvents,
 } from "./src/swarm.js";
-import { chartOptions } from "./src/chart.js";
+import { chartOptions, palette } from "./src/chart.js";
 
 const STANDARD_GAN_CATALOG = {
   "loss/g_total": { kind: "scalar", label: "Generator total" },
@@ -514,11 +514,11 @@ test("swarm event markers, scatter/speed chart options, and chartOptions markLin
   const churnLines = buildSwarmMarkLines(events, "churn", { minStep: 0, maxStep: 250 });
   assert.equal(churnLines.length, 4);
   assert.equal(churnLines[0].xAxis, 50);
-  assert.equal(churnLines[0].lineStyle.color, "#7ee787");
+  assert.equal(churnLines[0].lineStyle.color, palette.live);
   assert.equal(churnLines[1].xAxis, 140);
-  assert.equal(churnLines[1].lineStyle.color, "#f87171");
+  assert.equal(churnLines[1].lineStyle.color, palette.danger);
   assert.equal(churnLines[2].xAxis, 180);
-  assert.equal(churnLines[2].lineStyle.color, "#f0b28a");
+  assert.equal(churnLines[2].lineStyle.color, palette.warn);
 
   const allLines = buildSwarmMarkLines(events, "all", { minStep: 0, maxStep: 250 });
   assert.equal(allLines.length, 5);

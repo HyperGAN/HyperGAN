@@ -68,10 +68,10 @@ COLAB_GPU_SPECS: dict[str, dict[str, Any]] = {
 HARD_MAX_WORKERS = 3
 DEFAULT_STAGGER_SECONDS = 20.0
 DEFAULT_REPO_URL = "https://github.com/HyperGAN/HyperGAN.git"
-DEFAULT_PARTICLEGAN_SPEC = "particlegan>=0.18.0,<0.19"
-DEFAULT_HNDL_SPEC = "hndl>=0.18.0,<1"
+DEFAULT_PARTICLEGAN_SPEC = "particlegan>=0.18.1,<0.19"
+DEFAULT_HNDL_SPEC = "hndl>=0.19.1,<1"
 DEFAULT_TORCH_FIDELITY_SPEC = "torch-fidelity==0.4.0"
-DEFAULT_FOLDLITEDB_SPEC = "foldlitedb>=0.5.2,<0.6"
+DEFAULT_FOLDLITEDB_SPEC = "foldlitedb>=0.6.0,<0.7"
 DEFAULT_SAFETENSORS_SPEC = "safetensors>=0.8,<1"
 
 REMOTE_REPO_DIR = "/content/HyperGAN"
@@ -2309,7 +2309,7 @@ class ColabBenchWorker:
                         copied = True
                 if not copied and (run_dir / "checkpoints").is_dir():
                     subprocess.run(
-                        ["hypergan", "export", str(run_dir), "--output", str(run_dir / "model.pt"), "--device", "cpu"],
+                        ["hypergan", "build", str(run_dir), "-t", "pt", "--output", str(run_dir / "model.pt"), "--device", "cpu"],
                         check=False,
                         capture_output=True,
                     )

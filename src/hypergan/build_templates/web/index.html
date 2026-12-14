@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#090A0B" />
+    <title>{{MODEL_NAME_HTML}} · HyperGAN Web Runtime</title>
+    <link rel="icon" type="image/png" href="./assets/logo.png" />
+    <link rel="stylesheet" href="./assets/brand.css" />
+    <link rel="stylesheet" href="./style.css" />
+    <script src="./assets/theme.js"></script>
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="brand" href="./" aria-label="HyperGAN Web Runtime">
+        <img class="brand-mark" src="./assets/logo.png" width="30" height="30" alt="" />
+        HyperGAN<span class="brand-separator">/</span><span class="brand-detail">EDGE RUNTIME</span>
+      </a>
+      <span id="runtime-status" class="connection" role="status"><i></i>Loading artifact…</span>
+      <button id="theme-toggle" type="button" hidden aria-label="Switch theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+          <g class="sun">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" />
+          </g>
+          <path class="moon" d="M21 13A9.2 9.2 0 0 1 11 3a9 9 0 1 0 10 10Z" />
+        </svg>
+      </button>
+    </header>
+
+    <main class="edge-shell">
+      <section class="hero-header">
+        <div>
+          <span class="eyebrow">HYPERGAN-ARTIFACT/1 · {{CONDITIONER_KIND_UPPER}}</span>
+          <h1 id="model-title">{{MODEL_NAME_HTML}}</h1>
+          <p class="hero-pills">
+            <span class="badge" id="pill-precision">{{PRECISION}}</span>
+            <span class="badge" id="pill-opset">Opset {{OPSET}}</span>
+            <span class="badge" id="pill-batch">{{BATCH}}</span>
+            <span class="badge" id="pill-ep">EP: pending</span>
+            <span class="badge" id="pill-isolation">Threads: checking</span>
+            <span class="badge" id="pill-f16">shader-f16: checking</span>
+            <span class="badge" id="pill-latency">Latency: —</span>
+          </p>
+        </div>
+        <div class="hero-actions">
+          <button id="btn-generate" class="primary" type="button" disabled>Generate</button>
+          <button id="btn-randomize" class="secondary" type="button" disabled>Random seed</button>
+          <button id="btn-download" class="secondary" type="button" disabled>Download PNG</button>
+        </div>
+      </section>
+
+      <div id="alert-banner" class="alert-banner" role="alert" hidden></div>
+
+      <div class="studio-grid">
+        <section class="stage-card" aria-label="Generated output">
+          <div class="card-header">
+            <h2>Output</h2>
+            <span id="stage-meta" class="mono-muted">{{OUTPUT_SUMMARY_HTML}}</span>
+          </div>
+          <div class="stage-viewport">
+            <div id="colorization-preview-wrap" class="compare-slot" hidden>
+              <span class="slot-label">Input BT.601 Luma</span>
+              <canvas id="input-canvas" width="{{OUT_WIDTH}}" height="{{OUT_HEIGHT}}"></canvas>
+            </div>
+            <div class="compare-slot">
+              <span class="slot-label" id="output-slot-label">Generated</span>
+              <canvas id="output-canvas" width="{{OUT_WIDTH}}" height="{{OUT_HEIGHT}}"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <aside class="controls-card" aria-label="Inference controls">
+          <div class="card-header">
+            <h2>Controls</h2>
+            <span id="prior-meta" class="mono-muted">Prior: {{PRIOR_SUMMARY_HTML}}</span>
+          </div>
+
+          <div class="control-group">
+            <label for="seed-input">Seed (PCG32)</label>
+            <div class="inline-row">
+              <input id="seed-input" type="number" value="42" step="1" />
+              <button id="btn-step-seed" class="secondary" type="button" disabled>+1</button>
+            </div>
+          </div>
+
+          <div id="particle-controls" class="control-group" hidden>
+            <label for="particle-input">Particle index (optional override)</label>
+            <div class="inline-row">
+              <input id="particle-input" type="number" min="0" placeholder="Auto (from seed)" />
+              <label class="range-label" for="sigma-scale">
+                Sigma <span id="sigma-scale-val">1.00</span>
+                <input id="sigma-scale" type="range" min="0" max="2" step="0.05" value="1" />
+              </label>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label for="interp-slider">
+              Latent interpolation (<span id="interp-mode-label">SLERP</span>: Seed <code id="interp-seed-a">42</code> → Seed <code id="interp-seed-b">1337</code> · t=<code id="interp-t-val">0.00</code>)
+            </label>
+            <input id="interp-slider" type="range" min="0" max="1" step="0.02" value="0" disabled />
+            <div class="inline-row">
+              <input id="seed-b-input" type="number" value="1337" step="1" aria-label="Interpolation target seed B" />
+              <select id="interp-mode" aria-label="Interpolation mode">
+                <option value="slerp" selected>SLERP</option>
+                <option value="lerp">LERP</option>
+              </select>
+              <button id="btn-walk" class="secondary" type="button" disabled>Play walk</button>
+            </div>
+          </div>
+
+          <section id="panel-colorization" class="conditioner-panel" hidden>
+            <h3>Colorization Input (BT.601 Luma)</h3>
+            <p class="hint">
+              Drop any RGB, grayscale, or transparent PNG/JPEG. Transparency composites onto white and converts client-side using BT.601 (0.299R + 0.587G + 0.114B).
+            </p>
+            <label id="dropzone" class="dropzone" for="image-file">
+              <input id="image-file" type="file" accept="image/*" />
+              <span id="dropzone-label">Drop an image here or click to browse</span>
+            </label>
+          </section>
+
+          <section id="panel-text2img" class="conditioner-panel" hidden>
+            <h3>Text Conditioning (SigLIP2)</h3>
+            <div id="prompt-bank-wrap" class="control-group" hidden>
+              <label for="prompt-bank-select">Pre-encoded Prompt Bank (offline)</label>
+              <select id="prompt-bank-select"></select>
+            </div>
+            <div class="control-group">
+              <label for="prompt-input">Prompt</label>
+              <div class="inline-row">
+                <input id="prompt-input" type="text" placeholder="Enter a prompt…" />
+                <button id="btn-encode-prompt" class="secondary" type="button" disabled>Encode</button>
+              </div>
+            </div>
+            <details class="advanced-box">
+              <summary>Encoder backend (Remote endpoint / Opt-in local Transformers.js)</summary>
+              <div class="control-group">
+                <label for="remote-endpoint-input">Remote SigLIP2 endpoint URL</label>
+                <input id="remote-endpoint-input" type="url" placeholder="https://…" />
+              </div>
+              <div class="control-group">
+                <label for="transformers-url-input">Opt-in lazy Transformers.js module URL</label>
+                <input id="transformers-url-input" type="text" placeholder="./vendor/transformers/transformers.min.js" />
+              </div>
+              <p id="text-encoder-status" class="hint"></p>
+            </details>
+          </section>
+
+          <section id="panel-tensor" class="conditioner-panel" hidden>
+            <h3>Generic Tensor Conditioning</h3>
+            <p class="hint">Provide optional comma-separated float values for conditioning tensors (defaults to zeros).</p>
+            <textarea id="tensor-cond-input" rows="3" placeholder="0.0, 0.0, ..."></textarea>
+          </section>
+
+          <section class="runtime-notes">
+            <h3>Runtime Diagnostics</h3>
+            <ul id="diagnostics-list">
+              <li>Offline assets: 255labs v2 self-hosted (zero CDN requests)</li>
+              <li id="diag-cache">OPFS cache: initializing…</li>
+              <li id="diag-ort">ORT Web: checking local vendor/ort/…</li>
+            </ul>
+          </section>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="brand-footer">
+      <span>HyperGAN · Offline WebGPU / WASM Artifact</span>
+      <a class="brand-endorsement" href="https://255labs.xyz" aria-label="HyperGAN by 255labs">
+        by <img src="./assets/255labs-lockup.svg" width="120" alt="255labs" />
+      </a>
+      <span id="footer-step">Step {{STEP}}</span>
+    </footer>
+  </body>
+</html>

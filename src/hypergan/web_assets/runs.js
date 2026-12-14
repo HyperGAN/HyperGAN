@@ -2,6 +2,7 @@
 const byId = id => document.getElementById(id);
 const body = byId('runs-body');
 const rows = new Map([...body.children].map(row => [row.dataset.id, row]));
+const shortcuts = document.querySelectorAll('.quick-filters button');
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
 setText(byId('time-zone'), `(${dateFormat.resolvedOptions().timeZone})`);
 
@@ -97,14 +98,25 @@ function formatCreated(row) {
 function filterRows() {
   const query = byId('search').value.trim().toLowerCase();
   const status = byId('status-filter').value;
+  const counts = {running: 0, failed: 0};
   let visible = 0;
   for (const row of rows.values()) {
-    const text = `${row.dataset.name || ''} ${row.dataset.id || ''} ${row.dataset.slug || ''}`.toLowerCase();
-    const shouldHide = !(text.includes(query) && (!status || statusGroup(row) === status));
+    const group = statusGroup(row);
+    const host = row.querySelector('.host-badge')?.textContent || '';
+    const text = `${row.dataset.name || ''} ${row.dataset.id || ''} ${row.dataset.slug || ''} ${host}`.toLowerCase();
+    const matches = text.includes(query);
+    if (matches && Object.hasOwn(counts, group)) counts[group]++;
+    const shouldHide = !matches || Boolean(status && group !== status);
     setHidden(row, shouldHide);
     if (!shouldHide) visible++;
   }
   const total = rows.size;
+  setHidden(document.querySelector('.quick-filters'), !total || signedOut());
+  for (const button of shortcuts) {
+    const value = button.dataset.filter;
+    setText(button.querySelector('strong'), counts[value]);
+    setAttr(button, 'aria-pressed', String(status === value));
+  }
   const count = total === 1 ? 'run' : 'runs';
   const summary = query || status ? `${visible} of ${total} ${count}` : `${total} ${count}`;
   setText(byId('run-count'), summary);
@@ -542,6 +554,25 @@ byId('login').addEventListener('submit', async event => {
   }
 });
 
+for (const button of shortcuts) {
+  button.addEventListener('click', () => {
+    const status = byId('status-filter');
+    status.value = status.value === button.dataset.filter ? '' : button.dataset.filter;
+    filterRows();
+  });
+}
+
+// Restore this history entry on Back without exposing a search in the URL.
+const filterIds = ['search', 'status-filter', 'sort-order'];
+for (const id of filterIds) {
+  const value = history.state?.filters?.[id];
+  if (typeof value === 'string') byId(id).value = value;
+}
+window.addEventListener('pagehide', () => {
+  if (signedOut()) return;
+  const filters = Object.fromEntries(filterIds.map(id => [id, byId(id).value]));
+  history.replaceState({...history.state, filters}, '');
+});
 byId('search').addEventListener('input', filterRows);
 byId('status-filter').addEventListener('change', filterRows);
 byId('sort-order').addEventListener('change', sortRows);

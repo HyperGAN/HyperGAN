@@ -154,8 +154,8 @@ def published_pg08_defaults(monkeypatch):
                                 input_noise_std=.5, output_noise_std=.029)
     values = {(section, key): deepcopy(original[section][key])
               for section, key in PARTICLEGAN_DEFAULT_FIELDS}
-    monkeypatch.setattr(configuration, 'particlegan_defaults', lambda: deepcopy(values))
-    monkeypatch.setattr(configuration, 'particlegan_recipe_fields', lambda: {})
+    monkeypatch.setattr(configuration, 'particlegan_defaults', lambda preset=None: deepcopy(values))
+    monkeypatch.setattr(configuration, 'particlegan_recipe_fields', lambda preset=None: {})
 
 
 def test_ported_experiments_load_validate_and_preserve_fingerprint(synthetic_runs_workspace, published_pg08_defaults):

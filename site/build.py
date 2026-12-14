@@ -40,7 +40,7 @@ WEB_ASSET_FILES = (
     "logo.png",
 )
 
-# Verified landing-page showcase snippets (valid HyperGAN 2.5.0 usage).
+# Verified landing-page showcase snippets (valid HyperGAN 2.6.0 usage).
 LANDING_SNIPPETS: dict[str, dict[str, str]] = {
     "cli": {
         "label": "CLI Workflow",
@@ -55,15 +55,15 @@ hypergan validate my_gan/configs/dcgan.toml
 # 3. Train with live Web Observatory telemetry and global run registration
 hypergan train my_gan/configs/dcgan.toml --steps 1000 -n baseline-128
 
-# 4. Monitor from any directory, sample EMA generator, and export standalone
+# 4. Monitor from any directory, sample EMA generator, and build edge artifact
 hypergan status baseline-128
 hypergan sample baseline-128 --count 16 --seed 42
-hypergan export baseline-128 --checkpoint latest -o generator.pt""",
+hypergan build baseline-128 --checkpoint latest -o dist/baseline-128""",
     },
     "python": {
         "label": "Python API",
         "lang": "python",
-        "filename": "train_and_export.py",
+        "filename": "train_and_build.py",
         "code": """import hypergan as hg
 
 def main():
@@ -77,9 +77,9 @@ def main():
     st = hg.status("exp1")
     hg.tag("exp1", "baseline-128")
 
-    # Export and reload a standalone EMA generator bundle
-    bundle = hg.export("baseline-128", checkpoint="latest")
-    gen = hg.load_bundle(bundle, device="cuda")
+    # Build a verified edge bundle or standalone EMA .pt and reload
+    built = hg.build("baseline-128", targets=("pt",), checkpoint="latest")
+    gen = hg.load_bundle(built, device="cuda")
     samples = gen.sample(count=16, seed=42)
     walk = gen.interpolate(seed_a=100, seed_b=200, steps=10, mode="slerp")
 
@@ -224,8 +224,9 @@ hypergan sample colorization-128 --input docs/assets/hg-bw-128.png --count 16 --
 # Run configured evaluations (FID, diversity, color moments)
 hypergan evaluate baseline-dcgan
 
-# Export standalone generator bundle (+ SHA-256 digest)
-hypergan export baseline-dcgan --checkpoint latest -o exported_model.pt""",
+# Build verified edge artifact bundle (dist/baseline-dcgan/) or standalone .pt
+hypergan build baseline-dcgan --checkpoint latest
+hypergan build baseline-dcgan -t pt --checkpoint latest -o exported_model.pt""",
     },
     "python_quickstart": {
         "lang": "python",
@@ -242,8 +243,8 @@ def main():
     hg.tag("exp1", "my-best-gan")
 
     sample = hg.sample("my-best-gan", count=8, seed=42)
-    bundle_path = hg.export("my-best-gan", checkpoint="latest")
-    generator = hg.load_bundle(bundle_path, device="cuda")
+    built = hg.build("my-best-gan", targets=("pt",), checkpoint="latest")
+    generator = hg.load_bundle(built, device="cuda")
     walk = generator.interpolate(seed_a=100, seed_b=200, steps=10, mode="slerp")
 
 if __name__ == "__main__":
@@ -458,16 +459,16 @@ def _build_search_index(
             "title": "Quickstart & Install",
             "url": "quickstart/index.html",
             "section": "Getting Started",
-            "summary": "Install HyperGAN with CUDA 13.0 or CPU PyTorch, scaffold a project, validate TOML, train, monitor in the Web Observatory, and export.",
-            "tags": ["install", "quickstart", "pypi", "cuda", "cpu", "scaffold", "train", "export"],
+            "summary": "Install HyperGAN with CUDA 13.0 or CPU PyTorch, scaffold a project, validate TOML, train, monitor in the Web Observatory, and build verified edge artifacts.",
+            "tags": ["install", "quickstart", "pypi", "cuda", "cpu", "scaffold", "train", "build"],
             "headings": [
                 "Install",
                 "60-Second Quickstart",
                 "Live Run Management",
-                "Sampling, Evaluation & Standalone Export",
+                "Sampling, Evaluation & Building Artifacts",
                 "Python API Quickstart",
             ],
-            "text": "pip install hypergan[all] torch torchvision cu130 hypergan new validate train status view sample evaluate export",
+            "text": "pip install hypergan[all] torch torchvision cu130 hypergan new validate train status view sample evaluate build",
         }
     )
 
@@ -725,7 +726,7 @@ def build_site(
 
     data = introspect.collect_site_data(repo_root)
     meta = dict(data.get("meta") or {})
-    meta.setdefault("version", "2.5.0")
+    meta.setdefault("version", "2.6.0")
     meta.setdefault("commit", "master")
     meta.setdefault("site_url", "https://hypergan.github.io/HyperGAN/")
     meta.setdefault("repo_url", "https://github.com/HyperGAN/HyperGAN")
@@ -861,10 +862,10 @@ def build_site(
     _render_page(
         "landing.html",
         "index.html",
-        page_title=f"HyperGAN v{meta['version']} — Train generative models. Follow their progress. Export the result.",
+        page_title=f"HyperGAN v{meta['version']} — Train generative models. Follow their progress. Build for anywhere.",
         page_description=(
             "HyperGAN trains generative models from declarative hypergan-model/1 TOML files "
-            "using HNDL networks, ParticleGAN (unified_v20), a real-time Web Observatory, and standalone export."
+            "using HNDL networks, ParticleGAN (unified_v20), a real-time Web Observatory, and verified edge-compute builds."
         ),
         active_nav="home",
         extra={
@@ -888,7 +889,7 @@ def build_site(
         {"level": 2, "id": "sixty-second-quickstart", "title": "60-Second Quickstart"},
         {"level": 2, "id": "validate-and-train", "title": "Validate & Train"},
         {"level": 2, "id": "live-run-management", "title": "Live Run Management & Observatory"},
-        {"level": 2, "id": "sampling-evaluation--standalone-export", "title": "Sampling, Evaluation & Export"},
+        {"level": 2, "id": "sampling-evaluation--building-artifacts", "title": "Sampling, Evaluation & Build"},
         {"level": 2, "id": "which-run-rm-gc-stop-and-tag-act-on", "title": "Strict Run Targeting"},
         {"level": 2, "id": "python-api-quickstart", "title": "Python API Quickstart"},
     ]
@@ -902,7 +903,7 @@ def build_site(
         "quickstart.html",
         "quickstart/index.html",
         page_title=f"Quickstart & Install — HyperGAN v{meta['version']}",
-        page_description=f"Install HyperGAN {meta['version']} with CUDA 13.0 or CPU PyTorch, scaffold a project, train, monitor in the Web Observatory, and export standalone generators.",
+        page_description=f"Install HyperGAN {meta['version']} with CUDA 13.0 or CPU PyTorch, scaffold a project, train, monitor in the Web Observatory, and build verified edge artifacts.",
         active_nav="quickstart",
         extra={
             "layout_mode": "docs",
@@ -972,7 +973,7 @@ def build_site(
         "cli_reference.html",
         "reference/cli/index.html",
         page_title=f"CLI Reference ({cli_data.get('total', 0)} Commands) — HyperGAN",
-        page_description="Complete auto-generated CLI reference for hypergan: scaffolding, validation, training, run control, sampling, evaluation, export, queue, and Web Observatory.",
+        page_description="Complete auto-generated CLI reference for hypergan: scaffolding, validation, training, run control, sampling, evaluation, build, queue, and Web Observatory.",
         active_nav="cli",
         extra={
             "layout_mode": "reference",

@@ -65,8 +65,9 @@ def test_api_checkpoints_and_export(tmp_path):
     assert bundle["kind"] == "ema-inference"
     assert bundle["step"] == 100
 
-    # 3. export
-    out_pt = hg.export(run_dir, checkpoint="latest")
+    # 3. build (pt target)
+    built = hg.build(run_dir, targets=("pt",), checkpoint="latest")
+    out_pt = built.primary_artifact
     assert out_pt.is_file()
     assert out_pt.name == "model.pt"
     assert (out_pt.parent / "model.sha256").is_file()
@@ -109,7 +110,8 @@ def test_api_load_inference(tmp_path):
         "config": cfg,
     }), encoding="utf-8")
 
-    out_pt = hg.export(run_dir, checkpoint="latest")
+    built = hg.build(run_dir, targets=("pt",), checkpoint="latest")
+    out_pt = built.primary_artifact
     loaded_state, loaded_cfg, graph, loaded_prior, sha = hg.load_inference(out_pt.parent)
     assert loaded_state["kind"] == "ema-inference"
     assert loaded_state["step"] == 100

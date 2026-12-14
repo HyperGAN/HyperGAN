@@ -416,6 +416,8 @@ def test_reference_identity_matches_between_worker_and_evaluate_bundle_and_ignor
     trainer.artifact_identity = {"run_id": "run-ref", "attempt_id": "att-1"}
     run_dir = tmp_path / "run"
     run_dir.mkdir()
+    from hypergan.config import config_values as _config_values
+    (run_dir / "manifest.json").write_text(json.dumps({"config": _config_values(cfg)}), encoding="utf-8")
     save_bundle(run_dir, trainer, {"real": torch.zeros(2, 3, 32, 32)})
     snap = run_dir / "model.pt"
 

@@ -32,6 +32,8 @@ recursive-include tests/e2e *.py
 recursive-include tests/e2e_integration *.py
 recursive-include scripts *.py *.sh
 recursive-include src/hypergan/web_assets *.html *.css *.js *.txt *.json *.png *.svg *.woff2
+recursive-include src/hypergan/build_templates *.html *.css *.mjs *.wgsl *.glsl *.compute *.cs *.gd *.h *.cpp *.cfg *.json *.md *.snippet _headers
+global-exclude __pycache__ *.py[cod]
 recursive-include src/hypergan/networks *.hndl
 recursive-include src/hypergan/models *.toml
 recursive-include frontend *.json *.js *.mjs *.md

@@ -158,11 +158,11 @@ def test_python_api_inspect_logs_new_load_and_bundle(
     assert isinstance(inspected_by_tag, dict)
     assert inspected_by_tag.get("name") == "custom-tag"
 
-    # 6. hg.export + hg.load_bundle
+    # 6. hg.build + hg.load_bundle
     bundle_dir = tmp_path / "exported_bundle"
-    exported_pt = hg.export("custom-tag", output=bundle_dir)
-    assert Path(exported_pt).is_file()
-    bundle = hg.load_bundle(exported_pt)
+    built_pt = hg.build("custom-tag", targets=("pt",), output=bundle_dir)
+    assert Path(built_pt).is_file()
+    bundle = hg.load_bundle(built_pt)
     assert isinstance(bundle, dict)
     assert "model_states" in bundle
     bundle_from_run = hg.load_bundle("custom-tag")

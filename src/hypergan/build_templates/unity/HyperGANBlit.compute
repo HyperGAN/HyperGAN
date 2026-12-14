@@ -1,0 +1,45 @@
+// HyperGAN Unity HLSL Compute Shader: converts NCHW/NHWC float output buffer -> RWTexture2D<float4>.
+#pragma kernel BlitOutput
+
+StructuredBuffer<float> _SrcBuffer;
+RWTexture2D<float4> _DstTexture;
+
+int _Width;
+int _Height;
+int _Channels;
+int _Layout;   // 0 = NCHW, 1 = NHWC
+int _Adapter;  // 0 = [-1, 1], 1 = [0, 1], 2 = [0, 255]
+
+float NormalizeChannel(float v)
+{
+    if (_Adapter == 2) return saturate(v / 255.0);
+    if (_Adapter == 1) return saturate(v);
+    return saturate(v * 0.5 + 0.5);
+}
+
+float ReadChannel(int pixelIdx, int ch, int hw)
+{
+    int c = min(ch, max(0, _Channels - 1));
+    if (_Layout == 1)
+    {
+        return _SrcBuffer[pixelIdx * _Channels + c];
+    }
+    return _SrcBuffer[c * hw + pixelIdx];
+}
+
+[numthreads(8, 8, 1)]
+void BlitOutput(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _Width || (int)id.y >= _Height) return;
+    int hw = _Width * _Height;
+    // Flip Y for Unity RenderTexture bottom-left origin.
+    int srcY = (_Height - 1) - (int)id.y;
+    int pixelIdx = srcY * _Width + (int)id.x;
+
+    float r = NormalizeChannel(ReadChannel(pixelIdx, 0, hw));
+    float g = NormalizeChannel(ReadChannel(pixelIdx, _Channels >= 2 ? 1 : 0, hw));
+    float b = NormalizeChannel(ReadChannel(pixelIdx, _Channels >= 3 ? 2 : 0, hw));
+    float a = _Channels >= 4 ? NormalizeChannel(ReadChannel(pixelIdx, 3, hw)) : 1.0;
+
+    _DstTexture[int2(id.x, id.y)] = float4(r, g, b, a);
+}

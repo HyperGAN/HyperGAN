@@ -21,11 +21,14 @@ def preset_resolution(width: int, height: int) -> int:
 
 def inspect_image_dataset(dataset_dir: Union[Path, str]) -> Dict[str, Any]:
     """Scan dataset directory using header-only inspection without decoding pixel buffers into RAM."""
-    from PIL import Image
-
     dataset_path = Path(dataset_dir).resolve()
     if not dataset_path.is_dir():
         raise ValueError(f"Dataset path is not a directory: {dataset_dir}")
+
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError("Image inspection requires Pillow. Install it with python -m pip install 'hypergan[train,image]'") from exc
 
     image_paths = []
     for dirpath, _, files in os.walk(dataset_path, followlinks=True):
@@ -116,12 +119,12 @@ STARTER_TEMPLATES = {
     },
     "paired-image": {
         "name": "paired-image",
-        "description": "Paired image-to-image translation generator + critic",
+        "description": "Paired image restoration with a low-resolution condition and L1 loss",
         "resolutions": [32, 64, 128, 256],
     },
     "conditional": {
         "name": "conditional",
-        "description": "Conditional GAN with auxiliary conditioning inputs",
+        "description": "Conditional GAN with a low-resolution copy of each target image",
         "resolutions": [32, 64, 128, 256],
     },
     "gaussian-grid": {
@@ -469,16 +472,16 @@ h = leaky_relu(h, 0.2)
         gen = f"""
 h = linear(z, 16384, name="input_projection")
 h = reshape(h, 64, 256)
-branch = rms_norm(h, name="block0_norm")
+branch = rms_norm(h, affine=False, name="block0_norm")
 branch = attention(branch, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="block0_attention")
 h = add(h, branch)
-branch = rms_norm(h, name="block0_ffn_norm")
+branch = rms_norm(h, affine=False, name="block0_ffn_norm")
 branch = feed_forward(branch, 512, activation="gelu", dropout=0.0, name="block0_ffn")
 h = add(h, branch)
-branch = rms_norm(h, name="block1_norm")
+branch = rms_norm(h, affine=False, name="block1_norm")
 branch = attention(branch, 4, dropout=0.0, qkv_bias=True, out_bias=True, name="block1_attention")
 h = add(h, branch)
-branch = rms_norm(h, name="block1_ffn_norm")
+branch = rms_norm(h, affine=False, name="block1_ffn_norm")
 branch = feed_forward(branch, 512, activation="gelu", dropout=0.0, name="block1_ffn")
 h = add(h, branch)
 h = permute(h, 2, 1)
@@ -562,6 +565,11 @@ def _add_recipe_comments(body: str, config_name: str, template: Optional[str] = 
         )
         commented = commented.rstrip("\n") + "\n" + eval_comment
 
+    if template in ("paired-image", "conditional"):
+        commented = ("# Both networks use a half-resolution copy of each target, enlarged to its original size.\n"
+                     "# For external pairs, bind condition to batch.condition in both networks,\n"
+                     "# supply matching real and condition tensors from your data factory and remove low_resolution.\n"
+                     + commented)
     digest = hashlib.sha256(commented.encode("utf-8")).hexdigest()
     header = (
         "# HyperGAN Experiment Configuration\n"
@@ -578,7 +586,8 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
                     overwrite: bool = False,
                     device: str = "cuda",
                     template: str = "dcgan",
-                    resolution: Optional[int] = None) -> Path:
+                    resolution: Optional[int] = None, *,
+                    _new_workspace: bool = False) -> Path:
     """Generate and save a runnable hypergan-model/1 recipe for dataset_dir or template/resolution."""
     from .config import validate_device
     validate_device(device)
@@ -639,6 +648,8 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
         info = inspect_image_dataset(dataset_path)
         c = info["channels"]
         mode = info["mode"]
+        if template == "colorization" and mode != "RGB":
+            raise ValueError("Colorization needs RGB target images to derive grayscale conditions")
         preset_res = int(resolution or info["preset_res"])
         if preset_res not in PRESET_RESOLUTIONS:
             raise ValueError(f"Unsupported resolution {preset_res}; choose one of {', '.join(map(str, PRESET_RESOLUTIONS))}")
@@ -665,7 +676,8 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
             spec.setdefault("train", {})["device"] = device
     else:
         # Check workspace data path interpolation
-        ws_file = find_workspace(target_path) or find_workspace(Path.cwd())
+        # A new project will shadow its parent workspace once the recipe is ready.
+        ws_file = None if _new_workspace else find_workspace(target_path) or find_workspace(Path.cwd())
         if dataset_path is not None:
             root_str = str(dataset_path)
             if ws_file:
@@ -695,9 +707,9 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
             disc_inputs = {"x": "candidate", "gray": "luma"}
             disc_input_shape = {"x": ["B", 3, preset_res, preset_res], "gray": ["B", 1, preset_res, preset_res]}
         elif template in ("paired-image", "conditional"):
-            gen_inputs = {"z": "latent", "condition": "batch.condition"}
+            gen_inputs = {"z": "latent", "condition": "low_resolution"}
             gen_input_shape = {"z": ["B", 128], "condition": ["B", c, preset_res, preset_res]}
-            disc_inputs = {"x": "candidate", "condition": "batch.condition"}
+            disc_inputs = {"x": "candidate", "condition": "low_resolution"}
             disc_input_shape = {"x": ["B", c, preset_res, preset_res], "condition": ["B", c, preset_res, preset_res]}
         else:
             gen_inputs = {"z": "latent"}
@@ -746,6 +758,16 @@ def generate_recipe(name: Optional[Union[str, Path]] = None,
                 "input_shape": ["B", 3, preset_res, preset_res],
                 "output_shape": ["B", 1, preset_res, preset_res],
                 "source": "r, gb = split(x, 1)\ng, b = split(gb, 1)\nout = add(add(scale(r, 0.299), scale(g, 0.587)), scale(b, 0.114))\n",
+            }
+
+        elif template in ("paired-image", "conditional"):
+            # Supply an aligned image pair for every ordinary image-folder row.
+            networks_dict["low_resolution"] = {
+                "role": "auxiliary",
+                "inputs": {"x": "batch.real"},
+                "input_shape": ["B", c, preset_res, preset_res],
+                "output_shape": ["B", c, preset_res, preset_res],
+                "source": 'small = avg_pool(x, 2)\nout = upsample(small, 2, mode="nearest")\n',
             }
 
         spec = {
@@ -835,22 +857,9 @@ def init_project(
     proj_path = Path(project_dir).resolve()
     runs_dir = proj_path / "runs"
     configs_dir = proj_path / "configs"
-    proj_path.mkdir(parents=True, exist_ok=True)
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    configs_dir.mkdir(parents=True, exist_ok=True)
-
     ws_path = proj_path / "hypergan.toml"
-    if not ws_path.exists() or overwrite:
-        ws_text = (
-            "# HyperGAN Workspace Configuration\n"
-            "[workspace]\n"
-            "# Directory where training runs are stored (relative to this workspace)\n"
-            'runs_root = "runs"\n'
-            "# Naming pattern for new run directories (${name} uses -n/--name or falls back to ${stem})\n"
-            'run_dir = "${runs_root}/${name}"\n'
-        )
-        ws_path.write_text(ws_text, encoding="utf-8")
-
+    # Recipe generation validates the device, data, resolution and destination
+    # before it creates any directories or files.
     if output_config is not None:
         out_p = Path(output_config)
         cfg_target = out_p if out_p.is_absolute() else (proj_path / out_p)
@@ -864,7 +873,23 @@ def init_project(
         resolution=resolution,
         device=device,
         overwrite=overwrite,
+        _new_workspace=overwrite or not ws_path.exists(),
     )
+
+    proj_path.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    configs_dir.mkdir(parents=True, exist_ok=True)
+
+    if not ws_path.exists() or overwrite:
+        ws_text = (
+            "# HyperGAN Workspace Configuration\n"
+            "[workspace]\n"
+            "# Directory where training runs are stored (relative to this workspace)\n"
+            'runs_root = "runs"\n'
+            "# Naming pattern for new run directories (${name} uses -n/--name or falls back to ${stem})\n"
+            'run_dir = "${runs_root}/${name}"\n'
+        )
+        ws_path.write_text(ws_text, encoding="utf-8")
 
     return {
         "project_dir": str(proj_path),

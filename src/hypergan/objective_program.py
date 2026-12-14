@@ -197,7 +197,7 @@ def _phase_detaches(route, phase):
         raise ValueError(f"Unsupported adversarial phase {phase}") from None
 
 
-def score_candidate(term, candidate, context, graph, phase, *, module=None, noise=(0, None), bf16=None):
+def score_candidate(term, candidate, context, graph, phase, *, module=None, noise=(0, None), bf16=None, condition_overrides=None):
     """Score one sample using that phase's route detach records.
 
     ``module`` replaces the term's critic (the penalty passes its EMA critic).
@@ -217,6 +217,9 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
     live = None
     kwargs = {}
     for route in term.routes:
+        if condition_overrides is not None and route.path != "candidate" and route.argument in condition_overrides:
+            kwargs[route.argument] = detach(condition_overrides[route.argument])
+            continue
         if _phase_detaches(route, phase):
             kwargs[route.argument] = detach(graph.resolve(route.path, detached))
             continue
@@ -232,14 +235,24 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
     return graph.call_critic(active_module, kwargs, source_candidate=source_candidate, bf16=bf16)
 
 
+def critic_conditioning_kwargs(term, context, graph):
+    """Resolve detached non-candidate conditioning tensors for a conditional critic penalty."""
+    non_candidate = [route for route in term.routes if route.path != "candidate"]
+    if not non_candidate:
+        return {}
+    detached = detach(context)
+    return {route.argument: detach(graph.resolve(route.path, detached)) for route in non_candidate}
+
+
 def make_scored_critic(term, context, graph, *, noise=(0, None)):
     """Wrap ``term.module`` in ``ScoredCritic`` with dynamic ``.bf16`` parity."""
     from .training import ScoredCritic
     use_bf16 = bool(graph._training_bf16_active and graph.uses_bf16(term.module))
     critic = ScoredCritic(term.module, None, bf16=use_bf16)
-    critic.score = lambda module, value, _critic=critic: score_candidate(
+    critic.score = lambda module, value, _critic=critic, **condition_overrides: score_candidate(
         term, value, context, graph, "critic",
         module=module, noise=noise, bf16=_critic.bf16,
+        condition_overrides=condition_overrides or None,
     )
     return critic
 
@@ -249,15 +262,30 @@ def _sample_tensor(graph, context, binding):
     return detach(value) if binding.detach_sample else value
 
 
-def _sample_context(context, phase_name):
-    """Critic-phase component samples must not occupy the generator-step cache.
+def _sample_context(context, phase_name, binding=None):
+    """Select the resolution context for one phase sample binding.
 
-    An attached real sample can be a component output. Backward through that
-    score frees the forward. The generator step resolves the same component
-    again, so the critic read uses a private component and prior cache.
+    In the critic phase:
+    - Attached samples (``detach_sample=False``) can resolve a component output
+      whose forward activations are freed by critic backward. The generator step
+      resolves the same component again, so attached critic reads use a private
+      empty ``components`` and ``prior`` cache.
+    - ``use_draw_cache`` samples share ``context`` directly so independent
+      multi-critic models (e.g. MisGAN) evaluate stochastic auxiliary components
+      once across critic and generator phases.
+    - Other detached samples (``detach_sample=True``) cannot flow critic
+      backward through their producer graph, so they resolve against
+      ``detach(context)`` — reusing already-computed ``context["components"]``
+      (such as ``components.generator`` and its upstream conditioning
+      components) without re-executing them or mutating the live draw cache.
     """
     if phase_name != "critic":
         return context
+    if binding is not None:
+        if binding.use_draw_cache:
+            return context
+        if binding.detach_sample:
+            return detach(context)
     scratch = dict(context)
     scratch["components"] = {}
     scratch["prior"] = {}
@@ -314,11 +342,12 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
     """
     from .training import with_noise
     output_noise, input_noise = noise
-    sample_context = _sample_context(context, phase_name)
-    real = _sample_tensor(graph, sample_context, phase.real)
+    real_context = _sample_context(context, phase_name, phase.real)
+    real = _sample_tensor(graph, real_context, phase.real)
     # Independent critics reading a generated mask must see the same mask,
-    # including stochastic component outputs. The critic detaches this sample.
-    fake_context = context if phase.fake.use_draw_cache else sample_context
+    # including stochastic component outputs. Other detached critic samples
+    # reuse detached draw-cache components without mutating the live cache.
+    fake_context = _sample_context(context, phase_name, phase.fake)
     fake = with_noise(_sample_tensor(graph, fake_context, phase.fake), *output_noise)
 
     def score(sample, binding):
@@ -939,7 +968,8 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
 
     def penalty(term, real, fake):
         critic = make_scored_critic(term, context, trainer.graph, noise=(input_std, stream))
-        return invoke_critic_penalty(term.penalty_fn, critic, real, fake)
+        cond_kwargs = critic_conditioning_kwargs(term, context, trainer.graph)
+        return invoke_critic_penalty(term.penalty_fn, critic, real, fake, **cond_kwargs)
     thermal_coordinator = getattr(trainer, "thermal_coordinator", None)
     if thermal_coordinator is not None:
         thermal_coordinator.synchronize()
@@ -1142,10 +1172,12 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                         simplex_loss = _rhbi_simplex_loss(trainer, rhbi_mod, unique_ids, real)
                     g_adversarial_weighted = term.generator_weight * g_adversarial
                 else:
+                    active_g_terms = [term for term in terms if term.generator_weight != 0.0]
+                    eval_terms = active_g_terms if active_g_terms else (terms[0],)
                     unweighted = []
                     weighted = []
                     fake = None
-                    for term in terms:
+                    for term in eval_terms:
                         real, fake, real_score, fake_score = _bound_scores(
                             term, context, trainer.graph, "generator", term.generator_phase, first="fake", noise=noise)
                         loss = term.gan.g_loss(fake_score, real_score)

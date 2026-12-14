@@ -207,7 +207,7 @@ hypergan train benchmarks/whitepaper/cifar10-resnet-scratch-v17.toml --run-dir r
 Export exact best checkpoint and run single-pass 50k `InceptionSuite` + `DINOv2Suite` evaluation:
 
 ```sh
-hypergan export runs/wp-cifar10-resnet-scratch-v17 --checkpoint best -o runs/wp-cifar10-resnet-scratch-v17/model.pt -d cpu
+hypergan build runs/wp-cifar10-resnet-scratch-v17 -t pt --checkpoint best -o runs/wp-cifar10-resnet-scratch-v17/model.pt -d cpu
 python -m hypergan.image_metrics runs/wp-cifar10-resnet-scratch-v17/model.pt \
   --metrics inception dinov2 \
   --samples 50000 \

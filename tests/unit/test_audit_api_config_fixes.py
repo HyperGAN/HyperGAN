@@ -235,7 +235,8 @@ def test_bundle_privacy_default_and_non_tensor_redaction(tmp_path):
 def test_pt2_export_raises_on_failure_and_safetensors_preserves_buffers_and_extra_state(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from particlegan import MoGParticlePrior
-    from hypergan.artifacts import export_generator, save_bundle
+    import hypergan as hg
+    from hypergan.artifacts import save_bundle
 
     class _BufGen(torch.nn.Module):
         def __init__(self):
@@ -267,16 +268,10 @@ def test_pt2_export_raises_on_failure_and_safetensors_preserves_buffers_and_extr
     from hypergan.artifacts import bundle_state as _bundle_state
     state_dict_bundle = _bundle_state(trainer, batch)
 
-    monkeypatch.setattr("hypergan.checkpoints.resolve_checkpoint", lambda *a, **kw: run_dir)
-    monkeypatch.setattr("hypergan.checkpoints.extract_ema_bundle", lambda *a, **kw: state_dict_bundle)
-    monkeypatch.setattr("hypergan.artifacts.LoadedGenerator", lambda path, device="cpu": SimpleNamespace(
-        model=gen,
-        z_dim=4,
-        device=torch.device("cpu"),
-        config=cfg,
-        sample_latents=lambda n, seed=None: torch.zeros(n, 4),
-    ))
-    # PT2 must raise cleanly instead of silently writing a TorchScript archive
+    monkeypatch.setattr("hypergan.build.pipeline.resolve_checkpoint", lambda *a, **kw: run_dir)
+    monkeypatch.setattr("hypergan.build.pipeline.extract_ema_bundle", lambda *a, **kw: state_dict_bundle)
+
+    # PT2 must raise cleanly instead of silently writing a TorchScript archive or partial file
     uncond_cfg = resolve_config({
         "prior": {"kind": "mog", "args": {"num_particles": 16, "z_dim": 4, "sigma": 0.1, "standardize": True}},
         "components": {
@@ -284,19 +279,20 @@ def test_pt2_export_raises_on_failure_and_safetensors_preserves_buffers_and_extr
             "discriminator": {"factory": "linear", "args": {"in_features": 2, "out_features": 1}, "inputs": {"x": "candidate"}},
         },
     })
-    uncond_bundle = _bundle_state(_make_trainer(uncond_cfg, gen, prior, step=3), {})
-    monkeypatch.setattr("hypergan.checkpoints.extract_ema_bundle", lambda *a, **kw: uncond_bundle)
+    from hypergan.recipes import linear as hndl_linear
+    uncond_bundle = _bundle_state(_make_trainer(uncond_cfg, hndl_linear(4, 2), prior, step=3), {})
+    monkeypatch.setattr("hypergan.build.pipeline.extract_ema_bundle", lambda *a, **kw: uncond_bundle)
     monkeypatch.setattr(torch.export, "export", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("dynamic control flow")))
     pt2_out = tmp_path / "bad.pt2"
     with pytest.raises(RuntimeError, match="PT2 export"):
-        export_generator(run_dir, pt2_out, format="pt2")
+        hg.build(run_dir, output=pt2_out, targets=("pt2",))
     assert not pt2_out.exists()
 
     # SafeTensors preserves non-persistent model_buffers and prior_extra_state
-    monkeypatch.setattr("hypergan.checkpoints.extract_ema_bundle", lambda *a, **kw: state_dict_bundle)
+    monkeypatch.setattr("hypergan.build.pipeline.extract_ema_bundle", lambda *a, **kw: state_dict_bundle)
     safetensors = pytest.importorskip("safetensors")
     st_out = tmp_path / "gen.safetensors"
-    export_generator(run_dir, st_out, format="safetensors")
+    hg.build(run_dir, output=st_out, targets=("safetensors",))
     with safetensors.safe_open(str(st_out), framework="pt", device="cpu") as f:
         meta = f.metadata()
         keys = set(f.keys())

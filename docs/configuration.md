@@ -573,7 +573,38 @@ export_bundle = "on_eval"         # "on_eval" | "on_checkpoint" | "never"
 | `keep_last` | `int` | Number of most recent complete checkpoints to retain during pruning (default `3`). |
 | `keep_every` | `int` | Milestone step interval whose checkpoints are permanently retained (default `50000`). |
 | `keep_best` | `int` / `table` | Retain the checkpoints of the `count` best evaluations of the run's primary metric (`{ metric = "fid50k_train", mode = "min" | "max", count = 2 }`, or an integer `count` shorthand for `fid50k_train`). `count` defaults to `2`, also when the table names only `metric` or `mode`. Set `false` or `0` to disable. |
-| `export_bundle` | `string` | Automatic standalone EMA inference bundle export policy (`"on_eval"` default, `"on_checkpoint"`, or `"never"`). Atomically writes `<run_dir>/model.pt` and `<run_dir>/model.sha256` on completed interval evaluations (`"on_eval"`) or on durable training checkpoints (`"on_checkpoint"`); `"never"` disables automatic in-run bundle export (`hypergan export` remains available at any time). |
+| `export_bundle` | `string` | Automatic standalone EMA inference bundle export policy (`"on_eval"` default, `"on_checkpoint"`, or `"never"`). Atomically writes `<run_dir>/model.pt` and `<run_dir>/model.sha256` on completed interval evaluations (`"on_eval"`) or on durable training checkpoints (`"on_checkpoint"`); `"never"` disables automatic in-run bundle export (`hypergan build` remains available at any time). |
+
+### Build Defaults (`[build]`)
+
+Optional observation-only defaults consumed by `hypergan build` (`hg.build`). Adding or editing `[build]` never alters the numerical run fingerprint or checkpoint resume compatibility.
+
+```toml
+[build]
+default_targets = ["bundle"]
+precision = "auto"                # "auto" | "fp16" | "fp32"
+keep_sensitive_fp32 = true
+opset = 20
+batch = "auto"                    # "auto" | "dynamic" | "static:1"
+bake_prior = "sidecar"            # "sidecar" | "inline" | "both" | "none"
+output_adapter = "none"           # "none" | "rgb01" | "rgba01" | "rgba_u8"
+layout = "nchw"                   # "nchw" | "nhwc"
+conditioner = "manifest"          # "manifest" | "prompt-bank" | "remote-endpoint"
+include_preprocessor = false
+external_data_threshold_mb = 512
+
+[build.hndl]
+unroll_loops = true
+moe_lowering = "auto"             # "auto" | "dense" | "padded"
+window_2d_mode = "local"          # "local" (alias "unfold") | "dense"
+strip_autocast_checks = true
+
+[build.verify]
+mode = "full"                     # "full" | "smoke" | "none"
+min_psnr = 35.0
+min_ssim = 0.98
+max_luma_err = 0.0001
+```
 
 **Aligning evaluation and checkpoint cadences.** `keep_best` retains durable
 training checkpoints at the steps where the primary metric achieved its best

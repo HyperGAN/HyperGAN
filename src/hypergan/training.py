@@ -21,26 +21,70 @@ import particlegan.training as _pg_training
 from particlegan.training import input_noise_std, output_noise_std
 
 
-def _pg_uses_channels_last(module, training_precision="bf16_channels_last"):
-    helper = getattr(_pg_training, "uses_channels_last", None)
-    if callable(helper):
-        return bool(helper(module, training_precision))
-    if training_precision != "bf16_channels_last" or module is None:
+def _resolve_fallback_precision(training_precision):
+    if hasattr(training_precision, "training_precision") and not isinstance(training_precision, (str, bool)):
+        training_precision = training_precision.training_precision
+    if isinstance(training_precision, bool):
+        return "bf16_channels_last" if training_precision else "float32"
+    return training_precision
+
+
+def _has_bf16_convolution(module):
+    if module is None:
         return False
-    has_conv = any(isinstance(m, (torch.nn.Conv2d, torch.nn.ConvTranspose2d)) for m in module.modules())
-    if not has_conv:
+    return any(
+        isinstance(m, (torch.nn.Conv2d, torch.nn.ConvTranspose2d))
+        and max(m.in_channels, m.out_channels) // m.groups > 32
+        for m in module.modules()
+    )
+
+
+def _has_bf16_linear(module):
+    if module is None:
+        return False
+    return any(
+        (
+            isinstance(m, torch.nn.Linear)
+            and min(m.in_features, m.out_features) >= 128
+            and max(m.in_features, m.out_features) > 128
+        )
+        or (isinstance(m, torch.nn.MultiheadAttention) and m.embed_dim >= 128)
+        for m in module.modules()
+    )
+
+
+def _cuda_bf16_supported_for_module(module):
+    if module is None:
         return False
     first_p = next(module.parameters(), None)
     if first_p is None or first_p.device.type != "cuda":
         return False
-    return bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False))
+    if not torch.cuda.is_available():
+        return False
+    with torch.cuda.device(first_p.device):
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+
+
+def _pg_uses_channels_last(module, training_precision="bf16_channels_last"):
+    helper = getattr(_pg_training, "uses_channels_last", None)
+    if callable(helper):
+        return bool(helper(module, training_precision))
+    precision = _resolve_fallback_precision(training_precision)
+    if precision != "bf16_channels_last" or not _has_bf16_convolution(module):
+        return False
+    return _cuda_bf16_supported_for_module(module)
 
 
 def _pg_uses_bf16_autocast(module, training_precision="bf16_channels_last"):
     helper = getattr(_pg_training, "uses_bf16_autocast", None)
     if callable(helper):
         return bool(helper(module, training_precision))
-    return _pg_uses_channels_last(module, training_precision)
+    precision = _resolve_fallback_precision(training_precision)
+    if precision != "bf16_channels_last":
+        return False
+    if not (_has_bf16_convolution(module) or _has_bf16_linear(module)):
+        return False
+    return _cuda_bf16_supported_for_module(module)
 
 
 def _pg_configure_bf16_autocast(recipe, module, enabled):
@@ -288,7 +332,9 @@ class ScoredCritic(torch.nn.Module):
         self.score = score
         self.bf16 = bool(bf16)
 
-    def forward(self, candidate):
+    def forward(self, candidate, *condition, **condition_kwargs):
+        if condition or condition_kwargs:
+            return self.score(self.critic, candidate, *condition, **condition_kwargs)
         return self.score(self.critic, candidate)
 
 

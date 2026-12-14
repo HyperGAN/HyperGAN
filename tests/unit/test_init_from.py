@@ -414,7 +414,7 @@ def test_init_from_exported_ema_bundle_and_zero_match_fails_fast(tmp_path):
     src_dir = tmp_path / "bundle_src"
     hg.train(_make_recipe(steps=2, seed=5), src_dir, checkpoint_every=1, preview_every=0)
     bundle_dir = tmp_path / "exported"
-    hg.export(src_dir, output=bundle_dir)
+    hg.build(src_dir, targets=("pt",), output=bundle_dir)
     bundle_pt = bundle_dir / "model.pt"
     assert bundle_pt.is_file()
 

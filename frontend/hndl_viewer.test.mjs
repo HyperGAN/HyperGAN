@@ -39,6 +39,56 @@ test("resolveSourceAndSubgraph handles inline source, single template, and multi
   assert.equal(resolveSourceAndSubgraph(aliasEntry), null);
 });
 
+test("structured loop and block-MoE scopes share a source, never add to the root cost", () => {
+  const source = { text: [
+    "def expert(h):", "    return linear(h, 8)", "def refine(h):",
+    "    return moe(expert, h, experts=2)", "h = loop(refine, h, steps=5)",
+  ].join("\n") };
+  const body = "network.nodes.n_refine.body";
+  const expert = (index) => ({
+    module_path: `${body}.nodes.n_router.experts.${index}`,
+    nodes: [{ id: "n0", op: "linear", line: 2, params: 72, out: { out: ["B", 8] } }],
+  });
+  const root = { module_path: "network", nodes: [
+    { id: "refine", op: "loop", line: 5, params: 160, args: { steps: 5 } },
+  ] };
+  const graph = { subgraphs: [expert(0), root, expert(1), {
+    module_path: body, nodes: [{ id: "router", op: "moe_block", line: 4, params: 160 }],
+  }] };
+  const before = structuredClone(graph);
+  const { subgraph } = resolveSourceAndSubgraph({ source, graph });
+  const model = buildAnnotatedModel(source.text, subgraph);
+  assert.equal(model.totalParams, 160);
+  assert.equal(model.mappedNodeCount, 4);
+  assert.equal(model.lines[4].sharePct, 100);
+  assert.equal(model.lines[4].summary.primary.childLine, 4);
+  assert.equal(model.lines[3].summary.primary.childLine, 2);
+  const detail = model.lines[1].summary;
+  assert.equal(detail.multiKind, "repeat");
+  assert.equal(detail.params, 144);
+  assert.deepEqual(detail.nodes.map((n) => n.scope), ["refine / router[0]", "refine / router[1]"]);
+  assert.equal(detail.primary.ownerLine, 4);
+  assert.deepEqual(graph, before);
+  graph.subgraphs.push({ module_path: "other", nodes: [] });
+  assert.equal(resolveSourceAndSubgraph({ source, graph }), null);
+});
+
+test("a root GraphModule can have a truncated loop body and unmapped nodes", () => {
+  const source = { text: "h = loop(step, h, steps=3)" };
+  const graph = { parameters: { total: 64 }, subgraphs: [
+    { module_path: "(root)", nodes: [{ id: "n0", op: "loop", line: 1 }] },
+    { module_path: "nodes.n_n0.body", node_count: 10, nodes_truncated: true,
+      nodes: [{ id: "n0", op: "linear", line: 9, params: 32 }] },
+  ] };
+  const { subgraph } = resolveSourceAndSubgraph({ templates: [source], graph });
+  const model = buildAnnotatedModel(source.text, subgraph);
+  assert.equal(model.totalNodeCount, 11);
+  assert.equal(model.totalParams, 64);
+  assert.equal(model.mappedNodeCount, 1);
+  assert.equal(model.unmappedNodes[0].scope, "n0");
+  assert.ok(model.nodesTruncated && model.lines[0].isKey);
+});
+
 test("summarizeOutputPorts compresses identical ports and handles distinct multi-port outputs", () => {
   const single = summarizeOutputPorts({ out: ["B", 64, 256] });
   assert.equal(single.compactText, "[B, 64, 256]");

@@ -3,12 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#101110" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#090A0B" />
     <title>HyperGAN · Experiments</title>
     <link rel="icon" type="image/png" href="/assets/logo.png" />
     <link rel="stylesheet" href="/assets/brand.css" />
     <link rel="stylesheet" href="/assets/style.css" />
+    <script src="/assets/theme.js"></script>
     <script type="module" src="/assets/app.js"></script>
   </head>
   <body>
@@ -21,10 +22,16 @@
       ><span id="connection" class="connection" role="status"
         ><i></i>Not connected</span
       >
+      <button id="theme-toggle" type="button" hidden aria-label="Switch theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+          <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+          <path class="moon" d="M21 13A9.2 9.2 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
+        </svg>
+      </button>
     </header>
     <section id="login" class="login" hidden>
       <span class="eyebrow">LOCAL WORKSPACE</span>
-      <h1>Your experiments,<br />in focus.</h1>
+      <h1>Open your training run</h1>
       <p>
         Connect to this training server with the session token printed in your
         terminal or saved in its private session file.
@@ -49,7 +56,7 @@
     <main id="workspace" hidden tabindex="-1">
       <section class="run-heading">
         <div>
-          <span class="eyebrow">TRAINING OBSERVATORY</span>
+          <span class="eyebrow">EXPERIMENT / OVERVIEW</span>
           <h1 id="run-name">Experiment</h1>
           <p class="run-subtitle">
             <span id="run-status" class="badge" data-status="unknown">Loading</span>
@@ -89,6 +96,7 @@
         <article>
           <span id="step-card-label" title="One complete discriminator/generator training update. All ranks share the same step.">Completed training step</span><strong id="step">—</strong
           ><small id="total-steps">Waiting for run state</small>
+          <progress id="training-progress" aria-label="Training progress" hidden></progress>
         </article>
         <article>
           <span id="steps-rate-label">Training steps per second</span><strong id="steps-per-second">—</strong
@@ -130,6 +138,7 @@
       </section>
       <section id="model-overview" class="model-overview" aria-label="Model architecture summary" hidden></section>
       <nav id="section-nav" class="section-nav" aria-label="Experiment sections">
+        <a href="#workspace">Overview</a>
         <a href="#learning-curves">Learning curves</a>
         <a href="#swarm" id="jump-swarm" hidden>Swarm</a>
         <a href="#evaluations" id="jump-evaluations" hidden>Snapshot evaluations</a>
@@ -255,11 +264,8 @@
         <div class="section-toolbar">
           <div>
             <h2>Samples &amp; artifacts</h2>
-            <p>Samples are grouped by name (<code>g</code> generated, <code>x</code> real). Each
-              image name shows its most recent version; drag its history slider to step back.
-              The raw generator output behind a grid is a download on that same card; runs
-              without images keep it as a card of numbers.
-              Artifacts are separate from metric measurements.</p>
+            <p>Compare generated (<code>g</code>) and real (<code>x</code>) samples. Drag a history slider
+              to revisit a step or download the raw output from its card.</p>
           </div>
           <div class="sample-workbench-controls">
             <label class="toggle-pill" title="Keep sample histories at matching training steps."><input id="sync-samples" type="checkbox" checked /> Align sample histories</label>

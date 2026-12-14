@@ -2,7 +2,7 @@
 
 HyperGAN consumes ParticleGAN's GAN recipe through
 `defaults = "particlegan"`. The `train` and `all` extras require
-`particlegan>=0.18.0,<0.19`.
+`particlegan>=0.18.1,<0.19`.
 ParticleGAN owns the formulation and its selected
 loss, learning rates, hyperparameters, normalization, regularizers and optimizer
 implementations. HyperGAN owns networks and bindings, datasets, task objectives,
@@ -79,7 +79,7 @@ ParticleGAN 0.9.5 adds `Recipe.from_dict(saved_fields)` and rejects partial
 and retains the legacy restoration fallback for 0.9.4. Install the released package:
 
 ```sh
-python -m pip install --upgrade "particlegan>=0.18.0,<0.19"
+python -m pip install --upgrade "particlegan>=0.18.1,<0.19"
 ```
 
 Fresh parameter initialization uses ParticleGAN's public initializer when

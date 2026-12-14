@@ -89,15 +89,15 @@
       </p>
       {{ qs_blocks.manage_runs.code_html | safe }}
 
-      <h2 id="sampling-evaluation--standalone-export">Sampling, Evaluation &amp; Standalone Export</h2>
+      <h2 id="sampling-evaluation--building-artifacts">Sampling, Evaluation &amp; Building Artifacts</h2>
       <p>
         Draw grids from the EMA generator, run configured evaluations (FID, diversity, color moments),
-        and export standalone inference bundles with SHA-256 digests:
+        and build verified portable edge-compute artifacts with SHA-256 digests:
       </p>
       {{ qs_blocks.sample_export.code_html | safe }}
       <p>
         See the <a href="{{ root_prefix }}{{ doc_slug_to_url.get('deployment', 'quickstart/index.html') }}">Deployment Guide</a>
-        for serving <code>bundle</code>, <code>pt2</code>, <code>onnx</code>, and <code>safetensors</code> artifacts.
+        for building and serving <code>bundle</code>, <code>onnx</code>, <code>pt</code>, <code>pt2</code>, and <code>safetensors</code> artifacts.
       </p>
 
       <h2 id="which-run-rm-gc-stop-and-tag-act-on">Which run <code>rm</code>, <code>gc</code>, <code>stop</code> and <code>tag</code> act on</h2>

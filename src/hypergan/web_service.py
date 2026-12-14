@@ -2406,7 +2406,9 @@ class ObservationService:
             if directory.is_symlink() or directory.parent.is_symlink():
                 raise ValueError('View cache directory must not be a symlink')
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = directory / (_digest(query) + '.fold')
+        # Foldlite 0.6 requires a dedicated projection log. Rebuild beside
+        # unmarked logs from older viewers and let normal cache pruning age them out.
+        path = directory / f'v2-{_digest(query)}.fold'
         if any(Path(str(path) + suffix).is_symlink() for suffix in ('', '.cache', '.lock')):
             raise ValueError('View cache file must not be a symlink')
         from .event_views import _load

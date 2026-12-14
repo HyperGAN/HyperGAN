@@ -277,6 +277,7 @@ def preflight(config, profile=None, *, expected_identity=None):
         if differences:
             raise ValueError('Preflight expected identity differs: ' + ', '.join(differences))
     report = {'schema_version': 1, 'status': 'passed', 'stage': 'runtime', 'runtime_checked': True, 'scope': 'construction-only',
+              'message': 'Trainer construction passed. No data batch or optimizer step was run.',
               'profile': profile, 'identity': identity,
               'checker': _source_hashes(['hypergan.execution_preflight', 'hypergan.execution_profiles', 'hypergan.cpu_workers'] +
                                         (['hypergan.cpu_worker_service'] if use_worker_service else [])),

@@ -79,6 +79,14 @@ def _install_autocast_check(module):
     return module
 
 
+def strip_autocast_checks(module):
+    """Remove per-instance ``_AutocastAwareCheck`` wrappers from an export clone."""
+    for sub in module.modules():
+        if isinstance(sub.__dict__.get('_check'), _AutocastAwareCheck):
+            sub.__dict__.pop('_check', None)
+    return module
+
+
 def build_network(source=None, *, file=None, input_shape, output_shape,
                   parameters=None, registry=None, input_dtype=None, pretrained_providers=None):
     """Construct an unmodified native HNDL tensor/named-port network."""

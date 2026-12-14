@@ -62,3 +62,18 @@ def test_docs_teach_gc_and_view_not_the_prune_and_serve_aliases():
         if re.match(r'\s*hypergan serve\b', line):
             offenders.append(f'docs/local-web.md: {line.strip()}')
     assert not offenders, offenders
+
+
+def test_early_stop_example_uses_published_training_metrics():
+    import hypergan as hg
+
+    doc = _read("docs/python-api.md")
+    start = doc.index("def check_divergence(")
+    namespace = {"hg": hg}
+    exec(doc[start:doc.index("result = hg.train(", start)], namespace)
+    check = namespace["check_divergence"]
+    assert check({"event": "train"}) is True
+    assert check({"event": "train", "metrics": {"loss/d_total": 0.7}}) is True
+    with pytest.raises(hg.StopTraining):
+        check({"event": "train", "metrics": {"loss/d_total": 11}})
+    assert check({"event": "train", "step": 5001}) is False

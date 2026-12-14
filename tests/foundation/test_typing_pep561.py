@@ -6,7 +6,18 @@ import subprocess
 import sys
 
 import hypergan as hg
-from hypergan.api import StopTraining, TrainResult, SampleResult, ModelDescription, ValidationWarning, RunStatus, PsSnapshot
+from hypergan.api import (
+    BuildResult,
+    BuildTargetResult,
+    ModelDescription,
+    PsSnapshot,
+    RunStatus,
+    SampleResult,
+    StopTraining,
+    TrainResult,
+    ValidationWarning,
+    VerificationReport,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,6 +56,8 @@ def test_torch_free_fast_import():
 def test_canonical_public_symbols_are_declared():
     """Verify canonical public symbols are declared without resolving lazy training exports."""
     canonical = {
+        "BuildResult",
+        "BuildTargetResult",
         "ConfigError",
         "LoadedGenerator",
         "Model",
@@ -60,10 +73,11 @@ def test_canonical_public_symbols_are_declared():
         "StopTraining",
         "TrainResult",
         "ValidationWarning",
+        "VerificationReport",
+        "build",
         "compare",
         "describe",
         "events",
-        "export",
         "interpolate",
         "launch",
         "load",
@@ -105,6 +119,9 @@ def test_typed_dataclasses_and_mapping_protocol():
     assert is_dataclass(ValidationWarning)
     assert is_dataclass(RunStatus)
     assert is_dataclass(PsSnapshot)
+    assert is_dataclass(BuildResult)
+    assert is_dataclass(BuildTargetResult)
+    assert is_dataclass(VerificationReport)
 
     # PsSnapshot mapping compatibility and length behavior
     empty_ps = PsSnapshot(runs=[], queued=[], active_count=0, total_known=5)

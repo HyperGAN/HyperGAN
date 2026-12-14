@@ -7,7 +7,7 @@ Covers:
 - docs/python-api.md: Run.stop_reason property on early stopping
 - docs/python-api.md: RunHandle.is_running and RunHandle.join aliases
 - docs/python-api.md: PsSnapshot.runs normalization and RunStatus attribute/mapping access
-- docs/python-api.md: hg.export with positional target argument
+- docs/python-api.md: hg.build with targets and BuildResult PathLike reload
 """
 from dataclasses import is_dataclass
 from pathlib import Path
@@ -210,8 +210,8 @@ def test_ps_snapshot_and_run_status_attribute_and_mapping_access(tmp_path):
         assert run["status"] == run.status
 
 
-def test_hg_export_positional_and_keyword_target(tmp_path):
-    """Verify hg.export works with both positional output and explicit output keyword."""
+def test_hg_build_single_file_pt_and_bundle_reload(tmp_path):
+    """Verify hg.build works for single-file pt builds and returns a PathLike BuildResult."""
     run_dir = tmp_path / "export_run"
     hg.train(
         hg.packaged("gaussian-grid"),
@@ -221,18 +221,11 @@ def test_hg_export_positional_and_keyword_target(tmp_path):
         previews=0,
     )
 
-    # Positional target
-    out_pos = tmp_path / "generator_pos.pt"
-    p1 = hg.export(run_dir, out_pos, format="bundle")
-    assert Path(p1).is_file()
-
-    # Keyword target
     out_kw = tmp_path / "generator_kw.pt"
-    p2 = hg.export(run_dir, output=out_kw, format="bundle")
-    assert Path(p2).is_file()
+    built = hg.build(run_dir, output=out_kw, targets=("pt",))
+    assert Path(built).is_file()
+    assert built.primary_artifact == out_kw
 
-    # Standalone loading of both
-    gen1 = hg.load_bundle(p1, device="cpu")
-    gen2 = hg.load_bundle(p2, device="cpu")
-    assert gen1.sample(count=2, seed=42).shape[0] == 2
-    assert gen2.sample(count=2, seed=42).shape[0] == 2
+    # Standalone loading directly via BuildResult.__fspath__
+    gen = hg.load_bundle(built, device="cpu")
+    assert gen.sample(count=2, seed=42).shape[0] == 2

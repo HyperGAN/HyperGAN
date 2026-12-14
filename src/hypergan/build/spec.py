@@ -653,6 +653,46 @@ def prune_export_config(
     return redact(pruned)
 
 
+def sanitize_export_components(specs: Mapping[str, Any]) -> dict[str, Any]:
+    """Sanitize non-executable metadata in component specs while keeping runnable args intact.
+
+    ``bundle["components"]`` is passed directly to ``ComponentGraph(...)`` during
+    ``sample()`` and ``LoadedGenerator`` loading. Blindly redacting ``args`` on
+    custom Python components (e.g. ``cache_dir`` or ``root`` filesystem paths)
+    corrupts constructor arguments and breaks bundle sampling with
+    ``FileNotFoundError``.
+
+    Instead:
+    - For HNDL components (``factory == "hndl"``), redact local host paths inside
+      ``args["source"]`` (such as comments referencing host directories) via
+      :func:`hypergan.model_description.redact_text`, and redact non-runtime
+      provenance keys like ``file``.
+    - For all other components, preserve executable ``args`` verbatim while
+      redacting non-runtime provenance metadata (``file``, ``description``).
+    - Human-readable / manifest metadata in ``bundle["config"]`` continues to be
+      fully pruned and redacted by :func:`prune_export_config`.
+    """
+    from ..model_description import redact, redact_text
+
+    sanitized: dict[str, Any] = {}
+    for name, raw_spec in specs.items():
+        if not isinstance(raw_spec, Mapping):
+            sanitized[str(name)] = deepcopy(raw_spec)
+            continue
+        spec = deepcopy(dict(raw_spec))
+        for meta_key in ("file", "description"):
+            if meta_key in spec:
+                spec[meta_key] = redact(spec[meta_key])
+        if spec.get("factory") == "hndl" and isinstance(spec.get("args"), dict):
+            args = spec["args"]
+            if isinstance(args.get("source"), str):
+                args["source"] = redact_text(args["source"])
+            if "file" in args:
+                args["file"] = redact(args["file"])
+        sanitized[str(name)] = spec
+    return sanitized
+
+
 def redact_example_input(value: Any) -> Any:
     """Strip raw training payload from conditioning values, keeping only safe shape/type specs."""
     if hasattr(value, "shape") and hasattr(value, "dtype"):

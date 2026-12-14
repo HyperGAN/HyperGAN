@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Preserve executable constructor `args` for custom Python components in inference bundles (`bundle["components"]`) across `bundle_state`, `extract_ema_bundle`, and `hg.build` (`src/hypergan/build/spec.py`, `src/hypergan/artifacts.py`, `src/hypergan/checkpoints.py`, `src/hypergan/build/pipeline.py`, `src/hypergan/api.py`): added `sanitize_export_components` so HNDL `args["source"]` comments and non-runtime metadata still redact local host paths while custom component filesystem path args (e.g. `cache_dir`, `root`) stay runnable during `save_bundle` -> `sample(bundle_dir)` and `load_bundle`; also forwarded `include_example_inputs` and `include_evaluation_components` on `hypergan.extract_ema_bundle`.
+
 - Eliminate redundant training-step overhead in `objective_program.py`, `distributed_training.py`, `particlegan_runtime.py`, and `training.py`:
   - Reuse detached draw-cache components (`detach(context)`) for critic-phase `detach_sample=True` bindings (e.g., `fake = "generator"` compiled to `components.generator`) instead of wiping `components` and re-executing upstream conditioning + generator forwards, while keeping attached critic-phase real component samples on a private cache.
   - Skip `_bound_scores` and `g_loss` in the generator phase for multi-term adversarial entries with `generator_weight == 0.0` (preserving single-term and all-zero-weight semantics across both native and distributed trainers).

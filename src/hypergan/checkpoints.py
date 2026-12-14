@@ -978,9 +978,8 @@ def resolve_checkpoint(run_dir: Path | str, target: str | int | None = "latest")
 
 def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None, include_example_inputs: bool = False, *, include_evaluation_components: bool = False) -> dict:
     """Extract an in-memory EMA inference bundle conforming to kind='ema-inference' from a checkpoint."""
-    from .build.spec import prune_export_config, redact_example_input
+    from .build.spec import prune_export_config, redact_example_input, sanitize_export_components
     from .config import config_values, sampling_bindings, evaluation_bindings
-    from .model_description import redact
     raw_path = Path(checkpoint_dir)
     if raw_path.is_symlink():
         raise ValueError(f"Checkpoint path must not be a symlink: {checkpoint_dir}")
@@ -999,7 +998,7 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
                     kept = bundle["components"].keys() if isinstance(bundle.get("components"), dict) else None
                     bundle["config"] = prune_export_config(bundle["config"], keep_components=kept)
                 if isinstance(bundle.get("components"), dict):
-                    bundle["components"] = redact(bundle["components"])
+                    bundle["components"] = sanitize_export_components(bundle["components"])
             return bundle
         state_file = path
         ckpt_dir = path.parent
@@ -1035,7 +1034,7 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
                             kept = bundle["components"].keys() if isinstance(bundle.get("components"), dict) else None
                             bundle["config"] = prune_export_config(bundle["config"], keep_components=kept)
                         if isinstance(bundle.get("components"), dict):
-                            bundle["components"] = redact(bundle["components"])
+                            bundle["components"] = sanitize_export_components(bundle["components"])
                     return bundle
     else:
         raise ValueError(f"Checkpoint path not found: {checkpoint_dir}")
@@ -1188,7 +1187,7 @@ def extract_ema_bundle(checkpoint_dir: Path | str, manifest: dict | None = None,
 
     raw_cfg = config_values(config)
     bundle_cfg = raw_cfg if include_evaluation_components else prune_export_config(raw_cfg, keep_components=specs.keys())
-    bundle_components = specs if include_evaluation_components else redact(specs)
+    bundle_components = specs if include_evaluation_components else sanitize_export_components(specs)
 
     bundle = {
         "schema_version": 1,

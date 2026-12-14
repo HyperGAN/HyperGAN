@@ -1861,10 +1861,21 @@ def resolve_checkpoint(run=None, target="latest"):
     return _resolve(_run_path(run), target=target)
 
 
-def extract_ema_bundle(checkpoint_dir, manifest=None):
+def extract_ema_bundle(
+    checkpoint_dir,
+    manifest=None,
+    include_example_inputs=False,
+    *,
+    include_evaluation_components=False,
+):
     """Extract EMA weights from checkpoint_dir into an in-memory bundle."""
     from .checkpoints import extract_ema_bundle as _extract
-    return _extract(checkpoint_dir, manifest=manifest)
+    return _extract(
+        checkpoint_dir,
+        manifest=manifest,
+        include_example_inputs=include_example_inputs,
+        include_evaluation_components=include_evaluation_components,
+    )
 
 
 def load_bundle(path_or_run, *, checkpoint="latest", device="cpu"):

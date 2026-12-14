@@ -29,6 +29,40 @@ class _DummySnapshotMetric:
         return 0.0
 
 
+class _PathBackedLookup(torch.nn.Module):
+    """Custom auxiliary component that reads a required local file from an absolute cache_dir."""
+
+    def __init__(self, cache_dir: str, filename: str = "table.pt"):
+        super().__init__()
+        self.cache_dir = cache_dir
+        self.filename = filename
+        table_path = Path(cache_dir) / filename
+        if not table_path.is_file():
+            raise FileNotFoundError(f"Missing required cache table at {table_path}")
+        self.register_buffer("table", torch.load(table_path, map_location="cpu", weights_only=True))
+
+    def forward(self, x):
+        return self.table.to(device=x.device, dtype=x.dtype).expand(x.shape[0], -1)
+
+
+class _CondVectorGenerator(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(6, 2)
+
+    def forward(self, z, ctx):
+        return self.fc(torch.cat([z, ctx], dim=-1))
+
+
+class _CondVectorCritic(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(2, 1)
+
+    def forward(self, x):
+        return self.fc(x)
+
+
 def _train_run_with_eval_and_preview_components(tmp_path: Path) -> Path:
     secret_dir = tmp_path / "secret_host_dir" / "my_private_dataset"
     secret_dir.mkdir(parents=True)
@@ -388,3 +422,107 @@ def test_4d_image_bundle_privacy_relative_smoke_grid_and_consistent_total_size(t
             continue
         digest, rel = line.split("  ", 1)
         assert hashlib.sha256((bundle_dir / rel).read_bytes()).hexdigest() == digest
+
+
+def test_custom_component_path_args_survive_bundle_save_sample_and_extract(tmp_path):
+    """Custom Python components taking absolute filesystem path args (e.g. cache_dir/root)
+    must remain runnable across train->save_bundle->sample, extract_ema_bundle, and hg.build(pt),
+    while bundle['config'] remains redacted and public hg.extract_ema_bundle forwards kwargs."""
+    cache_dir = tmp_path / "private_cache_root" / "cache"
+    cache_dir.mkdir(parents=True)
+    torch.save(torch.tensor([[0.25, -0.5]], dtype=torch.float32), cache_dir / "table.pt")
+
+    cfg = resolve_config({
+        "name": "path-backed-aux-model",
+        "training": {"steps": 1, "batch_size": 4, "device": "cpu", "seed": 5},
+        "prior": {"kind": "particles", "args": {"num_particles": 16, "z_dim": 4}},
+        "data": {"factory": "paired_linear", "args": {"dimensions": 2}},
+        "components": {
+            "lookup": {
+                "factory": f"{__name__}:_PathBackedLookup",
+                "args": {"cache_dir": str(cache_dir), "filename": "table.pt"},
+                "inputs": {"x": "batch.condition"},
+                "trainable": False,
+            },
+            "generator": {
+                "factory": f"{__name__}:_CondVectorGenerator",
+                "inputs": {"z": "latent", "ctx": "components.lookup"},
+            },
+            "discriminator": {
+                "factory": f"{__name__}:_CondVectorCritic",
+                "inputs": {"x": "candidate"},
+            },
+        },
+        "sampling": {"count": 4, "seed": 7},
+        "checkpoints": {"export_bundle": "on_checkpoint"},
+    })
+    run_dir = tmp_path / "run_path_backed"
+    # Post-training save_bundle -> sample(bundle_dir) must succeed without FileNotFoundError!
+    run = hg.train(cfg, run_dir, steps=1, devices="cpu", checkpoint_every=1, previews=0)
+    assert run.path == run_dir
+
+    # Published model.pt keeps runnable args in components while redacting display config
+    bundle_rel = run.manifest.get("bundle_path") or "model.pt"
+    model_pt = run_dir / bundle_rel
+    assert model_pt.is_file()
+    saved = torch.load(model_pt, map_location="cpu", weights_only=True)
+    assert saved["components"]["lookup"]["args"]["cache_dir"] == str(cache_dir)
+    assert "private_cache_root" not in json.dumps(saved["config"])
+
+    # Direct sample() and hg.load_bundle() from run_dir both execute cleanly
+    out_json = sample(run_dir, count=2, seed=3, output=tmp_path / "sampled.json", inputs={"condition": torch.zeros(2, 2)})
+    assert out_json.is_file()
+    loaded = hg.load_bundle(run_dir, device="cpu")
+    assert loaded.sample(count=2, seed=3, conditioning={"condition": torch.zeros(2, 2)}).shape == (2, 2)
+
+    # Public hg.extract_ema_bundle forwards include_evaluation_components cleanly
+    ckpt_dir = hg.resolve_checkpoint(run_dir, "latest")
+    extracted_default = hg.extract_ema_bundle(ckpt_dir)
+    assert "discriminator" not in extracted_default["config"]["components"]
+    assert extracted_default["components"]["lookup"]["args"]["cache_dir"] == str(cache_dir)
+
+    extracted_eval = hg.extract_ema_bundle(ckpt_dir, include_evaluation_components=True)
+    assert "discriminator" in extracted_eval["config"]["components"]
+    assert extracted_eval["components"]["lookup"]["args"]["cache_dir"] == str(cache_dir)
+
+    # hg.build(..., targets=("pt",)) also keeps custom component runnable while redacting config
+    pt_out = tmp_path / "dist" / "path_backed.pt"
+    built = hg.build(run_dir, output=pt_out, targets=("pt",))
+    pt_state = torch.load(pt_out, map_location="cpu", weights_only=True)
+    assert pt_state["components"]["lookup"]["args"]["cache_dir"] == str(cache_dir)
+    assert "private_cache_root" not in json.dumps(pt_state["config"])
+    built_loaded = hg.load_bundle(built, device="cpu")
+    assert built_loaded.sample(count=2, seed=3, conditioning={"condition": torch.zeros(2, 2)}).shape == (2, 2)
+
+
+def test_sanitize_export_components_redacts_hndl_source_and_preserves_custom_args():
+    from hypergan.build.spec import sanitize_export_components
+
+    raw = {
+        "generator": {
+            "factory": "hndl",
+            "file": "/home/secret_user/project/gen.hndl",
+            "args": {
+                "source": 'out = linear(x, 2)\n# trained on "/home/secret_user/private_data/train"',
+                "input_shape": ["B", 4],
+                "output_shape": ["B", 2],
+            },
+            "inputs": {"x": "latent"},
+        },
+        "lookup": {
+            "factory": f"{__name__}:_PathBackedLookup",
+            "description": "Loaded from /home/secret_user/notes",
+            "args": {"cache_dir": "/nvme/data/unjev/sm/cache", "filename": "table.pt"},
+            "inputs": {"x": "batch.condition"},
+        },
+    }
+    clean = sanitize_export_components(raw)
+    assert "secret_user" not in json.dumps(clean["generator"])
+    assert "private_data" not in clean["generator"]["args"]["source"]
+    assert clean["generator"]["file"] == "…/gen.hndl"
+    # Custom Python component keeps its executable args verbatim while redacting non-runtime metadata
+    assert clean["lookup"]["args"]["cache_dir"] == "/nvme/data/unjev/sm/cache"
+    assert clean["lookup"]["args"]["filename"] == "table.pt"
+    assert "secret_user" not in clean["lookup"]["description"]
+    # Input mapping is not mutated in place
+    assert "secret_user" in raw["generator"]["args"]["source"]

@@ -84,6 +84,27 @@ Read `master.status()` for active worker count, queue depth, accepted and reject
 
 Commit the native checkpoint and JSON returned by `master.state_dict()` together. The JSON stores counters, revoked labels, a digest of the last published trainables and a metadata checksum. Authenticate the whole checkpoint in the host, since a checksum protects against accidental corruption only. On resume, restore the native model and optimizer first, then pass the matching step and JSON. A changed contract, tensor digest, step or staleness policy fails validation. Resume generates a new coordinator epoch and TLS identity. Issue a new token and allocate fresh workers.
 
+### Requiring a minimum number of accepted worker updates
+
+An embedded host can use `AcceptedSyncGoal` to require both local training and worker contributions. Each worker delta that changes the master parameters counts once in `accepted_syncs`. For example, a merged four-step round adds one accepted sync and four `worker_steps`. Rejections, queued work and duplicate replies add zero accepted syncs. Several workers can cross the threshold in a single `advance`.
+
+Replace the master loop above with the following example. Check the restored counters before the first update, then check again after each complete generation is committed. The limits apply across resumes, so save them with the host recipe.
+
+```python
+from hypergan.federated import AcceptedSyncGoal
+
+goal = AcceptedSyncGoal(min_master_steps=100, min_accepted_syncs=200, max_master_steps=300)
+while (reason := goal.stop_reason(master.status())) is None:
+    owner.update()
+    events = master.advance(step=owner.step)
+    save_generation(owner, master.state_dict(), events)
+
+if reason == "max_master_steps":
+    raise RuntimeError("Master reached its step limit with too few accepted worker updates")
+```
+
+`target_met` means both minima were reached, including on the final allowed step. If workers disappear, the master keeps training up to the limit. **`max_master_steps` means the contribution requirement remains unmet.** The host decides how to handle that checkpoint. Neither outcome measures model quality. This optional rule leaves the standalone `stop_on` settings unchanged.
+
 ---
 
 ## Frozen-Weight Exclusion and Prior Participation Masking

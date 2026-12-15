@@ -4,6 +4,7 @@
 // RUN --write`) recorded model.json. Run-owned strings only ever reach
 // textContent, so the page stays inside the viewer's strict CSP.
 import { isFrozenNode, isKeyNode, renderInlineHndlViewer, resolveSourceAndSubgraph } from "./hndl_viewer.js";
+import { createIdealBadge, resolveMetricIdeal } from "./metric_ideals.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const node = (tag, text, className) => {
@@ -369,7 +370,7 @@ function leadingSummaryComments(source) {
   return chosen;
 }
 
-export function modelPanel(api, base, { catalog, onPlot }) {
+export function modelPanel(api, base, { catalog, run = null, onPlot }) {
   let loaded = null;
   let rendered = null;
   let pending = null;
@@ -466,14 +467,20 @@ export function modelPanel(api, base, { catalog, onPlot }) {
       cell.append(node("small", note || "no series"));
       return cell;
     }
-    const known = metric in (catalog()?.metrics || {});
+    const metricDefs = catalog()?.metrics || {};
+    const known = metric in metricDefs;
+    const ideal = resolveMetricIdeal(metric, metricDefs[metric], { run: run?.() });
+    const line = node("span", undefined, "model-series-row");
     if (known) {
       const button = node("button", metric, "text-button");
       button.type = "button";
       button.title = "Plot this series in Learning curves";
       button.addEventListener("click", () => onPlot(metric));
-      cell.append(button);
-    } else cell.append(node("code", metric));
+      line.append(button);
+    } else line.append(node("code", metric));
+    const badge = createIdealBadge(ideal, { compact: true, decorative: true });
+    if (badge) line.append(badge);
+    cell.append(line);
     if (note) cell.append(node("small", note));
     return cell;
   }

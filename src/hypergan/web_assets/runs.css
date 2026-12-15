@@ -210,6 +210,9 @@ th[aria-sort="descending"] .th-sort::after {
   content: "↓";
   font-size: 12px;
 }
+th .th-sort + .metric-ideal {
+  margin-left: 6px;
+}
 
 td {
   padding: 14px 12px;

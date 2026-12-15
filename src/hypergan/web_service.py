@@ -728,6 +728,7 @@ class ObservationService:
         self._final_sample_cache = None
         self.artifact_error = None
         self._model_cache = None
+        self._ideals_cache = None
         self._summary_cache = None
         self._federated_cache = None
         self._completed_eval_dirs = set()
@@ -1241,7 +1242,43 @@ class ObservationService:
         if isinstance(boundary, dict):
             result['durable_event_boundary'] = boundary
         result['metric_consistency'] = self.metric_consistency()
+        ideals = self._metric_ideals()
+        if ideals:
+            result['metric_ideals'] = ideals
         return result
+
+    def _metric_ideals(self) -> dict:
+        """Cached ideal direction/target map for this run's active catalog and formulation."""
+        manifest = self.manifest if isinstance(self.manifest, dict) else {}
+        revision = manifest.get('metrics_catalog')
+        config_sha = manifest.get('config_sha256')
+        cfg = manifest.get('config') if isinstance(manifest.get('config'), dict) else None
+        if config_sha is None and cfg is not None:
+            cfg_key = _digest({
+                k: cfg.get(k)
+                for k in ('recipe', 'adversarial', 'adversarial_terms', 'objectives', 'prior_regularizer', 'checkpoints')
+                if k in cfg
+            })
+        else:
+            cfg_key = config_sha
+        cache_key = (revision, cfg_key)
+        if self._ideals_cache is not None and self._ideals_cache[0] == cache_key:
+            return self._ideals_cache[1]
+        catalog = None
+        if isinstance(revision, str) and _HEX.fullmatch(revision):
+            try:
+                from .metrics import read_catalog
+                catalog = read_catalog(
+                    self.root,
+                    revision,
+                    _open_file=lambda path: _open(self.root, path.relative_to(self.root).as_posix()),
+                )
+            except (OSError, ValueError, KeyError):
+                catalog = None
+        from .metric_ideals import catalog_metric_ideals
+        ideals = catalog_metric_ideals(catalog, config=cfg)
+        self._ideals_cache = (cache_key, ideals)
+        return ideals
 
     def model_summary(self):
         """The run's formulation, losses, optimizers and networks (torch-free).

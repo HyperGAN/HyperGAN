@@ -95,6 +95,24 @@ function attachOverlays(outSeries, { markLines, markPoints, symlog = false } = {
 
   const first = { ...outSeries[0] };
   if (hasLines) {
+    const mappedLines = symlog
+      ? markLines.map((line) => {
+          if (
+            !line ||
+            typeof line !== "object" ||
+            typeof line.yAxis !== "number" ||
+            !Number.isFinite(line.yAxis)
+          ) {
+            return line;
+          }
+          const y = line.yAxis;
+          return {
+            ...line,
+            yAxis: Math.sign(y) * Math.log1p(Math.abs(y)),
+            rawValue: y,
+          };
+        })
+      : markLines;
     const existingData = Array.isArray(first.markLine?.data) ? first.markLine.data : [];
     first.markLine = {
       symbol: ["none", "none"],
@@ -115,7 +133,7 @@ function attachOverlays(outSeries, { markLines, markPoints, symlog = false } = {
         },
       },
       ...(first.markLine || {}),
-      data: [...existingData, ...markLines],
+      data: [...existingData, ...mappedLines],
     };
   }
   if (hasPoints) {
@@ -140,10 +158,39 @@ function attachOverlays(outSeries, { markLines, markPoints, symlog = false } = {
   return [first, ...outSeries.slice(1)];
 }
 
+function applyIdealAxisBounds(options, markLines, symlog) {
+  if (!Array.isArray(markLines) || !markLines.length) return;
+  const targets = markLines
+    .filter(
+      (line) =>
+        line &&
+        line.isIdealTarget &&
+        typeof line.yAxis === "number" &&
+        Number.isFinite(line.yAxis),
+    )
+    .map((line) =>
+      symlog ? Math.sign(line.yAxis) * Math.log1p(Math.abs(line.yAxis)) : line.yAxis,
+    );
+  if (!targets.length) return;
+  const maxTarget = Math.max(...targets);
+  const minTarget = Math.min(...targets);
+  if (maxTarget > 0) {
+    const padded = Number((maxTarget * 1.12).toPrecision(3));
+    options.yAxis.max = (value) =>
+      Number.isFinite(value.max) && value.max < maxTarget ? padded : null;
+  }
+  if (minTarget < 0) {
+    const padded = Number((minTarget * 1.12).toPrecision(3));
+    options.yAxis.min = (value) =>
+      Number.isFinite(value.min) && value.min > minTarget ? padded : null;
+  }
+}
+
 // Signed log1p is linear near zero and logarithmic farther away. Transform
 // presentation coordinates only; tooltips and EMA retain the original values.
 export function chartOptions(series, symlog = false, { markLines, markPoints } = {}) {
   const options = chartStyle();
+  applyIdealAxisBounds(options, markLines, symlog);
   if (!symlog) {
     const finalSeries = attachOverlays(series, { markLines, markPoints, symlog: false });
     return { ...options, series: finalSeries };

@@ -2,7 +2,8 @@
 // uses bounded concurrency, stays within the server's 4096 streams, and never reduces history.
 // Completed scalar results are grouped by metric across streams and drawn as one
 // chart per metric, source step on the x axis, one visible point per evaluation.
-import { chartOptions, chartColors, init } from './chart.js';
+import { chartOptions, chartColors, init, palette } from './chart.js';
+import { buildIdealMarkLine, createIdealBadge, resolveMetricIdeal } from './metric_ideals.js';
 import { formatEvalDuration, formatEvalModeLabel } from './presets.js';
 import { buildSwarmMarkLines } from './swarm.js';
 
@@ -182,12 +183,18 @@ function chartSeries(records) {
     itemStyle: {color: chartColors[index % chartColors.length]},
   }));
 }
-function resultsTable(label, records) {
+function resultsTable(label, records, ideal = null) {
   const table = node('table');
   table.append(node('caption', `${label} · every evaluation by source step`));
   const head = node('thead'), header = node('tr');
   for (const title of ['Source step', 'Value', 'Status', 'Seconds', 'Mode', 'Device', 'Host', 'Samples', 'Attempt', 'Evaluation']) {
-    const cell = node('th', title); cell.scope = 'col'; header.append(cell);
+    const cell = node('th', title);
+    cell.scope = 'col';
+    if (title === 'Value' && ideal) {
+      const badge = createIdealBadge(ideal, { compact: true, decorative: true });
+      if (badge) cell.append(document.createTextNode(' '), badge);
+    }
+    header.append(cell);
   }
   head.append(header); table.append(head);
   const body = node('tbody');
@@ -351,6 +358,9 @@ export function evaluationShelf(api, base) {
       const top = node('div', undefined, 'evaluation-activity-head');
       const titleGroup = node('div', undefined, 'evaluation-activity-title');
       titleGroup.append(node('strong', metricLabel(item.metric_id || 'Evaluation')));
+      const actIdeal = resolveMetricIdeal(item.metric_id, definitions[item.metric_id], { run });
+      const actBadge = createIdealBadge(actIdeal, { compact: true, decorative: true });
+      if (actBadge) titleGroup.append(actBadge);
       if (Number.isSafeInteger(item.source_step)) {
         titleGroup.append(node('span', `Step ${fmtInt(item.source_step)}`, 'evaluation-chip'));
       }
@@ -462,13 +472,13 @@ export function evaluationShelf(api, base) {
     const details = node('details', undefined, 'evaluation-results');
     const summary = node('summary'), content = node('div');
     details.append(summary, content);
-    card = {element, canvas, chart: null, details, summary, content, progressSlot: null, label: id, records: [], notes: [], signature: null};
+    card = {element, canvas, chart: null, details, summary, content, progressSlot: null, label: id, ideal: null, idealKey: '', records: [], notes: [], signature: null};
     details.addEventListener('toggle', () => {
       content.replaceChildren();
       if (!details.open) return;
       try {
         content.append(...card.notes.map(text => node('p', text, 'quiet')));
-        if (card.records.length) content.append(resultsTable(card.label, card.records), ...resultBlocks(card.label, card.records));
+        if (card.records.length) content.append(resultsTable(card.label, card.records, card.ideal), ...resultBlocks(card.label, card.records));
       } catch (error) { content.append(node('p', error.message)); }
     });
     cards.set(id, card);
@@ -489,6 +499,13 @@ export function evaluationShelf(api, base) {
     const definition = catalogued || latest?.definition || {};
     const label = definition.label || id;
     card.label = label;
+    const ideal = resolveMetricIdeal(id, definition, { run });
+    const idealKey = ideal ? `${ideal.kind}:${ideal.label}:${ideal.target ?? ''}` : '';
+    if (card.idealKey !== idealKey) {
+      card.idealKey = idealKey;
+      card.stale = true;
+    }
+    card.ideal = ideal;
     const spec = definition.specification || {};
     const evalKey = definition.evaluator_id || id;
     const schedule = run.evaluation_schedule?.[evalKey] || {};
@@ -496,7 +513,11 @@ export function evaluationShelf(api, base) {
     const scalars = complete.filter(record => record.definition.kind === 'scalar');
 
     const head = node('div', undefined, 'evaluation-card-head');
-    head.append(node('h3', label));
+    const titleWrap = node('div', undefined, 'evaluation-card-title');
+    titleWrap.append(node('h3', label));
+    const idealBadge = createIdealBadge(ideal, { compact: false, decorative: false });
+    if (idealBadge) titleWrap.append(idealBadge);
+    head.append(titleWrap);
     const badge = cardBadgeInfo(schedule, activeEntry, complete.length > 0);
     if (badge) {
       head.append(node('span', badge.label, `evaluation-state-badge state-${badge.kind}`));
@@ -636,7 +657,9 @@ export function evaluationShelf(api, base) {
       const steps = series.flatMap(s => s.data.map(pt => pt[0])).filter(finite);
       const minStep = steps.length ? Math.min(...steps) : null;
       const maxStep = steps.length ? Math.max(...steps) : null;
-      const markLines = buildSwarmMarkLines(swarmEvents, swarmMarkerMode, {minStep, maxStep});
+      const idealLines = buildIdealMarkLine(card.ideal, { palette });
+      const swarmLines = buildSwarmMarkLines(swarmEvents, swarmMarkerMode, {minStep, maxStep});
+      const markLines = [...idealLines, ...swarmLines];
       card.chart.setOption(chartOptions(series, false, {markLines}), true);
       card.stale = false;
     }

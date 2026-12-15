@@ -712,10 +712,10 @@ def render_run_index_html(runs: list[dict], runs_root: Path, *, login: bool = Fa
           <th scope="col">Preview</th>
           <th scope="col">Status</th>
           <th scope="col">Topology & Batch</th>
-          <th scope="col" data-sort-key="fid" aria-sort="none"><button type="button" class="th-sort" data-sort="fid">FID</button></th>
+          <th scope="col" data-sort-key="fid" aria-sort="none"><button type="button" class="th-sort" data-sort="fid">FID</button><span class="metric-ideal ideal-lower is-compact" title="Ideal: lower is better" aria-hidden="true">↓</span></th>
           <th scope="col" data-sort-key="newest" aria-sort="descending"><button type="button" class="th-sort" data-sort="newest">Created at <span id="time-zone">(UTC)</span></button></th>
           <th scope="col" data-sort-key="progress" aria-sort="none"><button type="button" class="th-sort" data-sort="progress">Progress</button></th>
-          <th scope="col" data-sort-key="speed" aria-sort="none"><button type="button" class="th-sort" data-sort="speed">Speed</button></th>
+          <th scope="col" data-sort-key="speed" aria-sort="none"><button type="button" class="th-sort" data-sort="speed">Speed</button><span class="metric-ideal ideal-higher is-compact" title="Ideal: higher is better" aria-hidden="true">↑</span></th>
           <th scope="col" data-sort-key="disk" aria-sort="none"><button type="button" class="th-sort" data-sort="disk">Disk</button></th>
         </tr></thead>
         <tbody id="runs-body">{rows}</tbody>
@@ -1477,6 +1477,7 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
             'summary': summary,
             'catalog': catalog_data,
             'metrics': catalog_data.get('metrics', {}) if isinstance(catalog_data, dict) else {},
+            'metric_ideals': svc._metric_ideals(),
         })
 
     async def run_contributions(request):

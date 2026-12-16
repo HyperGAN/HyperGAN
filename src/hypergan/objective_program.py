@@ -381,6 +381,144 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
     return real, fake, real_score, fake_score
 
 
+def _extract_primary_sample_tensor(value):
+    """Extract the primary floating-point sample tensor for ``observe_margin_and_scale``.
+
+    Handles plain tensors and nested containers (dict/tuple/list) without failing
+    on non-tensor metadata or integer/boolean conditioning fields. Single-tensor
+    values are returned unmodified so spatial rank (e.g. 4D NCHW) is preserved.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.is_floating_point() and value.ndim >= 2 and value.shape[0] >= 1 and value.numel() > 0:
+            return value
+        return None
+    if not isinstance(value, (dict, tuple, list)):
+        return None
+    tensors = []
+
+    def _collect(item):
+        if isinstance(item, torch.Tensor):
+            if item.is_floating_point() and item.ndim >= 2 and item.shape[0] >= 1 and item.numel() > 0:
+                tensors.append(item)
+            return
+        if isinstance(item, (tuple, list)):
+            for child in item:
+                _collect(child)
+        elif isinstance(item, dict):
+            for child in item.values():
+                _collect(child)
+
+    _collect(value)
+    if not tensors:
+        return None
+    if len(tensors) == 1:
+        return tensors[0]
+    batch_size = int(tensors[0].shape[0])
+    device = tensors[0].device
+    if any(int(t.shape[0]) != batch_size or t.device != device for t in tensors[1:]):
+        return tensors[0]
+    dtype = tensors[0].dtype
+    for t in tensors[1:]:
+        dtype = torch.promote_types(dtype, t.dtype)
+    return torch.cat([t.detach().reshape(batch_size, -1).to(dtype=dtype) for t in tensors], dim=1)
+
+
+def _resolve_unified_v20_record(term, real_score=None, fake_score=None):
+    gan = getattr(term, "gan", None)
+    if gan is None:
+        return None
+    return (
+        getattr(fake_score, "_t1c_record", None)
+        or getattr(real_score, "_t1c_record", None)
+        or getattr(gan, "record", None)
+        or getattr(getattr(term, "module", None), "_unified_v20_record", None)
+    )
+
+
+def _is_unified_v20_margin_fallback_candidate(gan, rec) -> bool:
+    """Return True when ``gan``/``rec`` is unified_v20 in continuous non-cond-ot mode."""
+    if gan is None or rec is None:
+        return False
+    if not callable(getattr(rec, "observe_margin_and_scale", None)):
+        return False
+    if not hasattr(rec, "_step_margin_observed"):
+        return False
+    is_v20_gan = any(
+        getattr(cls, "__module__", "").startswith("particlegan._unified_v20")
+        or cls.__name__ == "UnifiedV20GANLoss"
+        for cls in type(gan).__mro__
+    )
+    if not is_v20_gan:
+        return False
+    cond_ot_weight = getattr(gan, "cond_ot_weight", None)
+    conditional_fibre = getattr(gan, "conditional_fibre", None)
+    non_cond_ot_mode = (
+        (
+            not isinstance(cond_ot_weight, bool)
+            and isinstance(cond_ot_weight, (int, float))
+            and float(cond_ot_weight) == 0.0
+        )
+        or conditional_fibre == "calibrated"
+    )
+    if not non_cond_ot_mode:
+        return False
+    if bool(getattr(rec, "t1c_cond_initialized", False)):
+        return False
+    return True
+
+
+def _critic_d_loss(term, real_score, fake_score, real_sample=None, fake_sample=None):
+    """Evaluate ``term.gan.d_loss`` and observe unified_v20 margin/scale if skipped in non-cond-ot mode.
+
+    ``UnifiedV20GANLoss.d_loss`` skips ``rec.observe_margin_and_scale(...)`` whenever
+    ``eff_cont_cond`` is True—even when ``cond_ot_weight == 0.0`` or
+    ``conditional_fibre == "calibrated"`` (where the conditional-fiber bank never runs).
+    When ``d_loss`` leaves ``rec._step_margin_observed`` False under that mode, invoke
+    ``rec.observe_margin_and_scale`` once before penalty and critic optimizer stepping so
+    ``ema_margin``, ``ema_data_scale``, ``ema_push_res``, and ``d_couple_f`` remain active.
+    If ``d_loss`` already observed margin/scale (e.g. unconditional models or a future
+    upstream ParticleGAN fix), this helper is a no-op.
+    """
+    gan = term.gan
+    rec = _resolve_unified_v20_record(term, real_score, fake_score)
+    eligible = (
+        torch.is_grad_enabled()
+        and _is_unified_v20_margin_fallback_candidate(gan, rec)
+        and not getattr(rec, "_in_penalty", False)
+        and not getattr(rec, "_in_probe", False)
+        and not getattr(rec, "_in_protected_probe", False)
+    )
+    pre_observed = bool(getattr(rec, "_step_margin_observed", False)) if eligible else True
+    loss = gan.d_loss(real_score, fake_score)
+    if (
+        eligible
+        and not pre_observed
+        and not bool(getattr(rec, "_step_margin_observed", False))
+        and not bool(getattr(rec, "t1c_cond_initialized", False))
+        and isinstance(real_score, torch.Tensor)
+        and isinstance(fake_score, torch.Tensor)
+        and real_score.numel() > 0
+        and fake_score.numel() > 0
+    ):
+        x_real = _extract_primary_sample_tensor(real_sample)
+        x_fake = _extract_primary_sample_tensor(fake_sample)
+        if x_real is not None and x_real.device != real_score.device:
+            x_real = None
+        if x_real is None:
+            x_fake = None
+        elif x_fake is not None and (
+            x_fake.device != x_real.device
+            or x_fake.shape[0] != x_real.shape[0]
+            or x_fake.numel() != x_real.numel()
+        ):
+            x_fake = None
+        if x_real is not None:
+            rec.observe_margin_and_scale(real_score, fake_score, x_real, x_fake)
+        else:
+            rec.observe_margin_and_scale(real_score, fake_score)
+    return loss
+
+
 def _sum_tensors(values):
     """Add tensors without starting from integer 0. A single value is returned as-is."""
     total = values[0]
@@ -986,7 +1124,7 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
         term = terms[0]
         real, fake, real_score, fake_score = _bound_scores(
             term, context, trainer.graph, "critic", term.critic_phase, first="real", noise=noise)
-        d_adversarial = term.gan.d_loss(real_score, fake_score)
+        d_adversarial = _critic_d_loss(term, real_score, fake_score, real_sample=real, fake_sample=fake)
         if term.penalty:
             d_penalty = penalty(term, real, fake)
         else:
@@ -1003,7 +1141,7 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
         for index, term in enumerate(terms):
             real, fake, real_score, fake_score = _bound_scores(
                 term, context, trainer.graph, "critic", term.critic_phase, first="real", noise=noise)
-            loss = term.gan.d_loss(real_score, fake_score)
+            loss = _critic_d_loss(term, real_score, fake_score, real_sample=real, fake_sample=fake)
             weighted_t = term.critic_weight * loss
             unweighted.append(loss)
             weighted.append(weighted_t)

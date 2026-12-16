@@ -24,8 +24,12 @@ from .training import NOISE_SEED_OFFSET, ReferenceTrainer, ScoredCritic, noise_l
 from .objective_program import (
     _bound_scores,
     _clear_discrete_prior_step,
+    _critic_d_loss,
+    _extract_primary_sample_tensor,
     _generator_backward,
+    _is_unified_v20_margin_fallback_candidate,
     _prepare_discrete_prior_step,
+    _resolve_unified_v20_record,
     _rhbi_generator_context,
     _rhbi_simplex_loss,
     _sum_tensors,
@@ -1054,6 +1058,38 @@ class ReplicatedTrainer(ReferenceTrainer):
             return self._gather_t1c_pair(fake_score, real_score, rec)
         return self._gather_rhbi_pair(fake_score, real_score, rec)
 
+    def _gather_margin_fallback_samples(self, term, real_sample, fake_sample, g_pair):
+        """Gather global candidate tensors when unified_v20 continuous non-cond-ot fallback will run."""
+        if g_pair is None or self.world_size <= 1:
+            return real_sample, fake_sample
+        gf_sc, gr_sc = g_pair
+        rec = _resolve_unified_v20_record(term, gr_sc, gf_sc)
+        if not (
+            torch.is_grad_enabled()
+            and _is_unified_v20_margin_fallback_candidate(term.gan, rec)
+            and (
+                bool(getattr(gr_sc, '_t1c_cont_cond', False))
+                or bool(getattr(gf_sc, '_t1c_cont_cond', False))
+            )
+        ):
+            return real_sample, fake_sample
+        x_real = _extract_primary_sample_tensor(real_sample)
+        x_fake = _extract_primary_sample_tensor(fake_sample)
+        if x_real is None or (isinstance(gr_sc, torch.Tensor) and x_real.device != gr_sc.device):
+            return None, None
+        global_real = self._all_gather_coupled(x_real.detach())
+        global_fake = (
+            self._all_gather_coupled(x_fake.detach())
+            if (
+                x_fake is not None
+                and x_fake.device == x_real.device
+                and x_fake.shape[0] == x_real.shape[0]
+                and x_fake.numel() == x_real.numel()
+            )
+            else None
+        )
+        return global_real, global_fake
+
     def _sync_coupled_generator_latents(self, terms):
         """Gather v15 generator latents across ranks so highd_basin_bank and sparse_obs_bank match global x_f."""
         if self.world_size <= 1 or not getattr(self.aggregation_strategy, 'reduces_gradients', False):
@@ -1549,7 +1585,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                 r_s, f_s, r_sc, f_sc = _bound_scores(
                     term, context, self.graph, "critic", term.critic_phase, first="real", noise=noise)
                 r_sc, f_sc = self._logits(r_sc, f_sc)
-                loss = term.gan.d_loss(r_sc, f_sc)
+                loss = _critic_d_loss(term, r_sc, f_sc, real_sample=r_s, fake_sample=f_s)
                 weighted_t = term.critic_weight * loss
                 unweighted.append(loss)
                 weighted.append(weighted_t)
@@ -1601,6 +1637,11 @@ class ReplicatedTrainer(ReferenceTrainer):
                 if self._uses_coupled_critic_loss(term, r_s) else None
                 for term, (r_s, f_s, r_sc, f_sc) in zip(terms, d_scored)
             ]
+            d_global_samples = [
+                self._gather_margin_fallback_samples(term, r_s, f_s, g_pair)
+                if g_pair is not None else None
+                for term, (r_s, f_s, _r_sc, _f_sc), g_pair in zip(terms, d_scored, d_global_pairs)
+            ]
 
             def discriminator_coupled_loss():
                 unweighted = []
@@ -1611,13 +1652,18 @@ class ReplicatedTrainer(ReferenceTrainer):
                 first_real = None
                 first_r_sc = None
                 first_f_sc = None
-                for index, (term, (r_s, f_s, r_sc, f_sc), g_pair) in enumerate(zip(terms, d_scored, d_global_pairs)):
+                for index, (term, (r_s, f_s, r_sc, f_sc), g_pair, g_samples) in enumerate(
+                    zip(terms, d_scored, d_global_pairs, d_global_samples)
+                ):
                     if g_pair is not None:
                         gf_sc, gr_sc = g_pair
-                        loss = self._scale_coupled_backward(term.gan.d_loss(gr_sc, gf_sc))
+                        g_real_s, g_fake_s = g_samples if g_samples is not None else (r_s, f_s)
+                        loss = self._scale_coupled_backward(
+                            _critic_d_loss(term, gr_sc, gf_sc, real_sample=g_real_s, fake_sample=g_fake_s)
+                        )
                     else:
                         r_sc_l, f_sc_l = self._logits(r_sc, f_sc)
-                        loss = term.gan.d_loss(r_sc_l, f_sc_l)
+                        loss = _critic_d_loss(term, r_sc_l, f_sc_l, real_sample=r_s, fake_sample=f_s)
                     weighted_t = term.critic_weight * loss
                     unweighted.append(loss)
                     weighted.append(weighted_t)

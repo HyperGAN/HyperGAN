@@ -364,6 +364,85 @@ def _call_component_with_precision(model, kwargs, *, bf16=False, channels_last=F
     return _call_component(model, kwargs)
 
 
+def _is_probeable_tensor(value, *, require_grad=True):
+    return (
+        isinstance(value, torch.Tensor)
+        and value.is_floating_point()
+        and (value.requires_grad if require_grad else True)
+        and value.ndim >= 2
+        and value.shape[0] >= 1
+    )
+
+
+def _find_probe_leaf_paths(value, *, require_grad=True, _prefix=()):
+    """Collect deterministic leaf paths to probeable tensors inside nested containers."""
+    if isinstance(value, torch.Tensor):
+        if _is_probeable_tensor(value, require_grad=require_grad):
+            return [(_prefix, value)]
+        return []
+    found = []
+    if isinstance(value, (tuple, list)):
+        for idx, item in enumerate(value):
+            found.extend(_find_probe_leaf_paths(item, require_grad=require_grad, _prefix=(*_prefix, idx)))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found.extend(_find_probe_leaf_paths(item, require_grad=require_grad, _prefix=(*_prefix, key)))
+    return found
+
+
+def _select_probe_leaf_paths(value):
+    """Select leaf paths for trainable floating-point tensors sharing the primary batch size."""
+    leaves = _find_probe_leaf_paths(value, require_grad=True)
+    if not leaves:
+        return ()
+    batch_size = int(leaves[0][1].shape[0])
+    return tuple(path for path, tensor in leaves if int(tensor.shape[0]) == batch_size)
+
+
+def _resolve_probe_leaf(value, path):
+    cur = value
+    for step in path:
+        if isinstance(cur, (tuple, list)):
+            if not isinstance(step, int) or step < 0 or step >= len(cur):
+                return None
+            cur = cur[step]
+        elif isinstance(cur, dict):
+            if step not in cur:
+                return None
+            cur = cur[step]
+        else:
+            return None
+    return cur
+
+
+def _extract_probe_tensor(value, leaf_paths):
+    """Extract a single probe tensor from ``value`` using pre-selected ``leaf_paths``.
+
+    Single-leaf outputs are returned without copying or reshaping. Multi-leaf
+    outputs sharing a batch dimension are flattened per sample and concatenated
+    along dimension 1 so secant probing observes every trainable output branch.
+    """
+    if not leaf_paths:
+        return value
+    tensors = []
+    for path in leaf_paths:
+        leaf = _resolve_probe_leaf(value, path)
+        if not isinstance(leaf, torch.Tensor) or not leaf.is_floating_point() or leaf.ndim < 2 or leaf.shape[0] < 1:
+            return None
+        tensors.append(leaf)
+    if len(tensors) == 1:
+        return tensors[0]
+    batch_size = int(tensors[0].shape[0])
+    if any(int(t.shape[0]) != batch_size for t in tensors[1:]):
+        return tensors[0]
+    device = tensors[0].device
+    dtype = tensors[0].dtype
+    for t in tensors[1:]:
+        dtype = torch.promote_types(dtype, t.dtype)
+    flat = [t.reshape(batch_size, -1).to(device=device, dtype=dtype) for t in tensors]
+    return torch.cat(flat, dim=1)
+
+
 class _GeneratorProbeModule(nn.Module):
     """Replay the complete generator computation from original latent and conditioning to configured output.
 
@@ -379,6 +458,7 @@ class _GeneratorProbeModule(nn.Module):
         object.__setattr__(self, '_trainable_names', tuple(trainable_names))
         object.__setattr__(self, '_batch_keys', batch_keys)
         object.__setattr__(self, '_prior_keys', tuple(prior_keys))
+        object.__setattr__(self, '_output_leaf_paths', None)
         needs_generated = output_path == 'generated' or output_path.startswith('generated.')
         if not needs_generated and output_path.startswith('components.'):
             visited = set()
@@ -398,6 +478,14 @@ class _GeneratorProbeModule(nn.Module):
                     break
         object.__setattr__(self, '_needs_generated', needs_generated)
         self._components = nn.ModuleDict(models)
+
+    def set_output_leaf_paths(self, leaf_paths):
+        object.__setattr__(self, '_output_leaf_paths', tuple(leaf_paths) if leaf_paths else None)
+
+    def extract_output(self, value):
+        if self._output_leaf_paths is None:
+            return value
+        return _extract_probe_tensor(value, self._output_leaf_paths)
 
     def trainable_parameters(self, *, allowed_param_ids=None):
         seen = set()
@@ -456,7 +544,8 @@ class _GeneratorProbeModule(nn.Module):
             }
             if self._needs_generated:
                 context['generated'] = self._graph.call('generator', context)
-            return self._graph.resolve(self._output_path, context)
+            result = self._graph.resolve(self._output_path, context)
+            return self.extract_output(result)
         finally:
             torch.set_rng_state(cpu_rng)
             if cuda_rng is not None and cuda_dev is not None:

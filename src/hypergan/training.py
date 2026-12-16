@@ -12,6 +12,7 @@ import platform
 import random
 import inspect
 import os
+import warnings
 
 import numpy as np
 
@@ -368,6 +369,46 @@ def noise_levels(trainer, completed_steps):
 # and output noise draw from their own stream.
 NOISE_SEED_OFFSET = 5
 
+# Emit a once-per-run warning if a secant-probed formulation completes this many
+# consecutive initial training captures with zero successful generator probe recordings.
+GENERATOR_PROBE_SILENT_WARN_STEPS = 10
+
+
+def _has_fwad_tangent(value):
+    import torch.autograd.forward_ad as fwAD
+
+    if isinstance(value, torch.Tensor):
+        return fwAD.unpack_dual(value).tangent is not None
+    if isinstance(value, (tuple, list)):
+        return any(_has_fwad_tangent(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_fwad_tangent(item) for item in value.values())
+    return False
+
+
+def _describe_probe_failure(raw_output, probe_output):
+    from .recipes import _find_probe_leaf_paths
+
+    if isinstance(raw_output, (tuple, list, dict)) and probe_output is None:
+        if _find_probe_leaf_paths(raw_output, require_grad=False):
+            return (
+                f"output {type(raw_output).__name__} contains only detached or "
+                "non-trainable tensors (requires_grad=False)"
+            )
+        return (
+            f"output {type(raw_output).__name__} contains no trainable "
+            "floating-point tensor with ndim >= 2"
+        )
+    if isinstance(probe_output, torch.Tensor):
+        if not probe_output.is_floating_point():
+            return f"output dtype {probe_output.dtype} is not floating-point"
+        if not probe_output.requires_grad:
+            return "output tensor has requires_grad=False (detached or non-trainable path)"
+        if probe_output.ndim < 2 or probe_output.shape[0] < 1:
+            return f"output shape {tuple(probe_output.shape)} does not have ndim >= 2 and batch >= 1"
+        return "record_probe rejected the captured output"
+    return f"output has unsupported type {type(raw_output).__name__}"
+
 
 class ReferenceTrainer:
     """Small inspectable state machine; future distributed strategies wrap this contract."""
@@ -670,7 +711,20 @@ class ReferenceTrainer:
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
 
                 def _record_axiom_probe(probe_module, p_args, p_kwargs, output, _rec, **_kw):
+                    if (
+                        isinstance(output, torch.Tensor)
+                        and output.is_floating_point()
+                        and output.requires_grad
+                        and output.ndim >= 2
+                        and output.shape[0] >= 1
+                        and (1024 // max(1, int(output[0].numel()))) < 4
+                    ):
+                        # Axiom intentionally skips generator secant probing above 256 elements/sample.
+                        return None
+                    prev = getattr(_rec, '_g_probe_cache', None)
                     _axiom_generator_hook(probe_module, p_args, p_kwargs, output)
+                    curr = getattr(_rec, '_g_probe_cache', None)
+                    return curr is not None and curr is not prev
 
                 self._bind_generator_probe(record, record_probe=_record_axiom_probe)
         elif (formulation == 'rhbi' or getattr(self.recipe, 'rhbi_weight', 0) > 0
@@ -678,13 +732,98 @@ class ReferenceTrainer:
             from particlegan.rhbi import bind_rhbi_record
             bind_rhbi_record(record, loss, optimizer, *shared[:2])
 
-    def _bind_generator_probe(self, record, *, record_probe=None):
-        """Attach a full-graph generator secant probe for the configured generated output."""
-        from .recipes import _eval_probe_with_preserved_state
-        output_path = self.config.get('sampling', {}).get('generated', 'generated')
+    def _is_valid_probe_path(self, output_path):
+        if not isinstance(output_path, str) or not output_path:
+            return False
+        if output_path == 'generated' or output_path.startswith('generated.'):
+            return 'generator' in self.graph.specs
+        if output_path.startswith('components.'):
+            parts = output_path.split('.')
+            return len(parts) >= 2 and parts[1] in self.graph.specs
+        return False
+
+    def _is_trainable_root_path(self, output_path):
+        if not self._is_valid_probe_path(output_path):
+            return False
+        root = (
+            'generator'
+            if (output_path == 'generated' or output_path.startswith('generated.'))
+            else output_path.split('.', 2)[1]
+        )
+        spec = self.graph.specs[root]
+        if spec.get('freeze_parameters', False) or not spec.get('trainable', True):
+            return False
+        target = spec.get('reuse')
+        if target is not None:
+            target_spec = self.graph.specs.get(target, {})
+            if target_spec.get('freeze_parameters', False) or not target_spec.get('trainable', True):
+                return False
+        return True
+
+    def _select_generator_probe_target(self, allowed_gen_ids):
+        """Select the trainable generator output path and probe module for secant probing.
+
+        Prioritizes the compiled adversarial ``fake`` binding (active generator terms
+        first, then remaining adversarial terms) so non-trainable preview components on
+        ``sampling.generated`` never shadow the trainable generator output. Falls back
+        to ``sampling.generated`` (preferring directly trainable roots) and
+        ``'generated'`` only when no adversarial ``fake`` path yields trainable
+        generator parameters.
+        """
+        terms = getattr(self.program, 'adversarial_terms', ()) or ()
+        active_fake_paths = [
+            term.generator_phase.fake.path
+            for term in terms
+            if getattr(term, 'generator_weight', 0.0) != 0.0
+        ]
+        inactive_fake_paths = [
+            term.generator_phase.fake.path
+            for term in terms
+            if getattr(term, 'generator_weight', 0.0) == 0.0
+        ]
+        sampling_path = self.config.get('sampling', {}).get('generated')
+
+        candidates = []
+        seen = set()
+
+        def add_candidate(path):
+            if path and path not in seen and self._is_valid_probe_path(path):
+                seen.add(path)
+                candidates.append(path)
+
+        for path in active_fake_paths:
+            add_candidate(path)
+        for path in inactive_fake_paths:
+            add_candidate(path)
+        if sampling_path and self._is_trainable_root_path(sampling_path):
+            add_candidate(sampling_path)
+        add_candidate('generated')
+        if sampling_path:
+            add_candidate(sampling_path)
+
+        fallback = None
+        for path in candidates:
+            probe_module = self.graph.build_generator_probe(path, prior=self.prior)
+            probe_params = probe_module.trainable_parameters(allowed_param_ids=allowed_gen_ids)
+            if fallback is None:
+                fallback = (path, probe_module, probe_params)
+            if probe_params and any(p.requires_grad for p in probe_params):
+                return path, probe_module, probe_params
+
+        if fallback is not None:
+            return fallback
+        output_path = sampling_path or 'generated'
         probe_module = self.graph.build_generator_probe(output_path, prior=self.prior)
-        allowed_gen_ids = {id(p) for p in self.program.generator_parameters}
         probe_params = probe_module.trainable_parameters(allowed_param_ids=allowed_gen_ids)
+        return output_path, probe_module, probe_params
+
+    def _bind_generator_probe(self, record, *, record_probe=None):
+        """Attach a full-graph generator secant probe for the trainable adversarial fake output."""
+        from .recipes import _eval_probe_with_preserved_state, _select_probe_leaf_paths
+
+        allowed_gen_ids = {id(p) for p in self.program.generator_parameters}
+        output_path, probe_module, probe_params = self._select_generator_probe_target(allowed_gen_ids)
+        formulation = getattr(self.recipe, 'effective_critic_formulation', None)
         if hasattr(self.opt_g, 'set_generator_probe_parameters'):
             self.opt_g.set_generator_probe_parameters(probe_params)
         elif hasattr(self.opt_g, '_gen_param_ids'):
@@ -707,7 +846,7 @@ class ReferenceTrainer:
         probe_module._unified_v15_gen_has_bn = has_bn
         probe_module._unified_v11_record = record
         probe_module._unified_v11_gen_has_bn = has_bn
-        if getattr(self.recipe, 'effective_critic_formulation', None) == 'axiom':
+        if formulation == 'axiom':
             from particlegan._axiom.state import _MOD_BN, set_module_record
             set_module_record(probe_module, record)
             _MOD_BN[probe_module] = has_bn
@@ -716,6 +855,29 @@ class ReferenceTrainer:
         _pg_configure_bf16_autocast(self.recipe, probe_module, probe_bf16)
         self._generator_probe = probe_module
         self._generator_probe_params = probe_params
+        self._generator_probe_path = output_path
+        self._generator_probe_recorded = 0
+        self._generator_probe_missed = 0
+        self._generator_probe_warned = False
+        warn_after = max(1, int(GENERATOR_PROBE_SILENT_WARN_STEPS))
+
+        def _record_probe_miss(reason):
+            self._generator_probe_missed += 1
+            if (
+                self._generator_probe_recorded == 0
+                and not self._generator_probe_warned
+                and self._generator_probe_missed >= warn_after
+            ):
+                self._generator_probe_warned = True
+                warnings.warn(
+                    f"Generator secant probe for formulation {formulation!r} bound to {output_path!r} "
+                    f"failed to record across {self._generator_probe_missed} consecutive training step(s) "
+                    f"({reason}); generator function-space trust-band damping will remain inactive. "
+                    "Ensure the adversarial fake output resolves to a differentiable floating-point tensor "
+                    "with shape [B, ...] and requires_grad=True.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         def _slice_fallback(val, b_full, b_probe):
             if isinstance(val, torch.Tensor):
@@ -733,22 +895,51 @@ class ReferenceTrainer:
         def _capture(latent, batch, context, prior):
             del prior
             if (
-                not probe_params
-                or not any(p.requires_grad for p in probe_params)
-                or not torch.is_grad_enabled()
+                not torch.is_grad_enabled()
                 or getattr(record, '_in_probe', False)
                 or getattr(record, '_in_penalty', False)
                 or getattr(record, '_in_protected_probe', False)
                 or not getattr(record, '_enable_secant_probe', True)
-                or not probe_module.has_training_component()
             ):
                 return
+            in_training = (
+                probe_module.has_training_component()
+                if probe_params
+                else any(m.training for m in self.graph.models.values())
+            )
+            if not in_training:
+                return
+            if not probe_params or not any(p.requires_grad for p in probe_params):
+                _record_probe_miss("no trainable generator parameters feed this output path")
+                return
             output = self.graph.resolve(output_path, context)
+            if _has_fwad_tangent(output):
+                return
+            if isinstance(output, torch.Tensor):
+                probe_out = output
+            elif isinstance(output, (tuple, list, dict)):
+                leaf_paths = _select_probe_leaf_paths(output)
+                if not leaf_paths:
+                    _record_probe_miss(_describe_probe_failure(output, None))
+                    return
+                probe_module.set_output_leaf_paths(leaf_paths)
+                probe_out = probe_module.extract_output(output)
+            else:
+                probe_out = output
             p_args, p_kwargs = probe_module.capture_inputs(latent, batch, context)
             if record_probe is not None:
-                record_probe(probe_module, p_args, p_kwargs, output, record, require_module_training=False)
+                recorded = record_probe(
+                    probe_module, p_args, p_kwargs, probe_out, record, require_module_training=False
+                )
+                if recorded is None:
+                    return
+                if recorded:
+                    self._generator_probe_recorded += 1
+                    self._generator_probe_missed = 0
+                else:
+                    _record_probe_miss(_describe_probe_failure(output, probe_out))
                 return
-            raw_out = output[0] if isinstance(output, (tuple, list)) and output else output
+            raw_out = probe_out[0] if isinstance(probe_out, (tuple, list)) and probe_out else probe_out
             if (
                 not isinstance(raw_out, torch.Tensor)
                 or not raw_out.is_floating_point()
@@ -756,9 +947,7 @@ class ReferenceTrainer:
                 or raw_out.ndim < 2
                 or raw_out.shape[0] < 1
             ):
-                return
-            import torch.autograd.forward_ad as fwAD
-            if fwAD.unpack_dual(raw_out).tangent is not None:
+                _record_probe_miss(_describe_probe_failure(output, raw_out))
                 return
             b_full = int(raw_out.shape[0])
             out_dim = max(1, int(raw_out[0].numel()))
@@ -768,10 +957,13 @@ class ReferenceTrainer:
             if probe_module._unified_v11_gen_has_bn:
                 y_pre = _eval_probe_with_preserved_state(probe_module, s_args, s_kwargs, record)
                 if y_pre is None:
+                    _record_probe_miss("eval probe replay returned no tensor")
                     return
             else:
                 y_pre = raw_out.detach()[:b_p].to(dtype=torch.float32)
             record._g_probe_cache = (probe_module, s_args, s_kwargs, y_pre)
+            self._generator_probe_recorded += 1
+            self._generator_probe_missed = 0
 
         self.graph._probe_hook = _capture
 

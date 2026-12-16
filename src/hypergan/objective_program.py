@@ -895,7 +895,7 @@ def _run_pullback_generator_step(
 
 def _generator_tail(trainer, program, context, ids, fake):
     if ids is None or not trainer.prior.z.requires_grad:
-        prior_loss = fake.new_zeros(())
+        prior_loss = fake.new_zeros(()) if isinstance(fake, torch.Tensor) else torch.zeros((), device=trainer.device)
     else:
         rows = trainer.prior.z if program.prior_rows == "full" else trainer.prior.z[ids.unique()]
         prior_loss = trainer.recipe.prior_regularization(rows, regularizer=program.spread, prior=trainer.prior)
@@ -990,7 +990,7 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
         if term.penalty:
             d_penalty = penalty(term, real, fake)
         else:
-            d_penalty = fake.new_zeros(())
+            d_penalty = fake.new_zeros(()) if isinstance(fake, torch.Tensor) else torch.zeros((), device=trainer.device)
         d_adversarial_weighted = term.critic_weight * d_adversarial
         d_loss = d_adversarial_weighted + d_penalty
         per_term_records.append((term.id, d_adversarial_weighted, d_penalty, d_loss, real_score, fake_score))
@@ -1011,14 +1011,22 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                 pen_t = penalty(term, real, fake)
                 penalties.append(pen_t)
             else:
-                pen_t = fake.new_zeros(())
+                pen_t = fake.new_zeros(()) if isinstance(fake, torch.Tensor) else torch.zeros((), device=trainer.device)
             tot_t = weighted_t + pen_t
             per_term_records.append((term.id, weighted_t, pen_t, tot_t, real_score, fake_score))
             if index == 0:
                 d_real_score, d_fake_score, d_real_samples, d_fake_samples = real_score, fake_score, real, fake
         d_adversarial = _sum_tensors(unweighted)
         d_adversarial_weighted = _sum_tensors(weighted)
-        d_penalty = _sum_tensors(penalties) if penalties else d_fake_samples.new_zeros(())
+        d_penalty = (
+            _sum_tensors(penalties)
+            if penalties
+            else (
+                d_fake_samples.new_zeros(())
+                if isinstance(d_fake_samples, torch.Tensor)
+                else torch.zeros((), device=trainer.device)
+            )
+        )
         d_loss = d_adversarial_weighted + d_penalty
     d_loss.backward()
     if len(terms) == 1:

@@ -391,6 +391,30 @@ def test_conditional_preview_config_binds_and_records_adversarial_fake_probe():
     assert trainer._generator_probe_missed == 0
     assert trainer.graph.models["preview_pred"].train_calls == 0
 
+    # With rhbi_cond_ot_weight=0.0 (no low-D cond-fiber bypass), opt_g consumes the recorded probe
+    # and updates both ema_func_gain and ema_flip_cos on the conditional preview graph as well.
+    cfg_active = _preview_model_file_config(
+        explicit_fake=True,
+        conditional=True,
+        action_dim=8,
+        steps=20,
+        lr=0.2,
+    )
+    cfg_active["recipe"]["rhbi_cond_ot_weight"] = 0.0
+    trainer_active = ReferenceTrainer(cfg_active)
+    assert trainer_active._generator_probe_path == "components.generator"
+    with warnings.catch_warnings(record=True) as caught_active:
+        warnings.simplefilter("always")
+        for _ in range(20):
+            trainer_active.update()
+    assert [w for w in caught_active if "Generator secant probe" in str(w.message)] == []
+    assert trainer_active._generator_probe_recorded == 20
+    assert trainer_active.graph.models["preview_pred"].train_calls == 0
+    meta_active = trainer_active.opt_g.state_dict()["unified_v20_equil"]
+    assert trainer_active.opt_g.probe_consumptions >= 1
+    assert meta_active["ema_func_gain"] < 1.0
+    assert meta_active["ema_flip_cos"] != 0.0
+
 
 def test_unified_v20_probe_binds_default_generated_when_sampling_points_to_preview():
     """Even when adversarial.fake is omitted (default 'generated'), preview sampling does not shadow it."""

@@ -69,9 +69,15 @@ def test_independent_critic_updates_and_joint_generator_objective(model):
         g_terms = []
         mask_draws = []
         data_draws = []
-        trainer.graph.models['gm'].register_forward_pre_hook(lambda m, args: mask_draws.append(args[0].detach().clone()))
-        trainer.graph.models['generator'].register_forward_pre_hook(lambda m, args: data_draws.append(args[0].detach().clone()))
-        # ParticleGAN also probes the primary generator on a slice after backward.
+        # ParticleGAN secant probes replay the primary adversarial fake subgraph (`pair`: `gx` + `gm`)
+        # under `record._in_probe=True`; track non-probe training forwards to verify shared draw caching.
+        def _record_training_draw(bucket):
+            def _hook(_module, args):
+                if not getattr(opt_x.record, '_in_probe', False):
+                    bucket.append(args[0].detach().clone())
+            return _hook
+        trainer.graph.models['gm'].register_forward_pre_hook(_record_training_draw(mask_draws))
+        trainer.graph.models['generator'].register_forward_pre_hook(_record_training_draw(data_draws))
         from particlegan.optim.constraint_geometry import constraint_geometry_backward
         def watch(loss):
             def generator_loss(*scores):

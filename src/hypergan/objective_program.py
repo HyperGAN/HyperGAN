@@ -334,7 +334,7 @@ def _detach_score(value):
     return value
 
 
-def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
+def _bound_scores(term, context, graph, phase_name, phase, *, first, noise, prepare_etc_real=None):
     """Resolve both samples, then score them in the phase's historical order.
 
     ``noise`` holds the ``(std, generator)`` pairs of the generator output
@@ -359,13 +359,15 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise):
         candidate_rec = getattr(term.gan, "record", None)
         if candidate_rec is None:
             candidate_rec = (
-                getattr(term.module, "_unified_v20_record", None)
+                getattr(term.module, "_unified_v21_record", None)
+                or getattr(term.module, "_unified_v20_record", None)
                 or getattr(term.module, "_unified_v19_record", None)
                 or getattr(term.module, "_unified_v18_record", None)
             )
         if candidate_rec is not None and hasattr(candidate_rec, "prepare_step_etc"):
             rec_etc = candidate_rec
-            rec_etc.prepare_step_etc(real)
+            etc_real = prepare_etc_real(real) if prepare_etc_real is not None else real
+            rec_etc.prepare_step_etc(etc_real)
     try:
         if first == "real":
             real_score = score(real, phase.real)
@@ -462,7 +464,7 @@ def _uses_simplicial_manifold_loss(recipe, real, *, prior, is_discrete_prior, co
         if explicit_cap is not None and per_sample > int(explicit_cap):
             return False
         formulation = getattr(recipe, "effective_critic_formulation", None)
-        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "unified_v19", "unified_v20", "axiom") and per_sample > 1024:
+        if formulation in ("unified_v11", "unified_v15", "unified_v16", "unified_v17", "unified_v18", "unified_v19", "unified_v20", "unified_v21", "axiom") and per_sample > 1024:
             return False
         if (
             formulation in ("unified", "unified_v4", "r4_autograd_critic", "cond_fiber")
@@ -613,8 +615,10 @@ class _PullbackGeneratorView:
         self._modules = tuple(modules)
         self._probe_module = probe_module
         if probe_module is not None:
+            self._unified_v21_gen_has_bn = getattr(probe_module, "_unified_v21_gen_has_bn", None)
             self._unified_v20_gen_has_bn = getattr(probe_module, "_unified_v20_gen_has_bn", None)
             self._particlegan_bf16_autocast = getattr(probe_module, "_particlegan_bf16_autocast", False)
+            self._unified_v21_gen_hook_registered = True
             self._unified_v20_gen_hook_registered = True
 
     @property
@@ -657,10 +661,30 @@ class _PullbackGeneratorView:
 
 
 class _PullbackPolicyShim:
-    """Minimal policy callback adapter forwarding after_generator_backward to HyperGAN."""
+    """Minimal policy callback adapter forwarding after_generator_backward and generate to HyperGAN."""
 
-    def __init__(self, after_backward=None):
+    def __init__(self, after_backward=None, *, adapter=None):
         self._after_backward = after_backward
+        self._adapter = adapter
+
+    def generate(self, latent, *, sigma=0.0, stream=None, model=None, rows=None):
+        if self._adapter is None:
+            raise TypeError("Pullback policy shim has no trainer adapter for generate()")
+        dev_type = latent.device.type if isinstance(latent, torch.Tensor) else None
+        suppress_bf16 = (
+            rows is None
+            and dev_type in ("cpu", "cuda")
+            and not torch.is_autocast_enabled(dev_type)
+        )
+        graph = getattr(self._adapter._trainer, "graph", None)
+        if suppress_bf16 and graph is not None and getattr(graph, "_training_bf16_active", False):
+            prev_bf16 = graph._training_bf16_active
+            graph._training_bf16_active = False
+            try:
+                return self._adapter._generate(model, latent, sigma, stream, rows=rows)
+            finally:
+                graph._training_bf16_active = prev_bf16
+        return self._adapter._generate(model, latent, sigma, stream, rows=rows)
 
     def after_generator_backward(self, *, loss_gan=None, loss_critic=None):
         del loss_gan, loss_critic
@@ -697,7 +721,10 @@ class _PullbackTrainerAdapter:
             g_view = _PullbackGeneratorView(expected_params, gen_modules, probe_module=probe_module)
             trainer._pullback_generator_view = g_view
         self.G = g_view
-        self.policy = _PullbackPolicyShim(after_backward=after_backward)
+        self.policy = _PullbackPolicyShim(after_backward=after_backward, adapter=self)
+        self._bf16_generator = bool(
+            probe_module is not None and getattr(probe_module, "_hypergan_bf16_autocast", False)
+        )
         self._prior_penalty = bool(getattr(trainer.prior, "has_regularization", False))
         self._gradient_response = None
         self._postprocesses = bool(getattr(trainer.prior, "postprocesses_generated", False))
@@ -737,7 +764,7 @@ class _PullbackTrainerAdapter:
 
 
 def _select_pullback_kind(trainer, program, real, latent, ids):
-    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
+    """Return the active ParticleGAN pullback kind ('axiom', 'unified_v21', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11') or None."""
     if len(program.adversarial_terms) != 1 or program.objectives:
         return None
     term = program.adversarial_terms[0]
@@ -760,12 +787,21 @@ def _select_pullback_kind(trainer, program, real, latent, ids):
     if float(getattr(recipe, "t1_pullback_weight", 0.0) or 0.0) <= 0.0:
         return None
     reg_kind = getattr(recipe, "prior_regularizer", None)
-    if reg_kind not in ("axiom", "unified_v20", "unified_v19", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
+    if reg_kind not in ("axiom", "unified_v21", "unified_v20", "unified_v19", "unified_v18", "unified_v17", "unified_v16", "unified_v15", "unified_v11"):
         return None
     adapter = _PullbackTrainerAdapter(trainer, term)
     if reg_kind == "axiom":
         from particlegan._axiom.prior import should_use_axiom_pullback
         return "axiom" if should_use_axiom_pullback(adapter, real) else None
+    if reg_kind == "unified_v21":
+        from particlegan._unified_v21 import should_use_unified_v21_pullback
+        from particlegan._unified_v21.obs_metric import extract_masked_observation
+        return (
+            "unified_v21"
+            if should_use_unified_v21_pullback(adapter, real, latent, ids)
+            and extract_masked_observation(real)[0] is None
+            else None
+        )
     if reg_kind == "unified_v20":
         from particlegan._unified_v20 import should_use_unified_v20_pullback
         from particlegan._unified_v20.obs_metric import extract_masked_observation
@@ -847,6 +883,9 @@ def _run_pullback_generator_step(
         if rec_d is not None and hasattr(rec_d, "_simplicial_step"):
             rec_d._simplicial_step = False
         step_fn = axiom_pullback_step
+    elif kind == "unified_v21":
+        from particlegan._unified_v21 import unified_v21_pullback_step
+        step_fn = unified_v21_pullback_step
     elif kind == "unified_v20":
         from particlegan._unified_v20 import unified_v20_pullback_step
         step_fn = unified_v20_pullback_step
@@ -917,7 +956,7 @@ def _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, sim
 
     recipe = getattr(trainer, "recipe", None)
     use_single_bw = (
-        getattr(recipe, "optimizer_family", None) in ("axiom", "axiom_v7", "wfr_core", "unified_v19_equil", "unified_v20_equil")
+        getattr(recipe, "optimizer_family", None) in ("axiom", "axiom_v7", "wfr_core", "unified_v19_equil", "unified_v20_equil", "unified_v21_equil")
         and getattr(recipe, "constraint_geometry_mode", None) == "direction_blend"
         and callable(getattr(trainer.opt_g, "backward_with_protected", None))
         and not objective_losses

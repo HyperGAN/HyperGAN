@@ -32,7 +32,7 @@ if modal.is_local():
     WHEEL_SHA256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
     PARTICLEGAN_SOURCE = os.environ.get(
         'PARTICLEGAN_SOURCE',
-        'particlegan>=0.18.1,<0.19',
+        'particlegan>=0.19.0,<0.20',
     )
     image = (modal.Image.debian_slim(python_version='3.12')
              .apt_install('git')

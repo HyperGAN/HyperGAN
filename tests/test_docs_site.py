@@ -144,12 +144,12 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_20_sections_and_191_fields(self):
+    def test_schema_introspects_21_sections_and_194_fields(self):
         schema = self.data["schema"]
-        self.assertEqual(schema["total_sections"], 20)
-        self.assertEqual(schema["total_fields"], 191)
+        self.assertEqual(schema["total_sections"], 21)
+        self.assertEqual(schema["total_fields"], 194)
         self.assertEqual(len(schema["top_level"]), 5)
-        self.assertEqual(len(schema["sections"]), 15)
+        self.assertEqual(len(schema["sections"]), 16)
 
         sec_map = {s["name"]: s for s in schema["sections"]}
         # Ensure all 3 field keys (`fields`, `properties`, `items["fields"]`) worked

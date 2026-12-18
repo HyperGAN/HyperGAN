@@ -89,7 +89,12 @@ def viewer():
             if path.endswith('/artifacts'):return self.send(200,{'schema_version':1,'artifacts':control['artifacts']})
             if path.endswith('/model'):
                 return self.send(200,control['model']) if control.get('model') else self.send(404,{'error':'No model configuration recorded for this run'})
-            if path.endswith('/views'):return self.send(200,{'map_revision':MAP})
+            if path.endswith('/views'):return self.send(200,{'map_revision':MAP,**control.get('views_extra',{})})
+            if path.endswith('/events'):
+                sid=query.get('stream_id',[''])[0]
+                if sid in control.get('eval_events',{}):
+                    return self.send(200,{'events':[control['eval_events'][sid]],'has_more':False,'partial_tail':False})
+                return self.send(200,{'events':[],'has_more':False,'partial_tail':False})
             if path.endswith('/bootstrap'):
                 if control['pending'] and not control['release']:return self.send(202,{'status':'pending'})
                 selected=query.get('series',[''])[0].split(',');bucket=int(query['bucket_steps'][0]);groups={}
@@ -1402,4 +1407,98 @@ def test_samples_workbench_side_by_side_synced_sliders_pixel_toggle_and_lightbox
 
     page.keyboard.press('Escape')
     assert lightbox.evaluate('d => d.open') is False
+    assert not errors
+
+
+def test_ideal_direction_and_nash_target_arrows_across_metrics_and_evaluations(viewer):
+    page, control, condition, errors = viewer
+    eval_proto = 'e' * 64
+    eval_id = 'step-2-smval'
+    stream_id = f'evaluation:{eval_id}'
+    control['run_extra'] = {
+        'config': {
+            'name': 'Nash / eval ideal study',
+            'recipe': {
+                'critic_formulation': 'unified_v20',
+                'loss': 'non_saturating',
+                'rhbi_fibre_rel_blend': 0.5,
+                't1c_weight': 1.0,
+            },
+        },
+        'metric_ideals': {
+            'loss/g_total': {'kind': 'target', 'target': 0.6931471805599453, 'display': '0.69', 'label': '→ 0.69', 'tooltip': 'Ideal target: 0.69 (ln 2 Nash equilibrium)'},
+            'loss/d_total': {'kind': 'target', 'target': 1.0397207708399179, 'display': '1.04', 'label': '→ 1.04', 'tooltip': 'Ideal target: 1.04 (1.5 ln 2 Nash equilibrium (unified_v20))'},
+            'loss/gradient_penalty': {'kind': 'lower', 'label': '↓', 'tooltip': 'Ideal: lower is better'},
+            'critic/accuracy': {'kind': 'target', 'target': 0.5, 'display': '0.5', 'label': '→ 0.5', 'tooltip': 'Ideal target: 0.5 (50% chance-level Nash equilibrium)'},
+            'diversity/ratio': {'kind': 'target', 'target': 1.0, 'display': '1', 'label': '→ 1', 'tooltip': 'Ideal target: 1 (Matches real sample spread)'},
+            'sm_val/exact_step_match': {'kind': 'higher', 'label': '↑', 'tooltip': 'Ideal: higher is better'},
+            'sm_val/click_l2': {'kind': 'lower', 'label': '↓', 'tooltip': 'Ideal: lower is better'},
+        },
+    }
+    control['catalog'] = {
+        'loss/g_total': {'label': 'Generator total', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'loss/d_total': {'label': 'Discriminator total', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'loss/gradient_penalty': {'label': 'D gradient penalty contribution', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'critic/accuracy': {'label': 'Critic ranking accuracy', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'diversity/ratio': {'label': 'Generated/real diversity', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'progress/samples_seen': {'label': 'Samples seen', 'kind': 'scalar', 'scope': 'training', 'definition_hash': DEFINITION},
+        'sm_val/exact_step_match': {'label': 'Exact step match', 'kind': 'scalar', 'scope': 'snapshot', 'direction': 'maximize', 'definition_hash': DEFINITION},
+        'sm_val/click_l2': {'label': 'Click L2', 'kind': 'scalar', 'scope': 'snapshot', 'direction': 'minimize', 'definition_hash': DEFINITION},
+    }
+    control['views_extra'] = {'streams': [{'stream_id': stream_id}]}
+    control['eval_events'] = {
+        stream_id: {
+            'event': 'evaluation',
+            'stream_id': stream_id,
+            'stream_generation': eval_id,
+            'evaluation_id': eval_id,
+            'status': 'complete',
+            'source_position_known': True,
+            'step': 2,
+            'seconds': 1.2,
+            'attempt_id': 'attempt-1',
+            'catalog': 'rev-1',
+            'protocol_sha256': eval_proto,
+            'metrics': {'sm_val/exact_step_match': 0.42, 'sm_val/click_l2': 0.11},
+        },
+    }
+    login(page)
+
+    # Headline summary cards show dynamic Nash targets + static ↑/↓ without altering values
+    assert page.locator('#g-loss-ideal').inner_text() == '→ 0.69'
+    assert 'ln 2 Nash equilibrium' in page.locator('#g-loss-ideal').get_attribute('title')
+    assert page.locator('#d-loss-ideal').inner_text() == '→ 1.04'
+    assert '1.5 ln 2' in page.locator('#d-loss-ideal').get_attribute('title')
+    assert page.locator('#best-fid-ideal').inner_text() == '↓'
+    assert page.locator('#g-loss').inner_text() == '0.5'
+    assert page.locator('#d-loss').inner_text() == '-0.5'
+
+    # Training chart cards show crisp ideal badges and neutral metrics get NO badge
+    assert page.locator('.chart-card[data-metric="loss/g_total"] .metric-ideal').inner_text() == '→ 0.69'
+    assert page.locator('.chart-card[data-metric="loss/d_total"] .metric-ideal').inner_text() == '→ 1.04'
+    assert page.locator('.chart-card[data-metric="critic/accuracy"] .metric-ideal').inner_text() == '→ 0.5'
+    assert page.locator('.chart-card[data-metric="diversity/ratio"] .metric-ideal').inner_text() == '→ 1'
+
+    # Neutral counter in catalog has NO ideal badge
+    progress_group = page.locator('details.metric-group[data-group="runtime"]')
+    progress_group.locator('summary').click()
+    samples_opt = page.locator('.metric-option', has=page.locator('input[value="progress/samples_seen"]'))
+    assert samples_opt.locator('.metric-ideal').count() == 0
+
+    # Snapshot evaluation cards display ↑ and ↓ on card header and Value column header
+    exact_card = page.locator('li.evaluation-metric[data-metric="sm_val/exact_step_match"]')
+    l2_card = page.locator('li.evaluation-metric[data-metric="sm_val/click_l2"]')
+    exact_card.wait_for()
+    assert exact_card.locator('.evaluation-card-title .metric-ideal').inner_text() == '↑'
+    assert 'higher is better' in exact_card.locator('.evaluation-card-title .metric-ideal').get_attribute('title')
+    assert l2_card.locator('.evaluation-card-title .metric-ideal').inner_text() == '↓'
+    assert 'lower is better' in l2_card.locator('.evaluation-card-title .metric-ideal').get_attribute('title')
+
+    exact_card.locator('details.evaluation-results summary').click()
+    assert exact_card.locator('th .metric-ideal').inner_text() == '↑'
+
+    # Light theme + symlog keep arrows and target lines error-free
+    page.locator('#scale').select_option('symlog')
+    page.get_by_role('button', name='Switch to light theme').click()
+    assert page.locator('.chart-card[data-metric="loss/d_total"] .metric-ideal').inner_text() == '→ 1.04'
     assert not errors

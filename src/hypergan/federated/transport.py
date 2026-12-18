@@ -1434,6 +1434,8 @@ class WorkerRecord:
     last_staleness: int = 0
     staleness_sum: float = 0.0
     last_delta_norm: float | None = None
+    last_local_steps: int | None = None
+    last_step_delta_norm: float | None = None
     syncs_rejected: int = 0
     consecutive_rejections: int = 0
     bytes_in: int = 0
@@ -2429,6 +2431,8 @@ class FederatedCoordinatorServer:
                         "last_staleness": rec.last_staleness,
                         "mean_staleness": mean_staleness,
                         "last_delta_norm": rec.last_delta_norm,
+                        "last_local_steps": rec.last_local_steps,
+                        "last_step_delta_norm": rec.last_step_delta_norm,
                         "bytes_in": rec.bytes_in,
                         "bytes_out": rec.bytes_out,
                         "gpu_util_pct": rec.gpu_util_pct,
@@ -2830,6 +2834,8 @@ class FederatedCoordinatorServer:
         *,
         staleness: int | float | None = None,
         delta_norm: float | None = None,
+        local_steps: int | None = None,
+        step_delta_norm: float | None = None,
         rejected: bool = False,
         count_strike: bool = True,
         local_steps_per_second: float | None = None,
@@ -2842,8 +2848,22 @@ class FederatedCoordinatorServer:
             if staleness is not None:
                 rec.last_staleness = int(staleness)
                 rec.staleness_sum += float(staleness)
+            valid_steps: int | None = None
+            if local_steps is not None and not isinstance(local_steps, bool):
+                steps_int = int(local_steps)
+                if steps_int > 0:
+                    valid_steps = steps_int
             if delta_norm is not None:
                 rec.last_delta_norm = float(delta_norm)
+            if delta_norm is not None or step_delta_norm is not None:
+                rec.last_local_steps = valid_steps
+            if step_delta_norm is not None:
+                rec.last_step_delta_norm = float(step_delta_norm)
+            elif delta_norm is not None:
+                if valid_steps is not None:
+                    rec.last_step_delta_norm = float(delta_norm) / math.sqrt(float(max(1, valid_steps)))
+                else:
+                    rec.last_step_delta_norm = None
             if local_steps_per_second is not None:
                 rec.local_steps_per_second = float(local_steps_per_second)
             if rejected:

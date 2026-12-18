@@ -1,7 +1,13 @@
 import { evaluationShelf } from "./evaluations.js";
 import { modelPanel } from "./model.js";
 import { buildSwarmMarkLines, mergeSwarmEvents, swarmPanel } from "./swarm.js";
-import { chartColors as colors, chartOptions, init, syncChartTheme } from "./chart.js";
+import { chartColors as colors, chartOptions, init, palette, syncChartTheme } from "./chart.js";
+import {
+  buildIdealMarkLine,
+  createIdealBadge,
+  resolveMetricIdeal,
+  syncIdealBadge,
+} from "./metric_ideals.js";
 import {
   attemptsAfterLoad,
   canCoarsen,
@@ -217,7 +223,11 @@ const base = () => `/runs/${encodeURIComponent(state.run.run_id)}`;
 const evaluations = evaluationShelf(api, base);
 // The inline Model & configuration section reads the recorded configuration;
 // clicking any loss series button plots it in Learning curves above.
-const model = modelPanel(api, base, { catalog: () => state.catalog, onPlot: plotMetric });
+const model = modelPanel(api, base, {
+  catalog: () => state.catalog,
+  run: () => state.run,
+  onPlot: plotMetric,
+});
 // The Federated Swarm section tracks heterogeneous islands, guard outliers, and live heartbeats.
 const swarm = swarmPanel();
 window.addEventListener("viewer-theme-change", () => {
@@ -230,6 +240,15 @@ window.addEventListener("viewer-theme-change", () => {
 
 function metricDefinitions() {
   return state.catalog?.metrics || {};
+}
+function idealFor(metricId, definition = null) {
+  return resolveMetricIdeal(metricId, definition || metricDefinitions()[metricId] || null, {
+    run: state.run,
+  });
+}
+function syncSummaryIdeals() {
+  syncIdealBadge($("g-loss-ideal"), idealFor("loss/g_total"));
+  syncIdealBadge($("d-loss-ideal"), idealFor("loss/d_total"));
 }
 function trainingSelection() {
   return [...state.selected];
@@ -769,8 +788,9 @@ function updateRun(run, { skipSwarm = false } = {}) {
         ? `Metrics committed through step ${committedStepText ?? fmt(consistency.committed_step)} · view catching up`
         : `Metric projection status unavailable${committedStepText === null ? "" : ` · committed step ${committedStepText}`}`;
 
-  // 10. Best FID
+  // 10. Best FID & loss equilibrium indicators
   renderFidCard(run);
+  syncSummaryIdeals();
 
   // Health & contention callouts
   renderHealthAlerts(run);
@@ -1530,9 +1550,10 @@ function updateMetricCount(totalAvailable = countScalarMetrics()) {
   el.dataset.total = String(totalAvailable);
 }
 function buildMetricOption(id, definition, onSelectionChange) {
+  const ideal = idealFor(id, definition);
   const label = document.createElement("label");
   label.className = "metric-option";
-  label.title = definition.description || "";
+  label.title = [definition.description || "", ideal?.tooltip || ""].filter(Boolean).join(" · ");
   const input = document.createElement("input");
   input.type = "checkbox";
   input.checked = state.selected.has(id);
@@ -1552,10 +1573,18 @@ function buildMetricOption(id, definition, onSelectionChange) {
     reconfigure();
   });
   const text = document.createElement("span");
-  text.textContent = definition.label || id;
+  text.className = "metric-option-body";
+  const head = document.createElement("span");
+  head.className = "metric-option-head";
+  const title = document.createElement("span");
+  title.className = "metric-option-label";
+  title.textContent = definition.label || id;
+  head.append(title);
+  const badge = createIdealBadge(ideal, { compact: true, decorative: true });
+  if (badge) head.append(badge);
   const small = document.createElement("small");
   small.textContent = id;
-  text.append(small);
+  text.append(head, small);
   label.append(input, text);
   return label;
 }
@@ -1671,6 +1700,7 @@ async function metadata(expectedEpoch = state.epoch, prefetched = null) {
   if (expectedEpoch !== state.epoch) return;
   updateRun(run.data);
   state.catalog = catalog.data;
+  syncSummaryIdeals();
   evaluations.update(state.catalog, state.run);
   syncEvaluationsJumpAndFid();
   state.map = views.data.map_revision;
@@ -2180,15 +2210,24 @@ function render() {
   for (const metric of state.selected) {
     const items = parts.filter((part) => part.metric === metric);
     active.add(metric);
-    const metricLabel = metricDefinitions()[metric]?.label || metric;
+    const definition = metricDefinitions()[metric];
+    const metricLabel = definition?.label || metric;
+    const ideal = idealFor(metric, definition);
     let card = state.charts.get(metric);
     if (!card) {
       const element = document.createElement("article");
       element.className = "chart-card";
+      element.dataset.metric = metric;
       const heading = document.createElement("div");
       heading.className = "chart-heading";
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "chart-title-wrap";
       const title = document.createElement("h3");
       title.textContent = metricLabel;
+      const idealSlot = document.createElement("span");
+      idealSlot.className = "metric-ideal";
+      idealSlot.hidden = true;
+      titleWrap.append(title, idealSlot);
       const headingActions = document.createElement("div");
       headingActions.className = "chart-heading-actions";
       const value = document.createElement("span");
@@ -2207,7 +2246,7 @@ function render() {
         reconfigure();
       });
       headingActions.append(value, removeBtn);
-      heading.append(title, headingActions);
+      heading.append(titleWrap, headingActions);
       const description = document.createElement("p");
       description.className = "chart-description";
       description.textContent = metric;
@@ -2223,7 +2262,7 @@ function render() {
       element.append(heading, description, canvas, note);
       $("charts").append(element);
       const chart = init(canvas, null, { renderer: "canvas" });
-      card = { element, chart, title, value, note, removeBtn };
+      card = { element, chart, title, idealSlot, value, note, removeBtn };
       state.charts.set(metric, card);
     } else {
       if (card.title) card.title.textContent = metricLabel;
@@ -2232,6 +2271,7 @@ function render() {
         card.removeBtn.setAttribute("aria-label", `Remove ${metricLabel}`);
       }
     }
+    syncIdealBadge(card.idealSlot, ideal, { compact: false, decorative: false });
     const alpha = Number($("smoothing").value);
     const series = [];
     let latest = null;
@@ -2280,8 +2320,15 @@ function render() {
         const row = document.createElement("tr");
         row.dataset.metric = metric;
         row.dataset.step = String(last.position[0]);
+        const metricCell = document.createElement("td");
+        const metricWrap = document.createElement("span");
+        metricWrap.className = "table-metric-cell";
+        metricWrap.append(document.createTextNode(metric));
+        const idealBadge = createIdealBadge(ideal, { compact: true, decorative: true });
+        if (idealBadge) metricWrap.append(idealBadge);
+        metricCell.append(metricWrap);
+        row.append(metricCell);
         for (const text of [
-          metric,
           String(last.position[0]),
           String(last.value),
           part.attempt,
@@ -2315,10 +2362,12 @@ function render() {
         : allSteps.length
           ? Math.max(...allSteps)
           : null;
-    const markLines = buildSwarmMarkLines(state.swarmEvents, state.swarmMarkerMode, {
+    const idealLines = buildIdealMarkLine(ideal, { palette });
+    const swarmLines = buildSwarmMarkLines(state.swarmEvents, state.swarmMarkerMode, {
       minStep,
       maxStep,
     });
+    const markLines = [...idealLines, ...swarmLines];
     card.chart.setOption(
       chartOptions(series, $("scale").value === "symlog", { markLines }),
       true,

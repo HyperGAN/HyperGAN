@@ -65,9 +65,18 @@ def schemas():
         'event_cursors': {'type': 'array', 'items': CURSOR},
         'frames': {'type': 'array', 'maxItems': 1000, 'items': ref('ProjectionFrame')},
         'frame_cursors': {'type': 'array', 'items': CURSOR}}, ('cursor', 'has_more', 'partial_tail'))
+    ideal = object_schema({
+        'kind': {'enum': ['higher', 'lower', 'target']},
+        'label': {'type': 'string'},
+        'tooltip': {'type': 'string'},
+        'target': {'type': 'number'},
+        'display': {'type': 'string'},
+        'note': {'type': 'string'},
+    }, ('kind', 'label', 'tooltip'))
     catalog = object_schema({'schema_version': {'const': 1}, 'metrics': {'type': 'object',
         'additionalProperties': object_schema({'definition_hash': HASH, 'kind': {'enum': ['scalar', 'histogram']},
             'source': {'type': 'string'}, 'label': {'type': 'string'}, 'unit': {'type': 'string'},
+            'direction': {'enum': ['none', 'minimize', 'maximize']}, 'ideal': ref('MetricIdeal'),
             'scope': {'type': 'string'}, 'specification': {'type': 'object'}},
             ('definition_hash', 'kind', 'source'))}}, ('schema_version', 'metrics'))
     stream_frame = object_schema({'stream_id': {'type': 'string'}, 'cursor': CURSOR,
@@ -114,6 +123,7 @@ def schemas():
         'speedup_ratio': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'last_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'last_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_step_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'mean_worker_rtt_ms': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'mean_worker_gpu_util_pct': {'oneOf': [{'type': 'number', 'minimum': 0, 'maximum': 100}, {'type': 'null'}]},
         'mean_sync_stall_ms': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
@@ -159,6 +169,8 @@ def schemas():
         'last_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'mean_staleness': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'last_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
+        'last_local_steps': {'oneOf': [SAFE_INTEGER, {'type': 'null'}]},
+        'last_step_delta_norm': {'oneOf': [{'type': 'number', 'minimum': 0}, {'type': 'null'}]},
         'syncs_accepted': SAFE_INTEGER,
         'syncs_rejected': SAFE_INTEGER,
         'consecutive_rejections': SAFE_INTEGER,
@@ -240,6 +252,7 @@ def schemas():
             **{key: {'oneOf': [SAFE_INTEGER, {'type': 'null'}]}
                for key in ('committed_step', 'committed_offset', 'projected_offset')}},
             ('status', 'committed_step', 'committed_offset', 'projected_offset')),
+        'metric_ideals': {'type': 'object', 'additionalProperties': ref('MetricIdeal')},
         'federated': ref('FederatedSummary')}, ('status',))
     graph = object_schema({'status': {'enum': ['built', 'built-no-hndl', 'captured', 'unavailable']},
         'reason': {'type': 'string'}, 'origin': {'type': 'string'}, 'parameters': {'type': 'object'},
@@ -274,7 +287,7 @@ def schemas():
         description='Local absolute paths are shown as …/basename.')
     return {'Histogram': histogram, 'SourceIdentity': source, 'Emission': emission, 'ProjectionFrame': frame, 'Event': event,
             'Point': point, 'EnvelopeState': envelope, 'Group': group, 'Bootstrap': bootstrap,
-            'Page': page, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamFrameBatch': stream_frame_batch, 'StreamControl': control,
+            'Page': page, 'MetricIdeal': ideal, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamFrameBatch': stream_frame_batch, 'StreamControl': control,
             'Run': run, 'Model': model, 'Network': network, 'NetworkGraph': graph, 'LossTerm': loss_term,
             'FederatedSummary': federated_summary, 'FederatedWorker': federated_worker, 'FederatedSnapshot': federated_snapshot,
             'Error': object_schema({'error': {'type': 'string'}}, ('error',)),

@@ -14,6 +14,7 @@ import sys
 import types
 
 from .run_state import atomic_json
+from .metric_ideals import metric_ideal
 from .metric_plugins import DEFAULT_EVALUATION_EVERY_STEPS, validate_custom, enabled_custom
 
 PRESET_VERSION = 'standard/v2'
@@ -511,6 +512,9 @@ def metric_catalog(config):
             term = next(term for term in config['objectives'] if objective_id(term) == source.split(':', 1)[1])
             definition['coefficient'] = term['weight']
             definition['raw_available'] = False
+        ideal = metric_ideal(name, definition, config=config)
+        if ideal is not None:
+            definition['ideal'] = ideal
         metrics[name] = dict(definition, definition_hash=digest(definition))
     reserved = _available(config).keys() | spec['custom'].keys()
     for name, custom in enabled_custom(config).items():
@@ -529,6 +533,9 @@ def metric_catalog(config):
                               scope='snapshot' if custom['mode'] == 'snapshot' else 'complete_update')
             if outputs:
                 definition.update(evaluator_id=name, output_id=key)
+            ideal = metric_ideal(metric_id, definition, config=config)
+            if ideal is not None:
+                definition['ideal'] = ideal
             metrics[metric_id] = dict(definition, definition_hash=digest(definition))
     catalog = {'schema_version': 1, 'preset_version': PRESET_VERSION,
                'observation': deepcopy(spec), 'metrics': metrics}

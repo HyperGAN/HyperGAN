@@ -166,6 +166,16 @@ h3 {
   font-size: 14px;
   font-weight: 550;
 }
+.stats article > span.stats-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 6px;
+}
+.stats article > span.stats-label > span:first-child {
+  min-width: 0;
+}
 .stats strong {
   display: block;
   margin: 8px 0 4px;
@@ -423,9 +433,25 @@ h3 {
   flex-shrink: 0;
   margin-top: 2px;
 }
-.metric-option span {
+.metric-option .metric-option-body {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.metric-option-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.metric-option-label {
   font-size: 12px;
+  min-width: 0;
   overflow-wrap: anywhere;
+}
+.metric-option .metric-ideal.is-compact {
+  font-size: 10.5px;
+  overflow-wrap: normal;
 }
 .metric-option small {
   display: block;
@@ -433,6 +459,7 @@ h3 {
   font-family: var(--mono);
   font-size: 12px;
   margin-top: 1px;
+  overflow-wrap: anywhere;
 }
 .catalog-hint {
   font-size: 12px;
@@ -514,6 +541,13 @@ select {
   align-items: center;
   gap: 10px;
   padding: 8px 8px 0 16px;
+}
+.chart-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .chart-heading h3 {
   font-size: 14px;
@@ -630,6 +664,12 @@ td {
 }
 td:first-child {
   overflow-wrap: anywhere;
+}
+.table-metric-cell {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 .full-section {
   position: relative;
@@ -1453,6 +1493,12 @@ td:first-child {
 .model-table .text-button:hover { color: var(--ink); }
 .model-table code { font-size: 12px; }
 .model-series { display: grid; gap: 2px; }
+.model-series-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
 .model-series small { color: var(--muted); font-size: 12px; }
 .model-inactive td { color: var(--muted); }
 .model-group td { color: var(--accent); font-size: 12px; letter-spacing: .6px; padding-top: 16px; background: var(--bg); }
@@ -2444,6 +2490,13 @@ td:first-child {
   align-items: center;
   gap: 8px;
   margin-bottom: 4px;
+}
+.evaluation-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .evaluation-card-head h3 {
   margin: 0;

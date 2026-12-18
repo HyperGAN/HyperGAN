@@ -77,6 +77,23 @@ from hypergan.training import ReferenceTrainer
 # ==============================================================================
 
 
+def _has_unified_v21() -> bool:
+    try:
+        import particlegan
+
+        if not (
+            hasattr(particlegan, "UnifiedV21Optimizer")
+            and hasattr(particlegan, "UnifiedV21PriorRegularizer")
+        ):
+            return False
+        from hypergan.particlegan_integration import particlegan_recipe_fields
+
+        particlegan_recipe_fields("unified_v21")
+        return True
+    except Exception:
+        return False
+
+
 def _has_unified_v20() -> bool:
     try:
         import particlegan
@@ -120,6 +137,11 @@ def _has_unified_v18() -> bool:
     except Exception:
         return False
 
+
+_requires_unified_v21 = pytest.mark.skipif(
+    not _has_unified_v21(),
+    reason="particlegan:unified_v21 is not available in installed particlegan",
+)
 
 _requires_unified_v20 = pytest.mark.skipif(
     not _has_unified_v20(),
@@ -511,6 +533,107 @@ def test_unified_v20_state_roundtrip_all_modes_and_wire_dtypes(
             assert 0.0 < float(eq["ds_drop"]) <= 1.0
             assert 1.0 <= float(eq["h6_adabb_boost"]) <= 16.0
             assert -1.0 <= float(eq["h1_ema_c1"]) <= 1.0
+
+    probe = ReferenceTrainer(cfg)
+    apply_trainable_state(probe, spec, ns, sync_step=5, sync_optimizer_mode=opt_mode, apply_ema=True)
+    for opt in probe.optimizers:
+        if hasattr(opt, "validate_state_dict"):
+            opt.validate_state_dict(opt.state_dict())
+    probe.update()
+
+
+@_requires_unified_v21
+@pytest.mark.parametrize("wire_dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize("opt_mode", ["local", "moments_only", "merge"])
+def test_unified_v21_state_roundtrip_all_modes_and_wire_dtypes(
+    wire_dtype: str,
+    opt_mode: str,
+) -> None:
+    """Verify UnifiedV21Optimizer (incl. BF16 h1_m_buf, v21 scalars, rings, and float64 bank) round-trip."""
+    cfg = _make_dcgan_bn_config("particlegan:unified_v21", num_particles=32, z_dim=8, batch_size=4, seed=203)
+    master = ReferenceTrainer(cfg)
+    worker = ReferenceTrainer(cfg)
+    spec = FederatedStateSpec.from_trainer(master)
+
+    for _ in range(3):
+        master.update()
+    base_state = extract_trainable_state(master, spec, include_optimizer=True, include_ema=True)
+    assert base_state.optimizers is not None
+    assert base_state.prior_regularizer is not None
+    assert "unified_v21_equil" in base_state.optimizers[0]
+    assert "unified_v21" in base_state.optimizers[1]["regularizer"]["record"]
+
+    apply_trainable_state(worker, spec, base_state, sync_step=master.step, sync_optimizer_mode="master", apply_ema=True)
+    for _ in range(2):
+        worker.update()
+
+    worker_state = extract_trainable_state(worker, spec, include_optimizer=True, include_ema=True)
+    assert worker_state.optimizers is not None
+    # Inject boundary controller values that would fail strict validate_state_dict without clamps.
+    for opt_sd in worker_state.optimizers:
+        opt_sd["unified_v21_equil"]["critic_flip_gain"] = 0.0
+        opt_sd["unified_v21_equil"]["ds_drop"] = 0.0
+        opt_sd["unified_v21_equil"]["h6_adabb_boost"] = 0.25
+        opt_sd["unified_v21_equil"]["h1_ema_c1"] = 5.0
+    v21_rec = worker_state.optimizers[1]["regularizer"]["record"]["unified_v21"]
+    v21_rec["ema_margin"] = 42.0
+    v21_rec["ema_push_sq"] = -10.0
+    v21_rec["ema_var_gap"] = -2.5
+    v21_rec["cond_seed_gate"] = 5.0
+    v21_rec["d_amort_count"] = 12.0
+
+    delta = compute_delta(worker_state, base_state, spec, wire_dtype=wire_dtype)
+    meta_d, blob_d = pack_payload(delta.to_wire_dict())
+    unpacked_delta = TrainableDelta.from_wire_dict(unpack_payload(meta_d["payload"], meta_d["tensors"], blob_d))
+
+    # Verify h1_m_buf stayed torch.bfloat16 and ring/bank subtrees kept exact dtypes across wire pack/unpack.
+    for opt_sd in unpacked_delta.optimizers or []:
+        for p_st in (opt_sd.get("state") or {}).values():
+            if isinstance(p_st, dict) and "h1_m_buf" in p_st:
+                assert p_st["h1_m_buf"].dtype == torch.bfloat16
+    unpacked_v21 = unpacked_delta.optimizers[1]["regularizer"]["record"]["unified_v21"]
+    if unpacked_v21.get("etc_ring") is not None:
+        assert unpacked_v21["etc_ring"]["data"].dtype in (torch.float16, torch.float32)
+    if unpacked_v21.get("contrast_ring") is not None:
+        assert unpacked_v21["contrast_ring"]["data"].dtype == torch.float32
+
+    rule = DeltaSGDMergeRule(
+        outer_lr=0.6,
+        staleness_decay="constant",
+        sync_optimizer_state=opt_mode,
+        ema_mode="merge",
+        opt_blend_cap=0.15,
+    )
+    out = rule.merge(
+        base_state,
+        WorkerSubmission(worker_id=1, base_version=0, local_steps=2, payload_kind="delta", payload=unpacked_delta),
+        spec,
+        master_version=0,
+    )
+    assert out.accepted and out.new_state is not None
+    ns = out.new_state
+    assert ns.optimizers is not None
+
+    if opt_mode == "moments_only":
+        _assert_nested_equal(ns.optimizers[0]["unified_v21_equil"], base_state.optimizers[0]["unified_v21_equil"], "opt0.v21_equil")
+        _assert_nested_equal(ns.optimizers[1]["unified_v21_equil"], base_state.optimizers[1]["unified_v21_equil"], "opt1.v21_equil")
+        _assert_nested_equal(
+            ns.optimizers[1]["regularizer"]["record"]["unified_v21"],
+            base_state.optimizers[1]["regularizer"]["record"]["unified_v21"],
+            "opt1.record.v21",
+        )
+    elif opt_mode == "merge":
+        for opt_sd in ns.optimizers:
+            eq = opt_sd["unified_v21_equil"]
+            assert 0.0 < float(eq["critic_flip_gain"]) <= 1.0
+            assert 0.0 < float(eq["ds_drop"]) <= 1.0
+            assert 1.0 <= float(eq["h6_adabb_boost"]) <= 16.0
+            assert -1.0 <= float(eq["h1_ema_c1"]) <= 1.0
+        merged_v21 = ns.optimizers[1]["regularizer"]["record"]["unified_v21"]
+        assert -4.0 <= float(merged_v21["ema_push_sq"]) <= 100.0
+        assert -4.0 <= float(merged_v21["ema_var_gap"]) <= 100.0
+        assert 0.0 <= float(merged_v21["cond_seed_gate"]) <= 1.0
+        assert 0.0 <= float(merged_v21["d_amort_count"]) <= 4.0
 
     probe = ReferenceTrainer(cfg)
     apply_trainable_state(probe, spec, ns, sync_step=5, sync_optimizer_mode=opt_mode, apply_ema=True)

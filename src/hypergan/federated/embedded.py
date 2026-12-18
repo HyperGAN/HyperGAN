@@ -282,7 +282,11 @@ class EmbeddedMaster:
         self._accepted += int(accepted)
         self._rejected += int(not accepted)
         server.record_worker_sync_metrics(
-            pending.worker_id, staleness=max(0, staleness), delta_norm=norm, rejected=not accepted
+            pending.worker_id,
+            staleness=max(0, staleness),
+            delta_norm=norm,
+            local_steps=pending.local_steps,
+            rejected=not accepted,
         )
         event = {
             "sync_id": pending.sync_id, "allocation_id": worker.label if worker else None,

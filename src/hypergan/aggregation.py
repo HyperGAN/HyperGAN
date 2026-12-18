@@ -903,6 +903,10 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
             float(getattr(rec, "ema_grad_sq", 1.0)),
             float(getattr(rec, "ema_rt", 0.0)),
             float(getattr(rec, "p_mem", 0.0)),
+            float(getattr(rec, "ema_push_sq", 1.0)),
+            float(getattr(rec, "ema_var_gap", 0.0)),
+            float(getattr(rec, "_ema_batch_size", 0.0)),
+            float(getattr(rec, "_t1c_cond_seed_gate", 0.0)),
         ],
         dtype=torch.float64,
         device=comm_device,
@@ -934,6 +938,14 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         rec.ema_rt = max(-1.0, min(1.0, float(s_vals[16])))
     if hasattr(rec, "p_mem"):
         rec.p_mem = max(0.0, min(1.0, float(s_vals[17])))
+    if hasattr(rec, "ema_push_sq"):
+        rec.ema_push_sq = max(-4.0, min(100.0, float(s_vals[18])))
+    if hasattr(rec, "ema_var_gap"):
+        rec.ema_var_gap = max(-4.0, min(100.0, float(s_vals[19])))
+    if hasattr(rec, "_ema_batch_size"):
+        rec._ema_batch_size = max(0.0, float(s_vals[20]))
+    if hasattr(rec, "_t1c_cond_seed_gate"):
+        rec._t1c_cond_seed_gate = max(0.0, min(1.0, float(s_vals[21])))
 
     phase_meta = torch.tensor(
         [
@@ -957,7 +969,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
     if hasattr(rec, "d_action_acc"):
         rec.d_action_acc = max(0.0, float(p_vals[4]))
     if hasattr(rec, "d_amort_count"):
-        rec.d_amort_count = max(0.0, float(p_vals[5]))
+        rec.d_amort_count = max(0.0, min(4.0, float(p_vals[5])))
 
     if chart_flag:
         has_local = bool(
@@ -1061,7 +1073,8 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
 
     bank = getattr(rec, "cond_fiber_bank", None)
     if bank is not None and hasattr(bank, "to_packet") and hasattr(bank, "load_packet"):
-        has_strata = torch.tensor([int(bool(getattr(bank, "strata", None)))], dtype=torch.int32, device=comm_device)
+        has_bank = bool(getattr(bank, "strata", None)) or getattr(bank, "bigan_state", None) is not None
+        has_strata = torch.tensor([int(has_bank)], dtype=torch.int32, device=comm_device)
         all_strata = [torch.zeros_like(has_strata) for _ in range(world_size)]
         dist.all_gather(all_strata, has_strata)
         strata_ranks = [r for r, t in enumerate(all_strata) if int(t.item()) > 0]
@@ -1074,6 +1087,26 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
                 if hasattr(bank, "restore_device"):
                     bank.restore_device(comm_device)
 
+    for ring_attr in ("_etc_ring", "_contrast_ring"):
+        if hasattr(rec, ring_attr):
+            ring_val = getattr(rec, ring_attr, None)
+            has_ring = isinstance(ring_val, dict) and isinstance(ring_val.get("data"), torch.Tensor)
+            all_rings = [torch.zeros(1, dtype=torch.int32, device=comm_device) for _ in range(world_size)]
+            dist.all_gather(all_rings, torch.tensor([int(has_ring)], dtype=torch.int32, device=comm_device))
+            ring_ranks = [r for r, t in enumerate(all_rings) if int(t.item()) > 0]
+            if ring_ranks:
+                src = ring_ranks[0]
+                pkt = [_payload_to_cpu(ring_val) if dist.get_rank() == src else None]
+                dist.broadcast_object_list(pkt, src=src)
+                synced_ring = pkt[0]
+                if isinstance(synced_ring, dict) and isinstance(synced_ring.get("data"), torch.Tensor):
+                    target_dev = ring_val["data"].device if has_ring else comm_device
+                    copied = dict(synced_ring)
+                    copied["data"] = synced_ring["data"].to(device=target_dev)
+                    setattr(rec, ring_attr, copied)
+            else:
+                setattr(rec, ring_attr, None)
+
     for prefix, mod_prefix in (
         ("_v15_g_peak_ref", "particlegan._unified_v15"),
         ("_v16_g_peak_ref", "particlegan._unified_v16"),
@@ -1081,6 +1114,7 @@ def sync_unified_v11_record(rec: Any, comm_device: torch.device, world_size: int
         ("_v18_g_peak_ref", "particlegan._unified_v18"),
         ("_v19_g_peak_ref", "particlegan._unified_v19"),
         ("_v20_g_peak_ref", "particlegan._unified_v20"),
+        ("_v21_g_peak_ref", "particlegan._unified_v21"),
     ):
         t_attr = f"{prefix}_t"
         if getattr(type(rec), "__module__", "").startswith(mod_prefix) or hasattr(rec, prefix):

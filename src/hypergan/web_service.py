@@ -18,6 +18,7 @@ import threading
 import time
 
 from . import inspection as _insp_mod
+from .federated.guard import step_normalized_delta_norm
 from .event_views import (
     MapSpec,
     ViewSpec,
@@ -728,6 +729,7 @@ class ObservationService:
         self._final_sample_cache = None
         self.artifact_error = None
         self._model_cache = None
+        self._ideals_cache = None
         self._summary_cache = None
         self._federated_cache = None
         self._completed_eval_dirs = set()
@@ -895,6 +897,35 @@ class ObservationService:
             }
             raw_workers = []
 
+        latest_steps_by_worker: dict[Any, int] = {}
+        latest_sync_steps: int | None = None
+        enriched_events = []
+        for ev in snap.get('recent_events') or ():
+            if not isinstance(ev, dict):
+                continue
+            ev_entry = dict(ev)
+            ev_steps_raw = _finite_nonneg_float(ev_entry.get('local_steps'))
+            ev_steps = int(ev_steps_raw) if ev_steps_raw is not None and ev_steps_raw >= 1.0 else None
+            raw_ev_norm = _finite_nonneg_float(ev_entry.get('delta_norm'))
+            explicit_ev_step_norm = _finite_nonneg_float(ev_entry.get('step_delta_norm'))
+            if (
+                ev_entry.get('kind') in ('sync_merged', 'sync_rejected')
+                and ev_steps is not None
+                and (raw_ev_norm is not None or explicit_ev_step_norm is not None)
+            ):
+                latest_sync_steps = ev_steps
+                wid = ev_entry.get('worker_id')
+                if wid is not None:
+                    latest_steps_by_worker[wid] = ev_steps
+            if explicit_ev_step_norm is None and raw_ev_norm is not None:
+                ev_entry['step_delta_norm'] = step_normalized_delta_norm(raw_ev_norm, ev_steps)
+            enriched_events.append(ev_entry)
+        snap['recent_events'] = enriched_events
+
+        summary_obj = snap.get('summary') if isinstance(snap.get('summary'), dict) else {}
+        default_sync_steps_raw = _finite_nonneg_float(summary_obj.get('sync_every_steps'))
+        default_sync_steps = int(default_sync_steps_raw) if default_sync_steps_raw is not None and default_sync_steps_raw >= 1.0 else None
+
         enriched_workers = []
         for worker in raw_workers:
             if not isinstance(worker, dict):
@@ -913,6 +944,22 @@ class ObservationService:
             entry.setdefault('sync_stall_ms_ema', None)
             entry.setdefault('transport_proto', 'tcp')
             entry['async_overlap_enabled'] = bool(entry.get('async_overlap_enabled', False))
+
+            w_last_steps_raw = _finite_nonneg_float(entry.get('last_local_steps'))
+            w_last_steps = int(w_last_steps_raw) if w_last_steps_raw is not None and w_last_steps_raw >= 1.0 else None
+            if w_last_steps is None and entry.get('worker_id') in latest_steps_by_worker:
+                w_last_steps = latest_steps_by_worker[entry['worker_id']]
+            entry['last_local_steps'] = w_last_steps
+
+            if _finite_nonneg_float(entry.get('last_step_delta_norm')) is None:
+                raw_w_norm = _finite_nonneg_float(entry.get('last_delta_norm'))
+                if raw_w_norm is not None:
+                    w_round_raw = _finite_nonneg_float(entry.get('round_target_steps'))
+                    w_round_steps = int(w_round_raw) if w_round_raw is not None and w_round_raw >= 1.0 else None
+                    steps_hint = w_last_steps or w_round_steps or default_sync_steps
+                    entry['last_step_delta_norm'] = step_normalized_delta_norm(raw_w_norm, steps_hint)
+                else:
+                    entry['last_step_delta_norm'] = None
             enriched_workers.append(entry)
         snap['workers'] = enriched_workers
         if isinstance(snap.get('summary'), dict):
@@ -922,6 +969,13 @@ class ObservationService:
             snap['summary'].setdefault('full_replies_sent', 0)
             snap['summary'].setdefault('bytes_saved_delta', 0)
             snap['summary'].setdefault('bytes_saved_compression', 0)
+            if _finite_nonneg_float(snap['summary'].get('last_step_delta_norm')) is None:
+                raw_sum_norm = _finite_nonneg_float(snap['summary'].get('last_delta_norm'))
+                if raw_sum_norm is not None:
+                    sum_steps = latest_sync_steps or default_sync_steps
+                    snap['summary']['last_step_delta_norm'] = step_normalized_delta_norm(raw_sum_norm, sum_steps)
+                else:
+                    snap['summary']['last_step_delta_norm'] = None
         return snap
 
     def _read_active_eval_entry(self, path, prev_entry=None, *, run_active=True):
@@ -1241,7 +1295,43 @@ class ObservationService:
         if isinstance(boundary, dict):
             result['durable_event_boundary'] = boundary
         result['metric_consistency'] = self.metric_consistency()
+        ideals = self._metric_ideals()
+        if ideals:
+            result['metric_ideals'] = ideals
         return result
+
+    def _metric_ideals(self) -> dict:
+        """Cached ideal direction/target map for this run's active catalog and formulation."""
+        manifest = self.manifest if isinstance(self.manifest, dict) else {}
+        revision = manifest.get('metrics_catalog')
+        config_sha = manifest.get('config_sha256')
+        cfg = manifest.get('config') if isinstance(manifest.get('config'), dict) else None
+        if config_sha is None and cfg is not None:
+            cfg_key = _digest({
+                k: cfg.get(k)
+                for k in ('recipe', 'adversarial', 'adversarial_terms', 'objectives', 'prior_regularizer', 'checkpoints')
+                if k in cfg
+            })
+        else:
+            cfg_key = config_sha
+        cache_key = (revision, cfg_key)
+        if self._ideals_cache is not None and self._ideals_cache[0] == cache_key:
+            return self._ideals_cache[1]
+        catalog = None
+        if isinstance(revision, str) and _HEX.fullmatch(revision):
+            try:
+                from .metrics import read_catalog
+                catalog = read_catalog(
+                    self.root,
+                    revision,
+                    _open_file=lambda path: _open(self.root, path.relative_to(self.root).as_posix()),
+                )
+            except (OSError, ValueError, KeyError):
+                catalog = None
+        from .metric_ideals import catalog_metric_ideals
+        ideals = catalog_metric_ideals(catalog, config=cfg)
+        self._ideals_cache = (cache_key, ideals)
+        return ideals
 
     def model_summary(self):
         """The run's formulation, losses, optimizers and networks (torch-free).

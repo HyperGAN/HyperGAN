@@ -78,6 +78,8 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "dim",
     "num_particles",
     "cond_fiber_bank",
+    "etc_ring",
+    "contrast_ring",
     "atomic_ledger",
     "ledger",
     "sampled_rows",
@@ -103,6 +105,8 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
 # strictly Master-owned in ``moments_only`` mode while Adam/preconditioner
 # moment tensors and masked prior rows still blend.
 _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "unified_v21_equil",
+    "unified_v21",
     "unified_v20_equil",
     "unified_v20",
     "unified_v19_equil",
@@ -146,6 +150,12 @@ _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
     "h6_adabb_boost",
     "d_action_acc",
     "d_amort_count",
+    "ema_push_sq",
+    "ema_var_gap",
+    "ema_batch_size",
+    "cond_seed_gate",
+    "etc_ring",
+    "contrast_ring",
     "constraint_geometry",
     "proto_c",
     "proto_var",
@@ -186,6 +196,10 @@ _FLOAT_RANGE_CLAMPS: dict[str, tuple[float, float]] = {
     "ema_rt": (-1.0, 1.0),
     "log2_damp": (-10.0, 0.0),
     "ema_margin": (-60.0, 60.0),
+    "ema_push_sq": (-4.0, 100.0),
+    "ema_var_gap": (-4.0, 100.0),
+    "d_amort_count": (0.0, 4.0),
+    "cond_seed_gate": (0.0, 1.0),
     "cond_ema": (-0.5, 2.0),
     "t1c_cond_ema": (-0.5, 2.0),
 }
@@ -224,6 +238,7 @@ _NONNEGATIVE_FLOAT_SUBSTRINGS: tuple[str, ...] = (
     "pullback",
     "probe_arc",
     "s6_sig_ub",
+    "ema_batch_size",
 )
 
 _POSITIVE_TENSOR_KEYS: frozenset[str] = frozenset({
@@ -512,6 +527,11 @@ _PRESERVE_FP32_WIRE_KEYS: frozenset[str] = (
 _PRESERVE_BF16_WIRE_KEYS: frozenset[str] = frozenset({
     "h1_m_buf",
 })
+_PRESERVE_EXACT_WIRE_SUBTREES: frozenset[str] = frozenset({
+    "cond_fiber_bank",
+    "etc_ring",
+    "contrast_ring",
+})
 _FP32_WIRE_NORM_NAME_TOKENS: frozenset[str] = frozenset({
     "bn",
     "ln",
@@ -615,12 +635,15 @@ def _cast_nested_moments_for_wire(
     *,
     min_numel: int = _WIRE_OPT_CAST_MIN_NUMEL,
     key: str | None = None,
+    preserve_exact: bool = False,
 ) -> Any:
     if target_dtype == torch.float32:
         return obj
     if isinstance(obj, torch.Tensor):
         if (
-            obj.is_floating_point()
+            not preserve_exact
+            and obj.is_floating_point()
+            and obj.dtype != torch.float64
             and int(obj.numel()) >= min_numel
             and (key is None or (key not in _PRESERVE_FP32_WIRE_KEYS and key not in _PRESERVE_BF16_WIRE_KEYS))
         ):
@@ -633,13 +656,20 @@ def _cast_nested_moments_for_wire(
                 target_dtype,
                 min_numel=min_numel,
                 key=k if isinstance(k, str) else None,
+                preserve_exact=preserve_exact or (isinstance(k, str) and k in _PRESERVE_EXACT_WIRE_SUBTREES),
             )
             for k, v in obj.items()
         }
     if isinstance(obj, list):
-        return [_cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key) for v in obj]
+        return [
+            _cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key, preserve_exact=preserve_exact)
+            for v in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(_cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key) for v in obj)
+        return tuple(
+            _cast_nested_moments_for_wire(v, target_dtype, min_numel=min_numel, key=key, preserve_exact=preserve_exact)
+            for v in obj
+        )
     return obj
 
 
@@ -648,19 +678,28 @@ def _upcast_nested_from_wire(obj: Any, wire_dtype_name: str) -> Any:
         return obj
     wire_torch_dt = WIRE_DTYPE_MAP[wire_dtype_name]
 
-    def _walk(val: Any, *, key: str | None = None) -> Any:
+    def _walk(val: Any, *, key: str | None = None, preserve_exact: bool = False) -> Any:
         if isinstance(val, torch.Tensor):
+            if preserve_exact:
+                return val
             if key is not None and key in _PRESERVE_BF16_WIRE_KEYS:
                 return val.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
             if val.dtype == wire_torch_dt:
                 return val.detach().to(device="cpu", dtype=torch.float32).contiguous()
             return val
         if isinstance(val, dict):
-            return {k: _walk(v, key=k if isinstance(k, str) else None) for k, v in val.items()}
+            return {
+                k: _walk(
+                    v,
+                    key=k if isinstance(k, str) else None,
+                    preserve_exact=preserve_exact or (isinstance(k, str) and k in _PRESERVE_EXACT_WIRE_SUBTREES),
+                )
+                for k, v in val.items()
+            }
         if isinstance(val, list):
-            return [_walk(v, key=key) for v in val]
+            return [_walk(v, key=key, preserve_exact=preserve_exact) for v in val]
         if isinstance(val, tuple):
-            return tuple(_walk(v, key=key) for v in val)
+            return tuple(_walk(v, key=key, preserve_exact=preserve_exact) for v in val)
         return val
 
     return _walk(obj)

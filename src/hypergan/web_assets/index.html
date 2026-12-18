@@ -99,11 +99,11 @@
           <progress id="training-progress" aria-label="Training progress" hidden></progress>
         </article>
         <article>
-          <span id="steps-rate-label">Training steps per second</span><strong id="steps-per-second">—</strong
+          <span class="stats-label"><span id="steps-rate-label">Training steps per second</span><span class="metric-ideal is-compact ideal-higher" data-ideal-kind="higher" title="Ideal: higher is better" aria-hidden="true">↑</span></span><strong id="steps-per-second">—</strong
           ><small id="steps-rate-note">Average of recent updates</small>
         </article>
         <article>
-          <span>Samples per second</span><strong id="samples-per-second">—</strong
+          <span class="stats-label"><span>Samples per second</span><span class="metric-ideal is-compact ideal-higher" data-ideal-kind="higher" title="Ideal: higher is better" aria-hidden="true">↑</span></span><strong id="samples-per-second">—</strong
           ><small id="samples-rate-note">Steps/s × global batch</small>
         </article>
         <article>
@@ -124,15 +124,15 @@
           ><small id="durable-note">Last saved training state</small><small id="metric-consistency"></small>
         </article>
         <article>
-          <span>Generator loss</span><strong id="g-loss">—</strong
+          <span class="stats-label"><span>Generator loss</span><span id="g-loss-ideal" class="metric-ideal is-compact" hidden aria-hidden="true"></span></span><strong id="g-loss">—</strong
           ><small id="g-step">No published value</small>
         </article>
         <article>
-          <span>Discriminator loss</span><strong id="d-loss">—</strong
+          <span class="stats-label"><span>Discriminator loss</span><span id="d-loss-ideal" class="metric-ideal is-compact" hidden aria-hidden="true"></span></span><strong id="d-loss">—</strong
           ><small id="d-step">No published value</small>
         </article>
         <article>
-          <span>Best FID</span><strong id="best-fid">—</strong
+          <span class="stats-label"><span>Best FID</span><span id="best-fid-ideal" class="metric-ideal is-compact ideal-lower" data-ideal-kind="lower" title="Ideal: lower is better" aria-hidden="true">↓</span></span><strong id="best-fid">—</strong
           ><small id="fid-detail">Snapshot quality</small>
         </article>
       </section>

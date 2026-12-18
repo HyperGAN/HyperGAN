@@ -62,10 +62,11 @@ from .build.spec import BUILD_FIELDS, normalize_build_config
 from .network_config import read_source
 
 FORMAT = 'hypergan-model/1'
-TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
+TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'engine', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
              'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'build', 'run', 'aggregation', 'federated', 'extends'}
 
 CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'export_bundle'}
+ENGINE_FIELDS = {'name', 'factory', 'args'}
 ROLES = ('generator', 'critic', 'encoder', 'auxiliary')
 RESERVED = {'latent', 'batch', 'generated', 'candidate', 'prior', 'components', 'update', 'evaluation',
             'reference'}
@@ -462,8 +463,8 @@ class _Lowering:
         return result
 
     def losses(self, losses, recipe):
-        from .particlegan_integration import is_particlegan_defaults
-        pg_defaults = is_particlegan_defaults(self.raw.get('defaults'))
+        from .engine import has_engine_defaults
+        pg_defaults = has_engine_defaults(self.raw.get('defaults'))
         recipe['objectives'] = []
         prior_terms = [loss for loss in losses if loss.get('type') == 'prior']
         if len(prior_terms) > 1:
@@ -853,6 +854,15 @@ class _Lowering:
         except ValueError as exc:
             raise ModelFileError(str(exc)) from None
 
+    def engine(self, table):
+        """Validate optional top-level [engine] plugin selector without importing Torch."""
+        from .engine import normalize_engine_table
+        _table(table, 'engine', ENGINE_FIELDS)
+        try:
+            return normalize_engine_table(table, 'engine')
+        except ValueError as exc:
+            raise ModelFileError(str(exc)) from None
+
     def run(self):
         raw = self.raw
         _table(raw, 'model file', TOP_LEVEL)
@@ -867,6 +877,8 @@ class _Lowering:
             recipe['defaults'] = raw['defaults']
         if 'recipe' in raw:
             recipe['recipe'] = deepcopy(_table(raw['recipe'], 'recipe'))
+        if 'engine' in raw:
+            recipe['engine'] = self.engine(raw['engine'])
         # [dataset] is an alias for [data]; read it without writing into the caller's spec.
         data = raw['data'] if 'data' in raw else raw.get('dataset')
         if data is None:

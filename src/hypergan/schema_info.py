@@ -48,13 +48,32 @@ MODEL_SCHEMA: Dict[str, Any] = {
         },
         "defaults": {
             "type": "string",
-            "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
+            "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', '<engine>', '<engine>:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
             "choices": ["particlegan", "particlegan:unified_v20", "particlegan:unified_v19", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
             "default": "hypergan",
         },
         "extends": {
             "type": "string",
             "description": "Path or packaged model name this configuration inherits from.",
+        },
+        "engine": {
+            "type": "object",
+            "description": "Optional pluggable trainer-level engine plugin selector ([engine]).",
+            "fields": {
+                "name": {
+                    "type": "string",
+                    "description": "Registered engine plugin name discovered via 'hypergan.engines' entry points (default 'particlegan'; mutually exclusive with factory).",
+                },
+                "factory": {
+                    "type": "string",
+                    "description": "Explicit engine class or zero-arg factory in 'module:object' format (mutually exclusive with name).",
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Opaque finite JSON-serializable engine-specific arguments validated Torch-free by the engine.",
+                    "default": {},
+                },
+            },
         },
         "data": {
             "type": "object",

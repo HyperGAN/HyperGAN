@@ -24,7 +24,8 @@ import uuid
 import torch
 
 from ..config import config_values, load_config, resolve_config
-from ..metrics import validate_update_scalars
+from ..engine import resolve_engine
+from ..metrics import validate_trainer_update_scalars, validate_update_scalars
 from ..previews import sample_name
 from ..run_controller import CompletedUpdate
 from ..run_state import atomic_json
@@ -179,6 +180,7 @@ class FederatedMasterExecution:
         self._restored_federated: bool = False
         self._quorum_pending_syncs: list[PendingSync] = []
         self._quorum_pending_norms: dict[int, tuple[dict[str, float], float]] = {}
+        self._quorum_pending_engine_states: dict[int, dict[str, Any]] = {}
         self._closed: bool = False
         self.training_complete: bool = False
 
@@ -327,6 +329,7 @@ class FederatedMasterExecution:
                 prior_regularizer=None,
                 prior_touched_rows=target_state.prior_touched_rows,
                 stats=target_state.stats,
+                engine_state=target_state.engine_state,
             )
         delta = compute_delta(
             effective_target,
@@ -846,6 +849,7 @@ class FederatedMasterExecution:
             return
         buffered = list(self._quorum_pending_syncs)
         buffered_norms = {id(p): self._quorum_pending_norms.pop(id(p), None) for p in buffered}
+        buffered_engine_states = {id(p): self._quorum_pending_engine_states.pop(id(p), None) for p in buffered}
         if flush_valid and isinstance(self._merge_rule, QuorumDiLoCoMergeRule) and self._merge_rule.pending_count > 0:
             self._harden_under_trimmed_quorum_batch(buffered, buffered_norms)
             master_state = self._extract_master_snapshot(for_join=False)
@@ -857,7 +861,13 @@ class FederatedMasterExecution:
             )
             self._quorum_pending_syncs.clear()
             if outcome.accepted and outcome.new_state is not None:
-                self._commit_merge_outcome(outcome, buffered, master_step, batch_norms=buffered_norms)
+                self._commit_merge_outcome(
+                    outcome,
+                    buffered,
+                    master_step,
+                    batch_norms=buffered_norms,
+                    batch_engine_states=buffered_engine_states,
+                )
                 return
             if not outcome.accepted and outcome.cosine_rejected_indices:
                 m_wire: dict[str, Any] | None = None
@@ -872,6 +882,7 @@ class FederatedMasterExecution:
                 return
         self._quorum_pending_syncs.clear()
         self._quorum_pending_norms.clear()
+        self._quorum_pending_engine_states.clear()
         if isinstance(self._merge_rule, QuorumDiLoCoMergeRule):
             self._merge_rule._pending.clear()
         if self._coordinator is not None:
@@ -896,6 +907,7 @@ class FederatedMasterExecution:
         master_step: int,
         *,
         batch_norms: Mapping[int, tuple[dict[str, float], float] | None] | None = None,
+        batch_engine_states: Mapping[int, dict[str, Any] | None] | None = None,
     ) -> tuple[TrainableState, dict[str, Any]]:
         assert outcome.new_state is not None
         assert self._coordinator is not None
@@ -925,6 +937,7 @@ class FederatedMasterExecution:
             sync_optimizer_mode=cfg.sync_optimizer_state,
             apply_ema=(cfg.ema_mode == "merge"),
             ema_update_decay=ema_update_decay,
+            engine_sync_role=None,
         )
         # Reset baseline anchor after applying a worker merge so Master's baseline diff
         # measures only Master's own local gradient steps.
@@ -939,6 +952,24 @@ class FederatedMasterExecution:
             for i in range(len(batch))
             if i not in trimmed_idx_set and i not in cosine_rej_set
         )
+        if batch_engine_states and merged_count > 0:
+            peer_weight = float(outcome.effective_scale) / float(merged_count) if outcome.effective_scale else 1.0 / float(merged_count)
+            applied_any_engine_state = False
+            for idx, pending in enumerate(batch):
+                if idx in cosine_rej_set or idx in trimmed_idx_set:
+                    continue
+                peer_engine_state = batch_engine_states.get(id(pending))
+                if peer_engine_state is not None:
+                    self._island.apply_engine_sync_state(
+                        peer_engine_state,
+                        role="master",
+                        weight=peer_weight,
+                    )
+                    applied_any_engine_state = True
+            if applied_any_engine_state:
+                post_merge_engine_state = self._island.extract_engine_sync_state()
+                if post_merge_engine_state is not None:
+                    outcome.new_state.engine_state = post_merge_engine_state
         self._federated_merged_steps += credited_steps
         self._syncs_applied += merged_count
         if outcome.staleness_values:
@@ -1322,6 +1353,7 @@ class FederatedMasterExecution:
                     batch_rej = [*self._quorum_pending_syncs, pending]
                     self._quorum_pending_syncs.clear()
                     self._quorum_pending_norms.clear()
+                    self._quorum_pending_engine_states.clear()
                     for p_rej in batch_rej:
                         master_wire = self._handle_rejected_sync(
                             p_rej,
@@ -1345,6 +1377,8 @@ class FederatedMasterExecution:
                 # Buffered inside QuorumDiLoCoMergeRule until quorum or grace timeout.
                 self._quorum_pending_syncs.append(pending)
                 self._quorum_pending_norms[id(pending)] = (comp_norms, raw_delta_norm)
+                if getattr(payload_obj, "engine_state", None) is not None:
+                    self._quorum_pending_engine_states[id(pending)] = payload_obj.engine_state
                 continue
 
             batch = [*self._quorum_pending_syncs, pending]
@@ -1352,9 +1386,18 @@ class FederatedMasterExecution:
                 id(p): self._quorum_pending_norms.pop(id(p), None) for p in self._quorum_pending_syncs
             }
             batch_norms[id(pending)] = (comp_norms, raw_delta_norm)
+            batch_engine_states: dict[int, dict[str, Any] | None] = {
+                id(p): self._quorum_pending_engine_states.pop(id(p), None) for p in self._quorum_pending_syncs
+            }
+            if getattr(payload_obj, "engine_state", None) is not None:
+                batch_engine_states[id(pending)] = payload_obj.engine_state
             self._quorum_pending_syncs.clear()
             master_state, master_wire = self._commit_merge_outcome(
-                outcome, batch, master_step, batch_norms=batch_norms
+                outcome,
+                batch,
+                master_step,
+                batch_norms=batch_norms,
+                batch_engine_states=batch_engine_states,
             )
 
         if is_quorum_rule and self._quorum_pending_syncs:
@@ -1364,6 +1407,7 @@ class FederatedMasterExecution:
                 assert isinstance(self._merge_rule, QuorumDiLoCoMergeRule)
                 batch = list(self._quorum_pending_syncs)
                 batch_norms = {id(p): self._quorum_pending_norms.pop(id(p), None) for p in batch}
+                batch_engine_states = {id(p): self._quorum_pending_engine_states.pop(id(p), None) for p in batch}
                 self._harden_under_trimmed_quorum_batch(batch, batch_norms)
                 outcome = self._merge_rule.flush(
                     _ensure_master_state(),
@@ -1373,7 +1417,13 @@ class FederatedMasterExecution:
                 )
                 self._quorum_pending_syncs.clear()
                 if outcome.accepted and outcome.new_state is not None:
-                    self._commit_merge_outcome(outcome, batch, master_step, batch_norms=batch_norms)
+                    self._commit_merge_outcome(
+                        outcome,
+                        batch,
+                        master_step,
+                        batch_norms=batch_norms,
+                        batch_engine_states=batch_engine_states,
+                    )
                 elif not outcome.accepted and outcome.cosine_rejected_indices:
                     for p_rej in batch:
                         master_wire = self._handle_rejected_sync(
@@ -1667,7 +1717,9 @@ class FederatedMasterExecution:
                 "federated/mean_sync_stall_ms": float(0.0 if mean_sync_stall_ms is None else mean_sync_stall_ms),
             }
         )
-        validate_update_scalars(merged_metrics, len(self.config["objectives"]))
+        validate_trainer_update_scalars(
+            None, resolve_engine(self.config), merged_metrics, len(self.config["objectives"])
+        )
 
         with self._events_lock:
             step_events = tuple(self._pending_step_events)

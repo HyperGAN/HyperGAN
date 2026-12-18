@@ -856,3 +856,81 @@ def test_extends_inheritance_merges_engine_args_and_full_train_resume(tmp_path):
     finally:
         unregister_engine("dummy_stateful")
 
+
+def test_lift_and_prepare_resume_preserve_engine_without_config(tmp_path):
+    """Regression test: lift() preserves [engine] so prepare_resume/resume without --config succeeds."""
+    import shutil
+    import hypergan as hg
+    from hypergan.api import _load_stored_run_model, dumps as api_dumps, lift as api_lift, prepare_resume as api_prepare_resume
+
+    register_engine(DummyStatefulEngine())
+    try:
+        # 1. Direct lift() round-trip for both name-based and factory-based engines
+        for engine_spec in (
+            {"name": "dummy_stateful", "args": {"tag": "lifted", "sync_mode": "merge", "scale": 1.25}},
+            {"factory": DUMMY_FACTORY, "args": {"tag": "lifted_fac", "sync_mode": "master", "scale": 0.75}},
+        ):
+            cfg = resolve_config(_small_raw_config(engine=engine_spec, steps=4))
+            lifted = api_lift(config_values(cfg))
+            assert lifted.spec.get("engine") == cfg["engine"]
+            re_resolved = resolve_config(lower(lifted.spec))
+            assert re_resolved["engine"] == cfg["engine"]
+            assert fingerprint(re_resolved) == fingerprint(cfg)
+
+            # TOML dumps -> reload preserves [engine]
+            dumped_path = tmp_path / f"dumped_{engine_spec['args']['tag']}.toml"
+            dumped_path.write_text(api_dumps(lifted), encoding="utf-8")
+            reloaded = load_config(dumped_path)
+            assert reloaded["engine"] == cfg["engine"]
+            assert fingerprint(reloaded) == fingerprint(cfg)
+
+        # 2. End-to-end prepare_resume(run_dir, steps=...) without --config when config-source
+        #    disagrees with manifest.json (CLI --steps override) AND when config-source is absent.
+        model_path = tmp_path / "engine_resume.toml"
+        model_path.write_text(
+            _minimal_model_toml(
+                defaults="particlegan:unified_v20",
+                engine_block='[engine]\nname = "dummy_stateful"\nargs = { tag = "resume_no_cfg", sync_mode = "merge" }\n',
+                steps=2,
+            ),
+            encoding="utf-8",
+        )
+        run_dir = tmp_path / "resume_no_cfg_run"
+        # Initial train overrides steps=3 so manifest.json differs from model_path (steps=2)
+        hg.train(
+            model_path,
+            run_dir=run_dir,
+            steps=3,
+            stop_after_steps=2,
+            checkpoint_every=2,
+            preview_every=0,
+        )
+
+        # Case A: config-source disagrees with manifest.json -> falls back to _model_from_manifest -> lift()
+        stored_a = _load_stored_run_model(run_dir)
+        assert stored_a.spec.get("engine") is not None
+        assert stored_a.spec["engine"]["name"] == "dummy_stateful"
+        assert stored_a.spec["engine"]["args"]["tag"] == "resume_no_cfg"
+        prep_a = api_prepare_resume(run_dir, steps=5, checkpoint_every=2, preview_every=0)
+        assert prep_a.config["engine"]["name"] == "dummy_stateful"
+        assert prep_a.config["training"]["steps"] == 5
+
+        # Case B: config-source absent (e.g. --federated local dict launch)
+        cs_dir = run_dir / "config-source"
+        if cs_dir.exists():
+            shutil.rmtree(cs_dir)
+        stored_b = _load_stored_run_model(run_dir)
+        assert stored_b.spec.get("engine") is not None
+        assert stored_b.spec["engine"]["name"] == "dummy_stateful"
+        prep_b = api_prepare_resume(run_dir, steps=5, checkpoint_every=2, preview_every=0)
+        assert prep_b.config["engine"]["name"] == "dummy_stateful"
+        assert prep_b.config["training"]["steps"] == 5
+
+        # Actual execution resume without --config completes to step 5
+        resumed = hg.resume(run_dir, steps=5, checkpoint_every=2, preview_every=0)
+        assert resumed.manifest["steps"] == 5
+        assert resumed.manifest["config"]["engine"]["name"] == "dummy_stateful"
+    finally:
+        unregister_engine("dummy_stateful")
+
+

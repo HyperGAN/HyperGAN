@@ -2323,6 +2323,8 @@ def lift(raw, *, base=None):
         model_spec['defaults'] = raw['defaults']
     if raw.get('recipe'):
         model_spec['recipe'] = deepcopy(raw['recipe'])
+    if raw.get('engine'):
+        model_spec['engine'] = deepcopy(raw['engine'])
     if raw.get('aggregation'):
         model_spec['aggregation'] = deepcopy(raw['aggregation'])
     if 'run' in raw:

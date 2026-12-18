@@ -14,6 +14,7 @@ const BLENDED_NS_FORMULATIONS = new Set([
   "unified_v18",
   "unified_v19",
   "unified_v20",
+  "unified_v21",
   "axiom",
   "axiom_v6",
   "axiom_v7",

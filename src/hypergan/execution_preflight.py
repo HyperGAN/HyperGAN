@@ -101,19 +101,23 @@ def _runtime_worker(rank, world_size, config, profile, directory):
     import warnings
     import torch
     from .checkpoints import capture_rng, restore_rng
-    from .training import ReferenceTrainer, _implementation, _recovery_contract, runtime_info
+    from .engine import resolve_engine
+    from .training import _implementation, _recovery_contract, runtime_info
 
     config = resolve_config(config)
     requested = profile['execution']
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter('always')
+        engine = resolve_engine(config)
         if requested['name'] in ('cpu-single', 'native-single'):
-            trainer = ReferenceTrainer(config)
+            trainer = engine.create_trainer(config)
         else:
-            from .distributed_training import ReplicatedTrainer
-            trainer = ReplicatedTrainer(config, world_size=world_size,
-                                           accumulation_steps=requested['accumulation_steps'],
-                                           execution=requested)
+            trainer = engine.create_replicated_trainer(
+                config,
+                world_size=world_size,
+                accumulation_steps=requested['accumulation_steps'],
+                execution=requested,
+            )
         if trainer.step != 0:
             raise ValueError('Preflight constructed a trainer with a nonzero update counter')
         if torch.get_num_threads() != 1:

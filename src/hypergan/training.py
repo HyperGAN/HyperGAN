@@ -1083,8 +1083,8 @@ def _implementation(trainer):
     import hypergan.numerical_policy
     objects = [hypergan.checkpoints, hypergan.config, hypergan.metrics, hypergan.recipes,
                hypergan.run_controller, hypergan.single_execution, hypergan.numerical_policy, ReferenceTrainer,
-               type(trainer.recipe), learning_rate_scales, input_noise_std,
-               type(trainer.penalty), type(trainer.gan), type(trainer.spread),
+               type(trainer), learning_rate_scales, input_noise_std,
+               *[type(getattr(trainer, attr)) for attr in ('recipe', 'penalty', 'gan', 'spread') if hasattr(trainer, attr)],
                *[type(optimizer) for optimizer in trainer.optimizers],
                type(trainer.data), type(trainer.prior), *[type(x) for x in trainer.graph.modules()],
                *[x if inspect.isfunction(x) else type(x) for x in trainer.objectives]]
@@ -1096,6 +1096,14 @@ def _implementation(trainer):
         factory = specification['factory']
         if ':' in factory:
             objects.append(importlib.import_module(factory.split(':', 1)[0]))
+    engine_cfg = trainer.config.get('engine')
+    if isinstance(engine_cfg, dict):
+        from .engine import is_default_engine_spec, resolve_engine
+        if not is_default_engine_spec(engine_cfg):
+            objects.append(type(resolve_engine(trainer.config)))
+            engine_factory = engine_cfg.get('factory')
+            if isinstance(engine_factory, str) and ':' in engine_factory:
+                objects.append(importlib.import_module(engine_factory.split(':', 1)[0]))
     result = implementation_files()
     for obj in objects:
         module = inspect.getmodule(obj)

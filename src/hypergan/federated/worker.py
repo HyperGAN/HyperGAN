@@ -367,6 +367,19 @@ def validate_remote_contract_config(
                     f"Remote contract uses untrusted samplers.{s_name} factory {s_factory!r}; {_TRUST_HINT}"
                 )
 
+    engine_tbl = copied.get("engine")
+    if engine_tbl is not None:
+        if not isinstance(engine_tbl, Mapping):
+            raise ValueError("Remote contract config 'engine' must be a mapping")
+        if not trust_remote_config:
+            from ..engine import is_default_engine_spec
+
+            if not is_default_engine_spec(engine_tbl):
+                ref = engine_tbl.get("factory") or engine_tbl.get("name")
+                raise ValueError(
+                    f"Remote contract uses untrusted engine {ref!r}; {_TRUST_HINT}"
+                )
+
     return copied
 
 

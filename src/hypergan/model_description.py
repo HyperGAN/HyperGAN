@@ -364,11 +364,14 @@ def _optimizers(config):
 
 
 def _defaults_source(config, manifest):
-    from .particlegan_integration import is_particlegan_defaults
+    from .engine import has_engine_defaults
     if _section(config, 'recipe'):
+        engine_cfg = config.get('engine') if isinstance(config, dict) else None
+        if isinstance(engine_cfg, dict) and engine_cfg.get('name') and engine_cfg['name'] != 'particlegan':
+            return f"{engine_cfg['name']} (recorded recipe)"
         return 'particlegan (recorded recipe)'
     recorded = manifest.get('defaults')
-    return recorded if (recorded == 'hypergan' or is_particlegan_defaults(recorded)) else 'unknown'
+    return recorded if (recorded == 'hypergan' or has_engine_defaults(recorded)) else 'unknown'
 
 
 def _network(name, spec, role, display_name=None):

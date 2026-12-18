@@ -64,7 +64,7 @@ def _split_trainer_state(state):
     if not isinstance(state, dict):
         raise ValueError('Trainer state must be a dictionary')
     shared = {key: state[key] for key in (*_SHARED, 'aggregation', 'prior_regularizer', 'critic_names') if key in state}
-    local = {key: state[key] for key in _LOCAL if key in state}
+    local = {key: state[key] for key in (*_LOCAL, 'engine_state') if key in state}
     return shared, local
 
 

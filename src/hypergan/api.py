@@ -780,8 +780,8 @@ def explain(model):
     eff_d_lr = eff_lr * eff_d_mult if isinstance(eff_lr, (int, float)) and isinstance(eff_d_mult, (int, float)) else None
     g_lr_str = f'optimizer.lr ({eff_lr:g})' if isinstance(eff_lr, (int, float)) else 'optimizer.lr'
     d_lr_str = f'optimizer.lr * d_lr_mult ({eff_d_lr:g})' if isinstance(eff_d_lr, (int, float)) else 'optimizer.lr * d_lr_mult'
-    from .particlegan_integration import is_particlegan_defaults
-    recipe_critics = rec_cfg or is_particlegan_defaults(recipe.get('defaults'))
+    from .engine import has_engine_defaults
+    recipe_critics = rec_cfg or has_engine_defaults(recipe.get('defaults'))
     critic_group = 'ParticleGAN optimizer for this critic' if recipe_critics else 'critic Adam (shared by all critics)'
     reach = {name: [] for name in components}
     for term in recipe.get('objectives', []):

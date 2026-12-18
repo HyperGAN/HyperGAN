@@ -21,7 +21,8 @@ from .checkpoint_compatibility import (
     validate_runtime,
 )
 from .config import config_values, fingerprint, resume_compatible
-from .metrics import validate_update_scalars
+from .engine import resolve_engine
+from .metrics import validate_trainer_update_scalars
 from .main_guard import require_main_guard
 from .run_controller import ArtifactResult, CompletedUpdate, ExecutionInfo, FatalExecutionError, PreviewResult, Restored
 from .training_flops import TrainingFlopEstimate
@@ -37,6 +38,7 @@ class SingleProcessExecution:
         self._init_spec = dict(init_spec) if init_spec is not None else None
         apply_backend_policy(config)
         self._device = execution_device(config['training']['device'])
+        self._engine = None
         self._trainer = None
         self._last_batch = None
         self._flops = TrainingFlopEstimate()
@@ -66,7 +68,8 @@ class SingleProcessExecution:
             if device.type == 'cuda':
                 self._previous_device = torch.cuda.current_device()
                 torch.cuda.set_device(device)
-            self._trainer = ReferenceTrainer(self._config)
+            self._engine = resolve_engine(self._config)
+            self._trainer = self._engine.create_trainer(self._config)
             self._ready = True
 
     def _boundary(self):
@@ -241,7 +244,7 @@ class SingleProcessExecution:
         self._boundary()
         self._ready = False
         row, self._last_batch = self._flops.update(self._trainer)
-        validate_update_scalars(row, len(self._config["objectives"]))
+        validate_trainer_update_scalars(self._trainer, self._engine, row, len(self._config["objectives"]))
         self._ready = True
         return CompletedUpdate(step=self._trainer.step, metrics=row, estimated_flops=self._flops.per_update)
 

@@ -1,6 +1,6 @@
 # HyperGAN
 
-> HyperGAN 2.6.0: Declarative generative model training, live WebAssembly observation, and verified edge-compute artifact builds in PyTorch, HNDL, and ParticleGAN.
+> HyperGAN 2.7.0: Declarative generative model training, live WebAssembly observation, and verified edge-compute artifact builds in PyTorch, HNDL, and ParticleGAN.
 
 HyperGAN is a production-grade framework for training, inspecting, and deploying generative models. It combines declarative `format = "hypergan-model/1"` TOML model files, HNDL (`0.19.1`) neural network graphs, ParticleGAN (`0.18.1`, `unified_v20`) optimization with multi-critic coupled thermal coordination, single-host NCCL and federated multi-GPU swarm execution, a Foldlite DB (`0.6.0`) WebAssembly Web Observatory, a lazy-loaded typed Python API (`131` public symbols), and verified edge-compute builds (`hypergan build`: `bundle`, `web`, `unity`, `unreal`, `godot`, `onnx`, `safetensors`, `pt`, `pt2`).
 

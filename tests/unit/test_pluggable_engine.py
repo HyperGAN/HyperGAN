@@ -192,7 +192,9 @@ def test_engine_module_and_cli_validate_are_strictly_torch_free(tmp_path):
     )
     repo_root = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
-    env["PYTHONPATH"] = f"{repo_root / 'src'}:{repo_root}" + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(repo_root / "src"), str(repo_root)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
 
     check = f"""
 import sys

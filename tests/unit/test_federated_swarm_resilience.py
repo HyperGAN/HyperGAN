@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -1155,6 +1156,29 @@ def test_byzantine_nan_finite_mad_outlier_and_quarantine(tmp_path: Path) -> None
         after = master.island.extract_trainable_state(include_optimizer=False)
         for k, tensor in after.params.items():
             assert torch.isfinite(tensor).all(), f"Non-finite master param {k}"
+
+        # Verify federated.json emits step-normalized delta norms matching guard units (delta_norm / sqrt(local_steps))
+        master._write_federated_json(force=True)
+        fed_doc = json.loads((master_dir / "federated.json").read_text(encoding="utf-8"))
+        by_wid = {w["worker_id"]: w for w in fed_doc["workers"]}
+        assert by_wid[healthy.worker_id]["last_local_steps"] == 2
+        assert by_wid[healthy.worker_id]["last_step_delta_norm"] == pytest.approx(
+            by_wid[healthy.worker_id]["last_delta_norm"] / math.sqrt(2.0), rel=1e-6
+        )
+        assert by_wid[rogue.worker_id]["last_local_steps"] == 2
+        assert by_wid[rogue.worker_id]["last_step_delta_norm"] == pytest.approx(
+            by_wid[rogue.worker_id]["last_delta_norm"] / math.sqrt(2.0), rel=1e-6
+        )
+        assert by_wid[rogue.worker_id]["last_step_delta_norm"] >= fed_doc["guard"]["reject_threshold"]
+        sync_evs = [
+            ev for ev in fed_doc["recent_events"]
+            if ev.get("kind") in ("sync_merged", "sync_rejected") and ev.get("delta_norm") is not None
+        ]
+        assert len(sync_evs) >= 2
+        for ev in sync_evs:
+            assert ev["step_delta_norm"] == pytest.approx(
+                ev["delta_norm"] / math.sqrt(max(1, ev["local_steps"])), rel=1e-6
+            )
     finally:
         master.shutdown()
 

@@ -22,6 +22,9 @@ import {
   buildSwarmMarkLines,
   buildWorkerSpeedStalenessOption,
   mergeSwarmEvents,
+  resolveEventStepDeltaNorm,
+  resolveWorkerStepDeltaNorm,
+  stepNormalizeDeltaNorm,
 } from "./src/swarm.js";
 import { chartOptions, palette } from "./src/chart.js";
 
@@ -566,4 +569,84 @@ test("swarm event markers, scatter/speed chart options, and chartOptions markLin
   );
   assert.equal(numericLines.length, 1);
   assert.match(numericLines[0].tooltipText, /worker-7/);
+});
+
+test("swarm delta-norm scatter, markers, and worker roster normalize raw norms by sqrt(local_steps)", () => {
+  assert.equal(stepNormalizeDeltaNorm(6.35, 100), 0.635);
+  assert.equal(stepNormalizeDeltaNorm(3.0, 25), 0.6);
+  assert.equal(stepNormalizeDeltaNorm(12.0, 400), 0.6);
+  assert.equal(stepNormalizeDeltaNorm(0.85, null), 0.85);
+  assert.equal(stepNormalizeDeltaNorm(-1, 100), null);
+
+  // Explicit step_delta_norm takes precedence; otherwise normalize raw delta_norm by sqrt(local_steps)
+  assert.equal(
+    resolveEventStepDeltaNorm({ delta_norm: 6.35, local_steps: 100 }),
+    0.635,
+  );
+  assert.equal(
+    resolveEventStepDeltaNorm({ delta_norm: 6.35, local_steps: 100, step_delta_norm: 0.7 }),
+    0.7,
+  );
+
+  // Healthy syncs on sync_every=100 (raw ~6.35 -> 0.635/sqrt(step)) plot well below guard lines (median=0.635, soft=2.97, reject=5.74)
+  const guard = { median_norm: 0.635, mad_sigma: 0.44, soft_threshold: 2.97, reject_threshold: 5.74 };
+  const swarmEvents = [
+    { ts: 100, step: 300, kind: "sync_merged", worker_id: 1, worker_label: "gpu-1", local_steps: 100, delta_norm: 6.35, staleness: 1, rtt_ms: 12.4 },
+    { ts: 110, step: 350, kind: "sync_merged", worker_id: 2, worker_label: "fast-25", local_steps: 25, delta_norm: 3.0, staleness: 0 },
+    { ts: 120, step: 400, kind: "sync_merged", worker_id: 3, worker_label: "deep-400", local_steps: 400, delta_norm: 12.0, staleness: 2 },
+    { ts: 130, step: 450, kind: "sync_rejected", worker_id: 4, worker_label: "bad-100", local_steps: 100, delta_norm: 60.0, staleness: 1, reason: "delta_norm_outlier:all" },
+  ];
+  const scatter = buildDeltaScatterOption(swarmEvents, guard, []);
+  const gpu1Point = scatter.series.find((s) => s.name === "gpu-1").data[0];
+  const fastPoint = scatter.series.find((s) => s.name === "fast-25").data[0];
+  const deepPoint = scatter.series.find((s) => s.name === "deep-400").data[0];
+  const badPoint = scatter.series.find((s) => s.name === "Rejected sync").data[0];
+
+  assert.equal(gpu1Point.value[1], 0.635);
+  assert.ok(gpu1Point.value[1] < guard.soft_threshold && gpu1Point.value[1] < guard.reject_threshold);
+  assert.equal(fastPoint.value[1], 0.6);
+  assert.equal(deepPoint.value[1], 0.6);
+  assert.equal(badPoint.value[1], 6.0);
+  assert.ok(badPoint.value[1] >= guard.reject_threshold);
+
+  // Tooltip shows step-normalized norm AND raw delta norm with local_steps context
+  const tip = scatter.tooltip.formatter({ data: gpu1Point });
+  assert.match(tip, /Δ-norm \(\/√step\): 0\.635/);
+  assert.match(tip, /Raw Δ-norm \(100 steps\): 6\.350/);
+  assert.match(tip, /Local steps: 100/);
+
+  // Event markers also display step-normalized norm alongside raw norm
+  const allMarkers = buildSwarmMarkLines(swarmEvents, "all", { minStep: 0, maxStep: 500 });
+  assert.match(allMarkers[0].tooltipText, /Δ\/√s=0\.635 \(raw 6\.350\)/);
+
+  // Worker resolution prefers explicit last_step_delta_norm, then last_local_steps, then latest event local_steps, then round_target_steps, then defaultSyncSteps
+  const latestMap = new Map([[2, 25]]);
+  assert.deepEqual(
+    resolveWorkerStepDeltaNorm(
+      { worker_id: 1, last_delta_norm: 6.35, last_local_steps: 100, round_target_steps: 200 },
+      { latestLocalStepsByWorker: latestMap, defaultSyncSteps: 50 },
+    ),
+    { norm: 0.635, rawNorm: 6.35, localSteps: 100 },
+  );
+  assert.deepEqual(
+    resolveWorkerStepDeltaNorm(
+      { worker_id: 2, last_delta_norm: 3.0, round_target_steps: 100 },
+      { latestLocalStepsByWorker: latestMap, defaultSyncSteps: 100 },
+    ),
+    { norm: 0.6, rawNorm: 3.0, localSteps: 25 },
+  );
+  assert.deepEqual(
+    resolveWorkerStepDeltaNorm(
+      { worker_id: 9, last_delta_norm: 6.35, round_target_steps: 100 },
+      { latestLocalStepsByWorker: latestMap, defaultSyncSteps: 50 },
+    ),
+    { norm: 0.635, rawNorm: 6.35, localSteps: 100 },
+  );
+  assert.deepEqual(
+    resolveWorkerStepDeltaNorm(
+      { worker_id: 10, last_delta_norm: 6.35, last_step_delta_norm: 0.635, last_local_steps: 100 },
+      {},
+    ),
+    { norm: 0.635, rawNorm: 6.35, localSteps: 100 },
+  );
 });

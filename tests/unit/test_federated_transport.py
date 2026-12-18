@@ -1726,12 +1726,27 @@ def test_lease_expiry_sweeper_heartbeat_and_node_id_reclaim() -> None:
         assert server.workers[5].active is True
 
         # Roster snapshot is JSON-serializable and exposes rich telemetry
-        server.record_worker_sync_metrics(2, staleness=3, delta_norm=1.25, rejected=False)
+        server.record_worker_sync_metrics(2, staleness=3, delta_norm=6.35, local_steps=100, rejected=False)
         roster = server.roster_snapshot()
         assert json.loads(json.dumps(roster)) == roster
         by_id = {entry["worker_id"]: entry for entry in roster}
         assert by_id[2]["last_staleness"] == 3
+        assert by_id[2]["last_delta_norm"] == pytest.approx(6.35)
+        assert by_id[2]["last_local_steps"] == 100
+        assert by_id[2]["last_step_delta_norm"] == pytest.approx(0.635)
+
+        # Rejection without delta_norm must not overwrite last_local_steps or last_step_delta_norm
+        server.record_worker_sync_metrics(2, local_steps=50, delta_norm=None, rejected=True)
+        by_id = {entry["worker_id"]: entry for entry in server.roster_snapshot()}
+        assert by_id[2]["last_local_steps"] == 100
+        assert by_id[2]["last_step_delta_norm"] == pytest.approx(0.635)
+
+        # Updating delta_norm without local_steps/step_delta_norm clears stale step norm cleanly
+        server.record_worker_sync_metrics(2, staleness=3, delta_norm=1.25, rejected=False)
+        by_id = {entry["worker_id"]: entry for entry in server.roster_snapshot()}
         assert by_id[2]["last_delta_norm"] == 1.25
+        assert by_id[2]["last_local_steps"] is None
+        assert by_id[2]["last_step_delta_norm"] is None
 
         # Prune inactive history beyond 256 records
         now = time.time()

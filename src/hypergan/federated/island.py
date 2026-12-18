@@ -36,6 +36,7 @@ from .state import (
     _move_tensors_to_device,
     _skip_cpu_capture_guard_if_needed,
     _tensor_nbytes,
+    _to_cpu_clone,
     apply_reverse_merge_state as _apply_reverse_merge_state,
     apply_trainable_state as _apply_trainable_state,
     compute_frozen_digest,
@@ -595,6 +596,7 @@ def apply_replicated_broadcast_state(
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
     ema_update_decay: float | None = None,
+    engine_sync_role: str | None = "worker",
 ) -> None:
     """Apply ``loaded_state`` (optionally reverse-merged against ``snap_state``) on rank 0 and broadcast bit-identically across all island ranks."""
     import torch.distributed as dist
@@ -617,6 +619,7 @@ def apply_replicated_broadcast_state(
                     sync_step=sync_step,
                     sync_optimizer_mode=sync_optimizer_mode,
                     apply_ema=apply_ema,
+                    engine_sync_role=engine_sync_role,
                 )
             else:
                 _apply_trainable_state(
@@ -627,6 +630,7 @@ def apply_replicated_broadcast_state(
                     sync_optimizer_mode=sync_optimizer_mode,
                     apply_ema=apply_ema,
                     ema_update_decay=ema_update_decay,
+                    engine_sync_role=engine_sync_role,
                 )
 
     # Validate & apply on rank 0 inside a fenced phase BEFORE entering collectives so
@@ -687,6 +691,14 @@ def apply_replicated_broadcast_state(
                 packet[0].get("optimizers"),
                 packet[0].get("prior_regularizer"),
             )
+
+    if engine_sync_role is not None and callable(getattr(trainer, "apply_engine_sync_state", None)):
+        engine_box: list[Any] = [
+            loaded_state.engine_state if (rank == 0 and loaded_state is not None) else None
+        ]
+        dist.broadcast_object_list(engine_box, src=0)
+        if rank != 0 and engine_box[0] is not None:
+            trainer.apply_engine_sync_state(copy.deepcopy(engine_box[0]), role=str(engine_sync_role), weight=1.0)
 
     if rank != 0:
         thermal_coordinator = getattr(trainer, "thermal_coordinator", None)
@@ -868,6 +880,7 @@ class SingleDeviceIsland:
         sync_optimizer_mode: str = "merge",
         apply_ema: bool = False,
         ema_update_decay: float | None = None,
+        engine_sync_role: str | None = "worker",
     ) -> None:
         _apply_trainable_state(
             self.trainer,
@@ -877,6 +890,7 @@ class SingleDeviceIsland:
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
             ema_update_decay=ema_update_decay,
+            engine_sync_role=engine_sync_role,
         )
 
     def apply_reverse_merge(
@@ -888,6 +902,7 @@ class SingleDeviceIsland:
         sync_step: int | None = None,
         sync_optimizer_mode: str = "local",
         apply_ema: bool = True,
+        engine_sync_role: str | None = "worker",
     ) -> None:
         _apply_reverse_merge_state(
             self.trainer,
@@ -898,7 +913,30 @@ class SingleDeviceIsland:
             sync_step=sync_step,
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
+            engine_sync_role=engine_sync_role,
         )
+
+    def extract_engine_sync_state(self) -> dict[str, Any] | None:
+        hook = getattr(self.trainer, "extract_engine_sync_state", None)
+        if not callable(hook):
+            return None
+        state = hook()
+        if state is None:
+            return None
+        if not isinstance(state, dict):
+            raise ValueError("trainer.extract_engine_sync_state() must return a dict or None")
+        return _to_cpu_clone(state)
+
+    def apply_engine_sync_state(
+        self,
+        state: dict[str, Any],
+        *,
+        role: str = "master",
+        weight: float = 1.0,
+    ) -> None:
+        hook = getattr(self.trainer, "apply_engine_sync_state", None)
+        if callable(hook):
+            hook(copy.deepcopy(state), role=str(role), weight=float(weight))
 
     def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None:
         seed_trainer_streams(self.trainer, worker_id, rank=0, stream_epoch=stream_epoch)
@@ -1028,6 +1066,7 @@ class ReplicatedIsland:
         sync_optimizer_mode: str = "merge",
         apply_ema: bool = False,
         ema_update_decay: float | None = None,
+        engine_sync_role: str | None = "worker",
     ) -> None:
         if self._direct_trainer is not None:
             if sync_optimizer_mode == "local" or not apply_ema:
@@ -1043,6 +1082,7 @@ class ReplicatedIsland:
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
                 ema_update_decay=ema_update_decay,
+                engine_sync_role=engine_sync_role,
             )
             return
         assert self._execution is not None
@@ -1052,6 +1092,7 @@ class ReplicatedIsland:
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
             ema_update_decay=ema_update_decay,
+            engine_sync_role=engine_sync_role,
         )
 
     def apply_reverse_merge(
@@ -1063,6 +1104,7 @@ class ReplicatedIsland:
         sync_step: int | None = None,
         sync_optimizer_mode: str = "local",
         apply_ema: bool = True,
+        engine_sync_role: str | None = "worker",
     ) -> None:
         if self._direct_trainer is not None:
             if sync_optimizer_mode == "local" or not apply_ema or float(alpha) > 0.0:
@@ -1079,6 +1121,7 @@ class ReplicatedIsland:
                 sync_step=sync_step,
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
+                engine_sync_role=engine_sync_role,
             )
             return
         assert self._execution is not None
@@ -1091,6 +1134,47 @@ class ReplicatedIsland:
             sync_optimizer_mode=sync_optimizer_mode,
             apply_ema=apply_ema,
         )
+
+    def extract_engine_sync_state(self) -> dict[str, Any] | None:
+        if self._direct_trainer is not None:
+            sync_fn = getattr(self._direct_trainer, "synchronize_replicas", None)
+            if callable(sync_fn):
+                sync_fn()
+            hook = getattr(self._direct_trainer, "extract_engine_sync_state", None)
+            if not callable(hook):
+                return None
+            state = hook()
+            if state is None:
+                return None
+            if not isinstance(state, dict):
+                raise ValueError("trainer.extract_engine_sync_state() must return a dict or None")
+            return _to_cpu_clone(state)
+        assert self._execution is not None
+        return self._execution.fed_extract_engine_state()
+
+    def apply_engine_sync_state(
+        self,
+        state: dict[str, Any],
+        *,
+        role: str = "master",
+        weight: float = 1.0,
+    ) -> None:
+        if self._direct_trainer is not None:
+            import torch.distributed as dist
+
+            hook = getattr(self._direct_trainer, "apply_engine_sync_state", None)
+            if callable(hook):
+                if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                    rank = int(getattr(self._direct_trainer, "rank", dist.get_rank()))
+                    box: list[Any] = [state if rank == 0 else None]
+                    dist.broadcast_object_list(box, src=0)
+                    if box[0] is not None:
+                        hook(copy.deepcopy(box[0]), role=str(role), weight=float(weight))
+                else:
+                    hook(copy.deepcopy(state), role=str(role), weight=float(weight))
+            return
+        assert self._execution is not None
+        self._execution.fed_apply_engine_state(state, role=str(role), weight=float(weight))
 
     def seed_island(self, worker_id: int, *, stream_epoch: int = 0) -> None:
         if self._direct_trainer is not None:

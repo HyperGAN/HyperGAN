@@ -10,6 +10,14 @@ import math
 import re
 from pathlib import Path
 
+from .engine import (
+    ALLOWED_ENGINE_DEFAULT_SECTIONS,
+    get_engine,
+    is_default_engine_spec,
+    normalize_engine_table,
+    parse_defaults_spec,
+    resolve_engine,
+)
 from .particlegan_integration import (PARTICLEGAN_DEFAULT_FIELDS, parse_particlegan_defaults,
                                      particlegan_defaults, particlegan_recipe_fields)
 
@@ -301,13 +309,64 @@ def _recipe_part(config):
     """
     ignored = {"metrics", "format", "name_map", "samplers", "checkpoints", "run", "_source_path"}
     part = {k: v for k, v in config.items() if k not in ignored}
+    if is_default_engine_spec(part.get("engine")):
+        part.pop("engine", None)
     part["training"] = {k: v for k, v in part["training"].items() if k not in ("steps", "device")}
     return part
 
 
+def _apply_engine_defaults(result, payload, engine_name):
+    """Apply Torch-free section defaults returned by ``Engine.resolve_defaults``."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Engine {engine_name!r} resolve_defaults() must return a mapping")
+    unknown = sorted(set(payload) - ALLOWED_ENGINE_DEFAULT_SECTIONS)
+    if unknown:
+        raise ValueError(
+            f"Engine {engine_name!r} resolve_defaults() returned unsupported section(s): {', '.join(unknown)}"
+        )
+    if "recipe" in payload and payload["recipe"] is not None:
+        if not isinstance(payload["recipe"], Mapping):
+            raise ValueError(f"Engine {engine_name!r} resolve_defaults()['recipe'] must be a mapping")
+        result["recipe"] = deepcopy(dict(payload["recipe"]))
+        if result["recipe"]:
+            result["optimizer"]["implementation"] = "recipe"
+    for section in ("optimizer", "training", "gradient_penalty", "prior_regularizer", "adversarial"):
+        if section not in payload or payload[section] is None:
+            continue
+        section_val = payload[section]
+        if not isinstance(section_val, Mapping):
+            raise ValueError(f"Engine {engine_name!r} resolve_defaults()[{section!r}] must be a mapping")
+        extra = (
+            {"id", "real", "fake", "inputs", "critic_weight", "generator_weight"}
+            if section == "adversarial"
+            else set()
+        )
+        _keys(dict(section_val), set(result[section]) | extra, f"defaults.{section}")
+        result[section].update(deepcopy(dict(section_val)))
+    if "prior" in payload and payload["prior"] is not None:
+        prior_val = payload["prior"]
+        if not isinstance(prior_val, Mapping):
+            raise ValueError(f"Engine {engine_name!r} resolve_defaults()['prior'] must be a mapping")
+        prior_copy = deepcopy(dict(prior_val))
+        prior_args = prior_copy.pop("args", None)
+        if prior_args is not None:
+            if not isinstance(prior_args, Mapping):
+                raise ValueError(f"Engine {engine_name!r} resolve_defaults()['prior']['args'] must be a mapping")
+            result["prior"]["args"].update(dict(prior_args))
+        for k, v in prior_copy.items():
+            if k in ("kind", "initialization_device", "initialization_seed", "fixed_sigma"):
+                result["prior"][k] = v
+            else:
+                result["prior"]["args"][k] = v
+    default_engine_spec = None
+    if "engine" in payload and payload["engine"] is not None:
+        default_engine_spec = normalize_engine_table(payload["engine"], f"defaults.{engine_name}.engine")
+    return default_engine_spec
+
+
 def resolve_config(raw):
     """Resolve omitted defaults without importing or executing custom constructors."""
-    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "samplers", "format", "name_map", "checkpoints", "build", "run", "aggregation", "federated", "_source_path"}, "configuration")
+    _keys(raw, set(DEFAULT) | {"adversarial_terms", "defaults", "engine", "samplers", "format", "name_map", "checkpoints", "build", "run", "aggregation", "federated", "_source_path"}, "configuration")
     raw = dict(raw)
     if "adversarial" in raw:
         raw["adversarial"] = _drop_removed_fields(raw["adversarial"], "adversarial")
@@ -320,22 +379,34 @@ def resolve_config(raw):
                          "regularization; remove " + ", ".join(f"gradient_penalty.{key}" for key in removed))
     source = raw.pop("defaults", "hypergan")
     result = deepcopy(DEFAULT)
-    pg_enabled, pg_preset = parse_particlegan_defaults(source)
-    if pg_enabled:
-        fields = particlegan_recipe_fields() if pg_preset is None else particlegan_recipe_fields(pg_preset)
-        result["recipe"] = deepcopy(fields)
-        if result['recipe']:
-            result['optimizer']['implementation'] = 'recipe'
-        defaults = particlegan_defaults() if pg_preset is None else particlegan_defaults(pg_preset)
-        for (section, key), value in defaults.items():
-            result[section][key] = deepcopy(value)
-    elif source != "hypergan":
-        raise ValueError('defaults must be "hypergan", "particlegan", or "particlegan:<preset>"')
+    default_engine_spec = None
+    defaults_engine_name, defaults_preset = parse_defaults_spec(source)
+    if defaults_engine_name is not None:
+        try:
+            defaults_engine = get_engine(defaults_engine_name)
+        except ValueError as exc:
+            raise ValueError(
+                f'defaults must be "hypergan", "<engine>", or "<engine>:<preset>"; {exc}'
+            ) from None
+        defaults_payload = defaults_engine.resolve_defaults(defaults_preset)
+        default_engine_spec = _apply_engine_defaults(result, defaults_payload, defaults_engine_name)
     for key, value in raw.items():
         if key == "recipe":
             if not isinstance(value, dict):
                 raise ValueError("recipe must be a table of resolved ParticleGAN fields")
             result[key].update(deepcopy(value))
+        elif key == "engine":
+            user_engine = normalize_engine_table(value, "engine")
+            if default_engine_spec is not None:
+                same_engine = (
+                    ("name" in user_engine and user_engine.get("name") == default_engine_spec.get("name"))
+                    or ("factory" in user_engine and user_engine.get("factory") == default_engine_spec.get("factory"))
+                )
+                if same_engine:
+                    merged_args = deepcopy(default_engine_spec["args"])
+                    merged_args.update(user_engine["args"])
+                    user_engine["args"] = merged_args
+            result["engine"] = user_engine
         elif key == "components":
             # Explicit components replace the graph; no hidden old bindings survive.
             result[key] = deepcopy(value)
@@ -362,6 +433,8 @@ def resolve_config(raw):
             result[key].update(deepcopy(value))
         else:
             result[key] = deepcopy(value)
+    if "engine" not in result and default_engine_spec is not None:
+        result["engine"] = deepcopy(default_engine_spec)
     if result["schema_version"] != 1 or type(result["schema_version"]) is not int:
         raise ValueError("Only schema_version=1 is supported")
     if not isinstance(result["name"], str) or not result["name"]:
@@ -478,7 +551,6 @@ def resolve_config(raw):
     if len(set(objective_ids)) != len(objective_ids):
         raise ValueError('Objective IDs must be unique; give repeated objectives explicit IDs')
     _resolve_adversarial_terms(result)
-    validate_metrics(result)
     if result['recipe']:
         # Persist effective values: explicit [recipe] overrides apply when the
         # corresponding scalar section field was not explicitly set, while
@@ -594,6 +666,24 @@ def resolve_config(raw):
                    for column in comparison)):
         raise ValueError('sampling.comparison requires two to four labelled image bindings')
     _resolve_samplers(result)
+    if "engine" in result:
+        result["engine"] = normalize_engine_table(result["engine"], "engine")
+        active_engine = resolve_engine(result)
+        validated_args = active_engine.validate_engine_args(
+            deepcopy(result["engine"]["args"]),
+            deepcopy(result),
+        )
+        if not isinstance(validated_args, Mapping):
+            raise ValueError(f"Engine {active_engine.name!r} validate_engine_args() must return a mapping")
+        validated_args = deepcopy(dict(validated_args))
+        try:
+            json.dumps(validated_args, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Engine {active_engine.name!r} validate_engine_args() returned non-JSON-serializable args: {exc}"
+            ) from exc
+        result["engine"]["args"] = validated_args
+    validate_metrics(result)
     paths = [p for c in components.values() for p in c["inputs"].values()] + [p for t in result["objectives"] for p in t["inputs"].values()]
     adv_cfg = result.get("adversarial", {})
     for k in ("real", "fake"):
@@ -696,7 +786,15 @@ def resolve_config(raw):
     match = _recipe_part(result) == _recipe_part(DEFAULT)
     if not match:
         warnings.append("Custom resolved recipe: runnable combinations are unqualified until separately evaluated.")
-    if any(":" in s["factory"] for s in components.values()) or ":" in result["data"]["factory"] or any(":" in t["factory"] for t in result["objectives"]):
+    has_custom_engine_factory = (
+        isinstance(result.get("engine"), dict) and ":" in str(result["engine"].get("factory", ""))
+    )
+    if (
+        any(":" in s["factory"] for s in components.values())
+        or ":" in result["data"]["factory"]
+        or any(":" in t["factory"] for t in result["objectives"])
+        or has_custom_engine_factory
+    ):
         warnings.append("Custom constructors execute trusted Python code when training or sampling; configuration is not a sandbox.")
     result["qualification"] = {"status": "pending-runtime" if match else "unqualified", "recipe_match": match, "scope": "numerical-reference", "image_quality": False, "distributed": False, "resume": False}
     result["warnings"] = warnings
@@ -715,6 +813,9 @@ def _listed_values(config, keys, *, observation=False):
     terms = config.get("adversarial_terms")
     if terms:
         values["adversarial_terms"] = deepcopy(terms)
+    engine = config.get("engine")
+    if engine is not None and (observation or not is_default_engine_spec(engine)):
+        values["engine"] = deepcopy(engine)
     if observation:
         for key in ("samplers", "format", "name_map", "checkpoints", "build"):
             if config.get(key) is not None:
@@ -761,7 +862,7 @@ def resolve_inference_config(raw):
         result["sampling"].update(deepcopy(dict(raw_dict["sampling"])))
     if isinstance(raw_dict.get("training"), Mapping):
         result["training"].update(deepcopy(dict(raw_dict["training"])))
-    for opt_key in ("format", "description", "name_map"):
+    for opt_key in ("format", "description", "name_map", "engine"):
         if opt_key in raw_dict and raw_dict[opt_key] is not None:
             result[opt_key] = deepcopy(raw_dict[opt_key])
     if raw_dict.get("build") is not None:

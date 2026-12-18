@@ -24,7 +24,7 @@ from .checkpoints import capture_rng, restore_rng
 from .config import resolve_config
 from .distributed_checkpoints import (distributed_checkpoint_identity, distributed_runtime_info,
     prepare_distributed_checkpoint, restore_distributed_checkpoint)
-from .distributed_training import ReplicatedTrainer
+from .engine import resolve_engine
 from .training_flops import TrainingFlopEstimate
 from .training import _recovery_contract, source_info
 from .replicated_execution import MAX_SAMPLE_COUNT
@@ -83,9 +83,14 @@ def _maybe_record_model(state):
 
 
 def create_worker(rank, world_size, config, execution, context):
-    trainer = ReplicatedTrainer(resolve_config(config), world_size=world_size,
-                                    accumulation_steps=execution['accumulation_steps'],
-                                    execution=execution)
+    resolved = resolve_config(config)
+    engine = resolve_engine(resolved)
+    trainer = engine.create_replicated_trainer(
+        resolved,
+        world_size=world_size,
+        accumulation_steps=execution['accumulation_steps'],
+        execution=execution,
+    )
     if any(trainer.strategy_info.get(key) != value for key, value in execution.items()):
         raise ValueError('Actual replicated strategy differs from resolved execution profile')
     if execution.get('nodes', 1) > 1:
@@ -348,9 +353,10 @@ def handle_command(state, operation, payload):
         apply_ema = bool(payload.get('apply_ema', False))
         raw_ema_decay = payload.get('ema_update_decay')
         ema_update_decay = None if raw_ema_decay is None else float(raw_ema_decay)
+        engine_sync_role = payload.get('engine_sync_role', 'worker')
         trainer._agree(
             'federated apply args',
-            (sync_step, sync_optimizer_mode, apply_ema, ema_update_decay),
+            (sync_step, sync_optimizer_mode, apply_ema, ema_update_decay, engine_sync_role),
             force=True,
         )
 
@@ -381,6 +387,7 @@ def handle_command(state, operation, payload):
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
                 ema_update_decay=ema_update_decay,
+                engine_sync_role=engine_sync_role,
             )
             trainer.checkpoint_ready = True
             return _ready(state)
@@ -438,6 +445,60 @@ def handle_command(state, operation, payload):
                 sync_optimizer_mode=sync_optimizer_mode,
                 apply_ema=apply_ema,
             )
+            trainer.checkpoint_ready = True
+            return _ready(state)
+        except BaseException:
+            trainer._poisoned = True
+            trainer.checkpoint_ready = False
+            raise
+    if operation == 'fed-engine-extract':
+        from .federated.island import write_payload_file
+        from .federated.state import _to_cpu_clone
+
+        trainer.synchronize_replicas()
+
+        def extract_engine():
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            hook = getattr(trainer, 'extract_engine_sync_state', None)
+            if not callable(hook):
+                return {'has_state': False, 'path': None}
+            sync_state = hook()
+            if sync_state is None:
+                return {'has_state': False, 'path': None}
+            if not isinstance(sync_state, dict):
+                raise ValueError('trainer.extract_engine_sync_state() must return a dict or None')
+            dest = _validate_fed_attempt_path(context, payload['path'], must_exist=False)
+            write_payload_file(dest, _to_cpu_clone(sync_state))
+            return {'has_state': True, 'path': str(dest)}
+
+        extracted = trainer._phase('federated engine extract', extract_engine, force=True)
+        return {**_ready(state), **(extracted if extracted is not None else {})}
+    if operation == 'fed-engine-apply':
+        import torch.distributed as dist
+        from .federated.island import read_payload_file
+
+        role = str(payload.get('role', 'master'))
+        weight = float(payload.get('weight', 1.0))
+        trainer._agree('federated engine apply args', (role, weight), force=True)
+
+        def load_engine_rank0():
+            if state.get('follower') or state['rank'] != 0:
+                return None
+            src = _validate_fed_attempt_path(context, payload['path'], must_exist=True)
+            loaded = read_payload_file(src)
+            if not isinstance(loaded, dict):
+                raise ValueError('Federated engine sync payload must be a dict')
+            return loaded
+
+        trainer.checkpoint_ready = False
+        try:
+            engine_box = [trainer._phase('federated engine apply load', load_engine_rank0, force=True)]
+            dist.broadcast_object_list(engine_box, src=0)
+            hook = getattr(trainer, 'apply_engine_sync_state', None)
+            if callable(hook) and engine_box[0] is not None:
+                hook(copy.deepcopy(engine_box[0]), role=role, weight=weight)
+            trainer._synchronize(force=True)
             trainer.checkpoint_ready = True
             return _ready(state)
         except BaseException:

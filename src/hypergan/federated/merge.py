@@ -182,7 +182,7 @@ def validate_payload_finite(
     else:
         return False, f"unsupported payload type {type(payload).__name__}"
 
-    for attr in ("buffers", "ema_params", "optimizers", "prior_regularizer"):
+    for attr in ("buffers", "ema_params", "optimizers", "prior_regularizer", "engine_state"):
         ok, msg = _check_nested_finite(getattr(payload, attr, None), attr)
         if not ok:
             return False, msg
@@ -1207,6 +1207,7 @@ class DeltaSGDMergeRule(FederatedMergeRule):
             prior_regularizer=new_pr,
             prior_touched_rows=touched_map if touched_map else None,
             stats=copy.deepcopy(master_state.stats),
+            engine_state=None if master_state.engine_state is None else _to_cpu_clone(master_state.engine_state),
         )
         return MergeOutcome(
             accepted=True,
@@ -1407,6 +1408,7 @@ class DelayedNesterovMergeRule(FederatedMergeRule):
             prior_regularizer=new_pr,
             prior_touched_rows=touched_map if touched_map else None,
             stats=copy.deepcopy(master_state.stats),
+            engine_state=None if master_state.engine_state is None else _to_cpu_clone(master_state.engine_state),
         )
         return MergeOutcome(
             accepted=True,
@@ -1593,6 +1595,7 @@ class WeightAverageMergeRule(FederatedMergeRule):
             prior_regularizer=new_pr,
             prior_touched_rows=touched_map if touched_map else None,
             stats=copy.deepcopy(master_state.stats),
+            engine_state=None if master_state.engine_state is None else _to_cpu_clone(master_state.engine_state),
         )
         return MergeOutcome(
             accepted=True,
@@ -2244,6 +2247,7 @@ class QuorumDiLoCoMergeRule(FederatedMergeRule):
             prior_regularizer=new_pr,
             prior_touched_rows=union_touched_map if union_touched_map else None,
             stats=copy.deepcopy(master_state.stats),
+            engine_state=None if master_state.engine_state is None else _to_cpu_clone(master_state.engine_state),
         )
         return MergeOutcome(
             accepted=True,

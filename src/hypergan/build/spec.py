@@ -87,6 +87,7 @@ _INFERENCE_TOP_LEVEL_KEYS = (
     "components",
     "sampling",
     "recipe",
+    "engine",
     "name_map",
     "build",
 )

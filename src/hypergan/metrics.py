@@ -182,6 +182,10 @@ def _available(config):
     if config.get('federated'):
         for name, (label, unit) in FEDERATED_METRICS.items():
             specs[name] = (name, label, unit)
+    from .engine import engine_metric_definitions
+    for name, meta in engine_metric_definitions(config).items():
+        if name not in specs:
+            specs[name] = (meta['source'], meta['label'], meta['unit'])
     return specs
 
 
@@ -397,11 +401,13 @@ def manual_evaluation_reminder(config, run='RUN', config_path='CONFIG'):
 
 def metric_catalog(config):
     from .config import fingerprint
+    from .engine import engine_metric_definitions
     spec = config['metrics']
     metrics = {}
     adv_terms = adversarial_terms_spec(config)
     adv_by_id = {term['id']: term for term in adv_terms}
     primary_term = adv_terms[0]
+    engine_defs = engine_metric_definitions(config)
     for name, (source, label, unit) in _available(config).items():
         enabled = spec['overrides'].get(name, {}).get('enabled', spec['preset'] == 'standard')
         if not enabled or name in spec['disable']:
@@ -412,6 +418,13 @@ def metric_catalog(config):
                       'owner': 'discriminator' if name.startswith(('loss/d_', 'loss/gradient', 'loss/critics/', 'critic/', 'optimizer/d_guard_ratio', 'grad_norm/critic')) else
                                'generator' if name.startswith(('loss/g_', 'loss/prior', 'loss/objectives/', 'grad_norm/generator', 'grad_norm/prior', 'prior/particle_rms')) else 'run',
                       'view': {'panel': 'Loss' if name.startswith('loss/') else 'Diagnostics' if name.startswith(('critic/', 'grad_norm/')) else 'Federated' if name.startswith('federated/') else 'Progress'}}
+        if name in engine_defs:
+            edef = engine_defs[name]
+            definition['direction'] = edef['direction']
+            definition['owner'] = edef['owner']
+            definition['view'] = {'panel': edef['panel']}
+            if edef['description']:
+                definition['description'] = edef['description']
         if name == 'loss/total':
             definition['formula'] = 'loss/d_total + loss/g_total'
             definition['description'] = 'Diagnostic sum; not a joint optimization objective or quality score.'
@@ -679,13 +692,23 @@ def validate_update_scalars(row, objective_count):
         if name in row and (type(row[name]) not in (int, float) or not math.isfinite(row[name])):
             raise ValueError(f'Invalid finite global metric: {name}')
     for name, value in row.items():
-        if isinstance(name, str) and name.startswith(('loss/critics/', 'critic/', 'federated/')):
+        if isinstance(name, str) and '/' in name:
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError(f'Invalid finite global metric: {name}')
     objectives = row.get('objectives')
     if (type(objectives) is not list or len(objectives) != objective_count
             or any(type(value) not in (int, float) or not math.isfinite(value) for value in objectives)):
         raise ValueError('Invalid global objective metrics')
+
+
+def validate_trainer_update_scalars(trainer, engine, row, objective_count):
+    """Validate completed update scalars, honoring optional engine/trainer overrides."""
+    for owner in (trainer, engine):
+        validator = getattr(owner, 'validate_update_scalars', None) if owner is not None else None
+        if callable(validator):
+            validator(row, objective_count)
+            return
+    validate_update_scalars(row, objective_count)
 
 
 def compare(runs, metric="fid50k_train", at_steps=None):

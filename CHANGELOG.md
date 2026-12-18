@@ -4,6 +4,10 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Fix federated Swarm Observatory delta-norm unit mismatch against rolling MAD guard thresholds (`src/hypergan/federated/{guard,transport,master,embedded}.py`, `src/hypergan/{web_service,web_schema}.py`, `frontend/src/swarm.js`, `src/hypergan/web_assets/app.js`, `frontend/presets.test.mjs`, `tests/web/test_federated_observatory.py`, `tests/browser/test_federated_swarm_ui.py`, `tests/unit/test_federated_{transport,swarm_resilience}.py`).**
+  - Added `step_normalized_delta_norm(delta_norm, local_steps)` (`delta_norm / sqrt(max(1, local_steps))`) matching `SwarmSubmissionGuard`'s per-`sqrt(step)` units, and emitted backward-compatible additive `step_delta_norm`, `last_local_steps`, and `last_step_delta_norm` fields on sync events, worker roster snapshots, and `ObservationService.federated_snapshot()` (enriching historical `federated.json` runs on disk while preserving raw `delta_norm` / `last_delta_norm`).
+  - Updated the Swarm Observatory scatter plot, tooltips, chart markers, KPI subtitle, recent events table, and worker roster threshold highlighting (`swarm-norm-warn` / `swarm-norm-danger`) to plot and compare step-normalized `Δ / √step` norms apples-to-apples against `guard.median_norm`, `guard.soft_threshold`, and `guard.reject_threshold` while still showing the raw norm alongside `local_steps`.
+
 
 ## 2.7.0 — 2026-12-17
 

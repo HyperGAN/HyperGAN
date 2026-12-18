@@ -18,6 +18,69 @@ const fmtNorm = (value) => {
   if (value >= 1) return value.toFixed(3);
   return Number(value.toPrecision(3)).toString();
 };
+
+export function stepNormalizeDeltaNorm(deltaNorm, localSteps) {
+  if (!finite(deltaNorm) || deltaNorm < 0) return null;
+  const steps = finite(localSteps) && localSteps >= 1 ? Math.trunc(localSteps) : 1;
+  return deltaNorm / Math.sqrt(Math.max(1, steps));
+}
+
+export function resolveEventStepDeltaNorm(ev) {
+  if (!ev || typeof ev !== "object") return null;
+  if (finite(ev.step_delta_norm) && ev.step_delta_norm >= 0) return ev.step_delta_norm;
+  return stepNormalizeDeltaNorm(ev.delta_norm, ev.local_steps);
+}
+
+function collectLatestSyncSteps(events = []) {
+  const byWorker = new Map();
+  let latest = null;
+  for (const ev of Array.isArray(events) ? events : []) {
+    if (!ev || typeof ev !== "object") continue;
+    if (ev.kind !== "sync_merged" && ev.kind !== "sync_rejected") continue;
+    const hasNorm =
+      (finite(ev.step_delta_norm) && ev.step_delta_norm >= 0) ||
+      (finite(ev.delta_norm) && ev.delta_norm >= 0);
+    if (!hasNorm || !finite(ev.local_steps) || ev.local_steps < 1) continue;
+    const steps = Math.trunc(ev.local_steps);
+    latest = steps;
+    if (ev.worker_id !== undefined && ev.worker_id !== null) {
+      byWorker.set(ev.worker_id, steps);
+    }
+  }
+  return { byWorker, latest };
+}
+
+export function resolveWorkerStepDeltaNorm(
+  worker,
+  { latestLocalStepsByWorker = null, defaultSyncSteps = null } = {},
+) {
+  if (!worker || typeof worker !== "object") {
+    return { norm: null, rawNorm: null, localSteps: null };
+  }
+  const rawNorm = finite(worker.last_delta_norm) && worker.last_delta_norm >= 0 ? worker.last_delta_norm : null;
+  const fromWorker =
+    finite(worker.last_local_steps) && worker.last_local_steps >= 1 ? Math.trunc(worker.last_local_steps) : null;
+  const fromEvents =
+    latestLocalStepsByWorker && worker.worker_id !== undefined && worker.worker_id !== null
+      ? (latestLocalStepsByWorker.get(worker.worker_id) ?? null)
+      : null;
+  const fromRound =
+    finite(worker.round_target_steps) && worker.round_target_steps >= 1 ? Math.trunc(worker.round_target_steps) : null;
+  const fromDefault = finite(defaultSyncSteps) && defaultSyncSteps >= 1 ? Math.trunc(defaultSyncSteps) : null;
+  const localSteps = fromWorker ?? fromEvents ?? fromRound ?? fromDefault;
+
+  if (finite(worker.last_step_delta_norm) && worker.last_step_delta_norm >= 0) {
+    return { norm: worker.last_step_delta_norm, rawNorm, localSteps };
+  }
+  if (rawNorm === null) {
+    return { norm: null, rawNorm: null, localSteps };
+  }
+  return {
+    norm: stepNormalizeDeltaNorm(rawNorm, localSteps),
+    rawNorm,
+    localSteps,
+  };
+}
 const fmtBytes = (bytes) => {
   if (!finite(bytes) || bytes < 0) return "—";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -122,12 +185,18 @@ export function buildSwarmMarkLines(
 
     const who = brief(ev.worker_label || formatWorkerId(ev.worker_id) || "", 24);
     const shortName = who ? `${style.label} · ${who}` : style.label;
+    const stepNorm = resolveEventStepDeltaNorm(ev);
+    const normBit = finite(stepNorm)
+      ? finite(ev.local_steps) && ev.local_steps > 1 && finite(ev.delta_norm)
+        ? `Δ/√s=${fmtNorm(stepNorm)} (raw ${fmtNorm(ev.delta_norm)})`
+        : `Δ=${fmtNorm(stepNorm)}`
+      : null;
     const detailBits = [
       `Step ${fmtInt(step)}`,
       kind.replace(/_/g, " "),
       who || null,
       ev.gpu_name ? cleanGpu(ev.gpu_name) : null,
-      finite(ev.delta_norm) ? `Δ=${fmtNorm(ev.delta_norm)}` : null,
+      normBit,
       finite(ev.staleness) ? `τ=${ev.staleness}` : null,
       ev.reason ? brief(ev.reason, 48) : null,
     ].filter(Boolean);
@@ -170,15 +239,17 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
 
   for (const ev of Array.isArray(events) ? events : []) {
     if (!ev || typeof ev !== "object") continue;
-    if (!finite(ev.step) || !finite(ev.delta_norm) || ev.delta_norm < 0) continue;
     if (ev.kind !== "sync_merged" && ev.kind !== "sync_rejected") continue;
-    maxY = Math.max(maxY, ev.delta_norm);
+    const stepNorm = resolveEventStepDeltaNorm(ev);
+    if (!finite(ev.step) || !finite(stepNorm) || stepNorm < 0) continue;
+    maxY = Math.max(maxY, stepNorm);
     const label = brief(
       ev.worker_label || workerLabels.get(ev.worker_id) || formatWorkerId(ev.worker_id) || "worker",
       28,
     );
     const point = {
-      value: [ev.step, ev.delta_norm],
+      value: [ev.step, stepNorm],
+      rawDeltaNorm: finite(ev.delta_norm) && ev.delta_norm >= 0 ? ev.delta_norm : null,
       worker: label,
       kind: ev.kind,
       staleness: ev.staleness,
@@ -319,8 +390,11 @@ export function buildDeltaScatterOption(events = [], guard = {}, workers = []) {
         if (!d || !Array.isArray(d.value)) return p?.name || "";
         const lines = [
           `${d.worker} · Step ${fmtInt(d.value[0])}`,
-          `Δ-norm: ${fmtNorm(d.value[1])}${d.kind === "sync_rejected" ? " (REJECTED)" : ""}`,
+          `Δ-norm (/√step): ${fmtNorm(d.value[1])}${d.kind === "sync_rejected" ? " (REJECTED)" : ""}`,
         ];
+        if (finite(d.rawDeltaNorm) && finite(d.localSteps) && d.localSteps > 1) {
+          lines.push(`Raw Δ-norm (${fmtInt(d.localSteps)} steps): ${fmtNorm(d.rawDeltaNorm)}`);
+        }
         if (finite(d.staleness)) lines.push(`Staleness τ: ${d.staleness}`);
         if (finite(d.localSteps)) lines.push(`Local steps: ${fmtInt(d.localSteps)}`);
         if (finite(d.rttMs)) lines.push(`RTT: ${d.rttMs.toFixed(1)} ms`);
@@ -608,10 +682,14 @@ export function swarmPanel() {
     // Chart 1: Per-Worker Delta-Norm & Guard Scatter
     const deltaCard = node("article", undefined, "chart-card swarm-chart-card");
     const deltaHead = node("div", undefined, "chart-heading");
-    deltaHead.append(node("h3", "Per-worker Δ-norm & guard thresholds"));
+    deltaHead.append(node("h3", "Per-worker Δ-norm (/ √steps) & guard thresholds"));
     const deltaGuardMeta = node("span", "", "swarm-chart-meta");
     deltaHead.append(deltaGuardMeta);
-    const deltaDesc = node("p", "Latest sync L2 norms by master step · red × marks rejected outliers", "chart-description");
+    const deltaDesc = node(
+      "p",
+      "Step-normalized sync L2 norms (Δ / √steps) by master step · red × marks rejected outliers",
+      "chart-description",
+    );
     const deltaCanvas = node("div", undefined, "chart-canvas swarm-chart-canvas");
     deltaCanvas.setAttribute("role", "img");
     deltaCanvas.setAttribute("aria-label", "Per-worker delta norm scatter chart with guard thresholds");
@@ -643,7 +721,7 @@ export function swarmPanel() {
     const eventsTable = node("table");
     const evHead = node("thead");
     const evHeadRow = node("tr");
-    for (const col of ["Step", "Event", "Worker", "τ", "Δ-norm", "RTT", "Detail"]) {
+    for (const col of ["Step", "Event", "Worker", "τ", "Δ / √step", "RTT", "Detail"]) {
       const th = node("th", col);
       th.scope = "col";
       evHeadRow.append(th);
@@ -790,9 +868,14 @@ export function swarmPanel() {
 
     const syncs = finite(s.syncs) ? s.syncs : 0;
     const rejected = finite(s.rejected) ? s.rejected : 0;
+    const { latest: latestSyncSteps } = collectLatestSyncSteps(allEvents);
+    const summaryStepNorm =
+      finite(s.last_step_delta_norm) && s.last_step_delta_norm >= 0
+        ? s.last_step_delta_norm
+        : stepNormalizeDeltaNorm(s.last_delta_norm, latestSyncSteps ?? s.sync_every_steps);
     const syncSub = [
       finite(s.last_staleness) ? `Last τ=${s.last_staleness}` : null,
-      finite(s.last_delta_norm) ? `Δ=${fmtNorm(s.last_delta_norm)}` : null,
+      finite(summaryStepNorm) ? `Δ/√s=${fmtNorm(summaryStepNorm)}` : null,
       finite(s.mean_worker_rtt_ms) ? `RTT ${s.mean_worker_rtt_ms.toFixed(0)}ms` : null,
       finite(s.mean_worker_gpu_util_pct) ? `GPU ${s.mean_worker_gpu_util_pct.toFixed(0)}%` : null,
       finite(s.mean_sync_stall_ms) ? `stall ${s.mean_sync_stall_ms.toFixed(0)}ms` : null,
@@ -903,6 +986,8 @@ export function swarmPanel() {
     }
 
     const guard = snapshot.guard || {};
+    const { byWorker: latestLocalStepsByWorker } = collectLatestSyncSteps(allEvents);
+    const defaultSyncSteps = snapshot.summary?.sync_every_steps ?? null;
     const scroll = node("div", undefined, "table-scroll swarm-roster-scroll");
     scroll.tabIndex = 0;
     const table = node("table", undefined, "swarm-roster-table");
@@ -916,12 +1001,15 @@ export function swarmPanel() {
       "Heartbeat & lease",
       "RTT",
       "Staleness τ",
-      "Last Δ-norm",
+      "Last Δ / √step",
       "Syncs (ok / rej)",
       "Wire (↑ / ↓)",
     ]) {
       const th = node("th", col);
       th.scope = "col";
+      if (col === "Last Δ / √step") {
+        th.title = "Step-normalized delta L2 norm (Δ / √local_steps), matching rolling MAD guard thresholds";
+      }
       headRow.append(th);
     }
     thead.append(headRow);
@@ -1056,17 +1144,24 @@ export function swarmPanel() {
       }
       tr.append(tdStale);
 
-      // 8. Last Δ-norm
+      // 8. Last Δ / √step (step-normalized to match rolling MAD guard thresholds)
       const tdNorm = node("td");
-      const normSpan = node("span", fmtNorm(w.last_delta_norm));
-      if (finite(w.last_delta_norm)) {
-        if (finite(guard.reject_threshold) && w.last_delta_norm >= guard.reject_threshold) {
+      const { norm: stepNorm, rawNorm, localSteps: normSteps } = resolveWorkerStepDeltaNorm(w, {
+        latestLocalStepsByWorker,
+        defaultSyncSteps,
+      });
+      const normSpan = node("span", fmtNorm(stepNorm));
+      if (finite(stepNorm)) {
+        if (finite(guard.reject_threshold) && stepNorm >= guard.reject_threshold) {
           normSpan.className = "swarm-norm-danger";
-        } else if (finite(guard.soft_threshold) && w.last_delta_norm >= guard.soft_threshold) {
+        } else if (finite(guard.soft_threshold) && stepNorm >= guard.soft_threshold) {
           normSpan.className = "swarm-norm-warn";
         }
       }
       tdNorm.append(normSpan);
+      if (finite(rawNorm) && finite(normSteps) && normSteps > 1) {
+        tdNorm.append(node("small", `raw ${fmtNorm(rawNorm)}`, "swarm-cell-sub"));
+      }
       tr.append(tdNorm);
 
       // 9. Syncs (ok / rej)
@@ -1111,7 +1206,7 @@ export function swarmPanel() {
     refs.deltaGuardMeta.textContent = guardBits.join(" · ");
 
     const deltaEvents = allEvents.filter(
-      (ev) => (ev.kind === "sync_merged" || ev.kind === "sync_rejected") && finite(ev.delta_norm) && finite(ev.step),
+      (ev) => (ev.kind === "sync_merged" || ev.kind === "sync_rejected") && finite(resolveEventStepDeltaNorm(ev)) && finite(ev.step),
     );
     const hasGuardLines = finite(guard.median_norm) || finite(guard.reject_threshold);
     if (deltaEvents.length || hasGuardLines) {
@@ -1153,7 +1248,13 @@ export function swarmPanel() {
       tr.append(tdKind);
       tr.append(node("td", brief(ev.worker_label || formatWorkerId(ev.worker_id) || "—", 28)));
       tr.append(node("td", finite(ev.staleness) ? String(ev.staleness) : "—"));
-      tr.append(node("td", finite(ev.delta_norm) ? fmtNorm(ev.delta_norm) : "—"));
+      const tdEvNorm = node("td");
+      const evStepNorm = resolveEventStepDeltaNorm(ev);
+      tdEvNorm.append(node("span", finite(evStepNorm) ? fmtNorm(evStepNorm) : "—"));
+      if (finite(ev.delta_norm) && finite(ev.local_steps) && ev.local_steps > 1) {
+        tdEvNorm.append(node("small", `raw ${fmtNorm(ev.delta_norm)}`, "swarm-cell-sub"));
+      }
+      tr.append(tdEvNorm);
       tr.append(node("td", finite(ev.rtt_ms) ? `${ev.rtt_ms.toFixed(1)} ms` : "—"));
       const detail = [
         ev.reason ? brief(ev.reason, 56) : null,

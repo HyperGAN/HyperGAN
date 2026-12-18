@@ -35,7 +35,7 @@ from .config import (
     FederatedConfig,
     resolve_federated_config,
 )
-from .guard import SwarmSubmissionGuard
+from .guard import SwarmSubmissionGuard, step_normalized_delta_norm
 from .island import ReplicatedIsland, SingleDeviceIsland
 from .merge import (
     FederatedMergeRule,
@@ -174,6 +174,7 @@ class FederatedMasterExecution:
         self._syncs_rejected: int = 0
         self._last_staleness: float = 0.0
         self._last_delta_norm: float = 0.0
+        self._last_step_delta_norm: float | None = None
         self._next_worker_id: int = 1
         self._phase: str = "warmup"
         self._cooldown_remaining: int = 0
@@ -406,6 +407,7 @@ class FederatedMasterExecution:
         staleness: float | int | None = None,
         local_steps: int | None = None,
         delta_norm: float | None = None,
+        step_delta_norm: float | None = None,
         effective_scale: float | None = None,
         rtt_ms: float | None = None,
         reason: str | None = None,
@@ -414,6 +416,9 @@ class FederatedMasterExecution:
         step_val = int(self._current_step() if master_step is None else master_step)
         eff_steps = int(step_val + self._federated_merged_steps)
         event_ts = float(time.time() if ts is None else ts)
+        resolved_step_norm = step_delta_norm
+        if resolved_step_norm is None and delta_norm is not None and local_steps is not None and int(local_steps) > 0:
+            resolved_step_norm = step_normalized_delta_norm(delta_norm, local_steps)
         recent_entry = {
             "ts": event_ts,
             "step": step_val,
@@ -427,6 +432,7 @@ class FederatedMasterExecution:
             "staleness": staleness,
             "local_steps": local_steps,
             "delta_norm": delta_norm,
+            "step_delta_norm": resolved_step_norm,
             "rtt_ms": rtt_ms,
             "reason": reason,
         }
@@ -442,6 +448,7 @@ class FederatedMasterExecution:
             "staleness": staleness,
             "local_steps": local_steps,
             "delta_norm": delta_norm,
+            "step_delta_norm": resolved_step_norm,
             "effective_scale": effective_scale,
             "rtt_ms": rtt_ms,
             "reason": reason,
@@ -613,6 +620,8 @@ class FederatedMasterExecution:
                     "last_staleness": int(rec.get("last_staleness") or 0),
                     "mean_staleness": float(rec.get("mean_staleness") or 0.0),
                     "last_delta_norm": rec.get("last_delta_norm"),
+                    "last_local_steps": rec.get("last_local_steps"),
+                    "last_step_delta_norm": rec.get("last_step_delta_norm"),
                     "syncs_accepted": max(0, sync_count - syncs_rejected),
                     "syncs_rejected": syncs_rejected,
                     "consecutive_rejections": int(rec.get("consecutive_rejections") or 0),
@@ -735,9 +744,12 @@ class FederatedMasterExecution:
         self._syncs_rejected += 1
         clean_reason = reason[len("rejected:") :] if reason.startswith("rejected:") else reason
         strike = self._guard.record_rejection(pending.worker_id, clean_reason)
+        step_norm = step_normalized_delta_norm(delta_norm, pending.local_steps)
         self._coordinator.record_worker_sync_metrics(
             pending.worker_id,
             delta_norm=delta_norm,
+            local_steps=pending.local_steps,
+            step_delta_norm=step_norm,
             rejected=True,
         )
         worker_rec = self._coordinator.workers.get(pending.worker_id)
@@ -751,6 +763,7 @@ class FederatedMasterExecution:
             gpu_count=worker_rec.gpu_count if worker_rec is not None else None,
             local_steps=pending.local_steps,
             delta_norm=delta_norm,
+            step_delta_norm=step_norm,
             rtt_ms=worker_rec.rtt_ms_ema if worker_rec is not None else None,
             reason=clean_reason,
         )
@@ -1005,6 +1018,7 @@ class FederatedMasterExecution:
 
         workers_map = self._coordinator.workers
         merged_pos = 0
+        accepted_step_norms: list[float] = []
         for idx, pending in enumerate(batch):
             norm_pair = batch_norms.get(id(pending)) if batch_norms is not None else None
             if norm_pair is not None:
@@ -1012,6 +1026,7 @@ class FederatedMasterExecution:
             else:
                 c_norms = dict(outcome.component_delta_norms)
                 p_delta_norm = float(outcome.delta_norm)
+            p_step_delta_norm = step_normalized_delta_norm(p_delta_norm, pending.local_steps)
             w_rec = workers_map.get(pending.worker_id)
             if idx in cosine_rej_set:
                 tau_cos = max(0, (self._master_version - 1) - int(pending.base_version))
@@ -1028,6 +1043,8 @@ class FederatedMasterExecution:
                     pending.worker_id,
                     staleness=tau_cos,
                     delta_norm=p_delta_norm,
+                    local_steps=pending.local_steps,
+                    step_delta_norm=p_step_delta_norm,
                     rejected=True,
                     count_strike=is_strike,
                 )
@@ -1041,6 +1058,7 @@ class FederatedMasterExecution:
                     staleness=tau_cos,
                     local_steps=pending.local_steps,
                     delta_norm=p_delta_norm,
+                    step_delta_norm=p_step_delta_norm,
                     effective_scale=0.0,
                     rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
                     reason="cosine_outlier",
@@ -1077,6 +1095,8 @@ class FederatedMasterExecution:
                     pending.worker_id,
                     staleness=tau_trimmed,
                     delta_norm=p_delta_norm,
+                    local_steps=pending.local_steps,
+                    step_delta_norm=p_step_delta_norm,
                     rejected=True,
                     count_strike=False,
                 )
@@ -1090,6 +1110,7 @@ class FederatedMasterExecution:
                     staleness=tau_trimmed,
                     local_steps=pending.local_steps,
                     delta_norm=p_delta_norm,
+                    step_delta_norm=p_step_delta_norm,
                     effective_scale=0.0,
                     rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
                     reason="trimmed_mean",
@@ -1107,6 +1128,8 @@ class FederatedMasterExecution:
 
             self._guard.record_accepted(c_norms, pending.local_steps, worker_id=pending.worker_id)
             self._record_accepted_sync_arrival(pending.enqueued_at)
+            if p_step_delta_norm is not None:
+                accepted_step_norms.append(p_step_delta_norm)
             tau_i = (
                 int(outcome.staleness_values[merged_pos])
                 if merged_pos < len(outcome.staleness_values)
@@ -1117,6 +1140,8 @@ class FederatedMasterExecution:
                 pending.worker_id,
                 staleness=tau_i,
                 delta_norm=p_delta_norm,
+                local_steps=pending.local_steps,
+                step_delta_norm=p_step_delta_norm,
                 rejected=False,
             )
             self._record_swarm_event(
@@ -1129,6 +1154,7 @@ class FederatedMasterExecution:
                 staleness=tau_i,
                 local_steps=pending.local_steps,
                 delta_norm=p_delta_norm,
+                step_delta_norm=p_step_delta_norm,
                 effective_scale=float(outcome.effective_scale),
                 rtt_ms=w_rec.rtt_ms_ema if w_rec is not None else None,
                 reason="soft_clipped" if outcome.soft_clipped else None,
@@ -1146,6 +1172,8 @@ class FederatedMasterExecution:
                 reply_delta_payload=reply_delta_wire,
                 delta_base_version=(bv if reply_delta_wire is not None else None),
             )
+        if accepted_step_norms:
+            self._last_step_delta_norm = float(sum(accepted_step_norms) / len(accepted_step_norms))
         return outcome.new_state, snapshot_wire
 
     def _drain_and_merge(self, master_step: int) -> None:
@@ -1567,6 +1595,15 @@ class FederatedMasterExecution:
             self._syncs_rejected = max(0, int(raw.get("syncs_rejected", 0)))
             self._last_staleness = float(raw.get("last_staleness", 0.0))
             self._last_delta_norm = float(raw.get("last_delta_norm", 0.0))
+            raw_step_norm = raw.get("last_step_delta_norm")
+            self._last_step_delta_norm = (
+                float(raw_step_norm)
+                if isinstance(raw_step_norm, (int, float))
+                and not isinstance(raw_step_norm, bool)
+                and math.isfinite(float(raw_step_norm))
+                and float(raw_step_norm) >= 0.0
+                else None
+            )
             self._next_worker_id = max(1, int(raw.get("next_worker_id", 1)))
             saved_phase = str(raw.get("phase", "warmup"))
             if saved_phase in ("warmup", "active", "cooldown", "stopped"):
@@ -1758,6 +1795,7 @@ class FederatedMasterExecution:
             "syncs_rejected": int(self._syncs_rejected),
             "last_staleness": float(self._last_staleness),
             "last_delta_norm": float(self._last_delta_norm),
+            "last_step_delta_norm": self._last_step_delta_norm,
             "next_worker_id": next_wid,
             "phase": self._phase,
             "cooldown_remaining": int(self._cooldown_remaining),
@@ -1818,6 +1856,7 @@ class FederatedMasterExecution:
             "speedup_ratio": float(speedup_ratio),
             "last_staleness": float(self._last_staleness),
             "last_delta_norm": float(self._last_delta_norm),
+            "last_step_delta_norm": self._last_step_delta_norm,
             "mean_worker_rtt_ms": float(mean_rtt_ms),
             "mean_worker_gpu_util_pct": mean_gpu_util_pct,
             "mean_sync_stall_ms": mean_sync_stall_ms,

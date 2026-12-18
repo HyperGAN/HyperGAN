@@ -777,4 +777,111 @@ def test_multi_run_dashboard_and_openapi_federated_contract(tmp_path, monkeypatc
     }
     assert "federated" in schema["components"]["schemas"]["Run"]["properties"]
     assert "FederatedSnapshot" in schema["components"]["schemas"]
+    assert "last_step_delta_norm" in schema["components"]["schemas"]["FederatedSummary"]["properties"]
+    assert "last_step_delta_norm" in schema["components"]["schemas"]["FederatedWorker"]["properties"]
+    assert "last_local_steps" in schema["components"]["schemas"]["FederatedWorker"]["properties"]
     assert "federated" in schema["paths"]["/api/v1/runs/{run_id}/stream"]["get"]["x-sse-events"]
+
+
+def test_federated_snapshot_normalizes_historical_and_heterogeneous_delta_norms(tmp_path):
+    """Historical v2 federated.json lacking step_delta_norm/last_step_delta_norm enriches accurately."""
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "glacial_legacy"
+    run_dir.mkdir(parents=True)
+    rev = _write_minimal_catalog(run_dir, federated=True)
+
+    now = time.time()
+    legacy_summary = _sample_federated_summary(last_delta_norm=6.35, sync_every_steps=100)
+    legacy_doc = _sample_v2_federated_doc(
+        now=now,
+        summary=legacy_summary,
+        workers=[
+            {
+                "worker_id": 1,
+                "label": "gpu-100",
+                "state": "training",
+                "round_target_steps": 100,
+                "last_seen_at": now - 1.0,
+                "lease_seconds": 30.0,
+                "last_delta_norm": 6.35,
+                "syncs_accepted": 481,
+                "syncs_rejected": 0,
+                "consecutive_rejections": 0,
+                "total_local_steps": 48100,
+                "bytes_in": 1024,
+                "bytes_out": 1024,
+            },
+            {
+                "worker_id": 2,
+                "label": "hetero-25",
+                "state": "training",
+                "round_target_steps": 100,  # changed after last 25-step sync!
+                "last_seen_at": now - 2.0,
+                "lease_seconds": 30.0,
+                "last_delta_norm": 3.0,
+                "syncs_accepted": 5,
+                "syncs_rejected": 0,
+                "consecutive_rejections": 0,
+                "total_local_steps": 125,
+                "bytes_in": 512,
+                "bytes_out": 512,
+            },
+        ],
+        guard={
+            "median_norm": 0.635,
+            "mad_sigma": 0.44,
+            "soft_threshold": 2.97,
+            "reject_threshold": 5.74,
+            "accepted_samples": 481,
+        },
+        recent_events=[
+            {"ts": now - 20.0, "step": 1000, "kind": "sync_merged", "worker_id": 1, "local_steps": 100, "delta_norm": 6.35},
+            {"ts": now - 15.0, "step": 1025, "kind": "sync_merged", "worker_id": 2, "local_steps": 25, "delta_norm": 3.0},
+            {"ts": now - 10.0, "step": 1050, "kind": "sync_rejected", "worker_id": 2, "local_steps": 50, "delta_norm": None, "reason": "nan_steps"},
+            {"ts": now - 5.0, "step": 1100, "kind": "sync_rejected", "worker_id": 3, "local_steps": 100, "delta_norm": 60.0, "reason": "delta_norm_outlier:all"},
+        ],
+    )
+    atomic_json(
+        run_dir / "manifest.json",
+        {
+            "schema_version": 1,
+            "run_id": "glacial_legacy",
+            "status": "running",
+            "steps": 1100,
+            "metrics_catalog": rev,
+            "federated": legacy_summary,
+        },
+    )
+    atomic_json(run_dir / "federated.json", legacy_doc)
+
+    session = LocalSession(8765)
+    app = create_app(runs_root, session=session, poll_seconds=0.05)
+    with TestClient(app, base_url=session.origin) as client:
+        resp = client.get("/api/v1/runs/glacial_legacy/federated")
+        assert resp.status_code == 200
+        body = resp.json()
+
+        # Raw fields preserved for backward compatibility
+        assert body["summary"]["last_delta_norm"] == pytest.approx(6.35)
+        assert body["summary"]["last_step_delta_norm"] == pytest.approx(0.635)
+
+        w1, w2 = body["workers"]
+        assert w1["last_delta_norm"] == pytest.approx(6.35)
+        assert w1["last_local_steps"] == 100
+        assert w1["last_step_delta_norm"] == pytest.approx(0.635)
+        assert w1["last_step_delta_norm"] < body["guard"]["soft_threshold"]
+
+        # Worker 2 uses its latest delta-bearing sync event's local_steps (25),
+        # ignoring both the subsequent delta_norm=None nan_steps rejection (50) and current round_target_steps (100).
+        assert w2["last_delta_norm"] == pytest.approx(3.0)
+        assert w2["last_local_steps"] == 25
+        assert w2["last_step_delta_norm"] == pytest.approx(0.6)
+
+        ev0, ev1, ev2, ev3 = body["recent_events"]
+        assert ev0["delta_norm"] == pytest.approx(6.35)
+        assert ev0["step_delta_norm"] == pytest.approx(0.635)
+        assert ev1["step_delta_norm"] == pytest.approx(0.6)
+        assert ev2.get("step_delta_norm") is None
+        assert ev3["delta_norm"] == pytest.approx(60.0)
+        assert ev3["step_delta_norm"] == pytest.approx(6.0)
+        assert ev3["step_delta_norm"] >= body["guard"]["reject_threshold"]

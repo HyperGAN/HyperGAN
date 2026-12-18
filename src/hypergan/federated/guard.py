@@ -63,6 +63,28 @@ _GP_METRIC_KEYS: tuple[str, ...] = (
 )
 
 
+def step_normalized_delta_norm(
+    delta_norm: float | int | None,
+    local_steps: int | float | None,
+) -> float | None:
+    """Return ``delta_norm / sqrt(max(1, local_steps))`` in guard MAD units."""
+    if delta_norm is None or isinstance(delta_norm, bool) or not isinstance(delta_norm, (int, float)):
+        return None
+    norm = float(delta_norm)
+    if not math.isfinite(norm) or norm < 0.0:
+        return None
+    steps = 1
+    if (
+        local_steps is not None
+        and not isinstance(local_steps, bool)
+        and isinstance(local_steps, (int, float))
+        and math.isfinite(float(local_steps))
+        and float(local_steps) >= 1.0
+    ):
+        steps = max(1, int(local_steps))
+    return norm / math.sqrt(float(steps))
+
+
 def _extract_finite_metric(
     round_metrics: Mapping[str, Any],
     keys: Sequence[str],

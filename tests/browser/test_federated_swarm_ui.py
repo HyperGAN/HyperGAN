@@ -184,7 +184,7 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
         "effective_steps_per_second": 5.4,
         "speedup_ratio": 3.0,
         "last_staleness": 1,
-        "last_delta_norm": 0.85,
+        "last_delta_norm": 8.5,
         "mean_worker_rtt_ms": 19.5,
         "mean_worker_gpu_util_pct": 98.4,
         "mean_sync_stall_ms": 14.2,
@@ -251,7 +251,7 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
                 "rtt_ms_ema": 14.0,
                 "last_staleness": 1,
                 "mean_staleness": 1.1,
-                "last_delta_norm": 0.85,
+                "last_delta_norm": 8.5,
                 "syncs_accepted": 8,
                 "syncs_rejected": 0,
                 "consecutive_rejections": 0,
@@ -281,7 +281,7 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
                 "rtt_ms_ema": 31.0,
                 "last_staleness": 2,
                 "mean_staleness": 1.8,
-                "last_delta_norm": 2.1,
+                "last_delta_norm": 21.0,
                 "syncs_accepted": 2,
                 "syncs_rejected": 0,
                 "consecutive_rejections": 0,
@@ -311,7 +311,7 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
                 "rtt_ms_ema": 55.0,
                 "last_staleness": 4,
                 "mean_staleness": 3.5,
-                "last_delta_norm": 5.2,
+                "last_delta_norm": 52.0,
                 "syncs_accepted": 0,
                 "syncs_rejected": 3,
                 "consecutive_rejections": 3,
@@ -332,8 +332,8 @@ def _build_federated_run(runs_root: Path, run_id: str = "swarm-ui-test") -> tupl
         },
         "recent_events": [
             {"ts": now - 280, "step": 20, "effective_steps": 20, "master_version": 1, "kind": "worker_joined", "worker_id": "w-4090-a", "worker_label": "rig-4090-a", "gpu_name": "NVIDIA RTX 4090"},
-            {"ts": now - 200, "step": 40, "effective_steps": 140, "master_version": 4, "kind": "sync_merged", "worker_id": "w-4090-a", "worker_label": "rig-4090-a", "staleness": 1, "local_steps": 100, "delta_norm": 0.85, "rtt_ms": 14.0},
-            {"ts": now - 140, "step": 60, "effective_steps": 220, "master_version": 6, "kind": "sync_rejected", "worker_id": "w-bad-l4", "worker_label": "spot-l4-bad", "staleness": 4, "local_steps": 100, "delta_norm": 5.2, "rtt_ms": 55.0, "reason": "delta_norm > reject_threshold"},
+            {"ts": now - 200, "step": 40, "effective_steps": 140, "master_version": 4, "kind": "sync_merged", "worker_id": "w-4090-a", "worker_label": "rig-4090-a", "staleness": 1, "local_steps": 100, "delta_norm": 8.5, "rtt_ms": 14.0},
+            {"ts": now - 140, "step": 60, "effective_steps": 220, "master_version": 6, "kind": "sync_rejected", "worker_id": "w-bad-l4", "worker_label": "spot-l4-bad", "staleness": 4, "local_steps": 100, "delta_norm": 52.0, "rtt_ms": 55.0, "reason": "delta_norm > reject_threshold"},
             {"ts": now - 120, "step": 80, "effective_steps": 300, "master_version": 8, "kind": "worker_quarantined", "worker_id": "w-bad-l4", "worker_label": "spot-l4-bad", "reason": "3 consecutive rejected syncs"},
         ],
     }
@@ -459,11 +459,23 @@ def test_federated_swarm_section_roster_filter_markers_and_live_sse(tmp_path):
             assert "8 delta" in swarm_text
             assert "saved 204.0 MB" in swarm_text
 
-            # 3. Worker roster Active / All filter toggle
+            # 3. Worker roster Active / All filter toggle + step-normalized Δ-norm threshold highlighting
             assert page.locator(".swarm-roster-table tbody tr").count() == 2
+            # Healthy worker w-4090-a has raw delta_norm=8.5 over 100 local_steps -> 0.85/sqrt(step) (healthy, NOT danger/warn)
+            row_a = page.locator(".swarm-roster-table tbody tr", has_text="rig-4090-a")
+            assert "0.85" in row_a.inner_text()
+            assert "raw 8.500" in row_a.inner_text()
+            assert row_a.locator(".swarm-norm-danger, .swarm-norm-warn").count() == 0
+            # Soft-clipping worker w-4090-b has raw delta_norm=21.0 over 100 steps -> 2.100 >= soft 2.0 (warn, NOT danger)
+            row_b = page.locator(".swarm-roster-table tbody tr", has_text="rig-4090-b")
+            assert row_b.locator(".swarm-norm-warn").inner_text().strip() == "2.100"
+            assert row_b.locator(".swarm-norm-danger").count() == 0
             page.locator(".swarm-filter-btn", has_text="All (3)").click()
             assert page.locator(".swarm-roster-table tbody tr").count() == 3
             assert "3 consecutive rejected syncs" in page.locator(".swarm-roster-table").inner_text()
+            # Quarantined outlier w-bad-l4 has raw delta_norm=52.0 over 100 steps -> 5.200 >= reject 3.4 (danger)
+            row_bad = page.locator(".swarm-roster-table tbody tr", has_text="spot-l4-bad")
+            assert row_bad.locator(".swarm-norm-danger").inner_text().strip() == "5.200"
             page.locator(".swarm-filter-btn", has_text="Active (2)").click()
             assert page.locator(".swarm-roster-table tbody tr").count() == 2
 

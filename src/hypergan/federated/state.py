@@ -960,6 +960,7 @@ class TrainableState:
     prior_regularizer: dict[str, Any] | None = None
     prior_touched_rows: dict[str, torch.Tensor] | None = None
     stats: dict[str, Any] = field(default_factory=dict)
+    engine_state: dict[str, Any] | None = None
 
     def clone(self) -> "TrainableState":
         return TrainableState(
@@ -981,6 +982,7 @@ class TrainableState:
                 }
             ),
             stats=copy.deepcopy(self.stats),
+            engine_state=None if self.engine_state is None else _to_cpu_clone(self.engine_state),
         )
 
     def to_wire_dict(self, wire_dtype: str = "float32") -> dict[str, Any]:
@@ -1014,7 +1016,7 @@ class TrainableState:
                 if self.prior_regularizer is None
                 else _cast_nested_moments_for_wire(self.prior_regularizer, target_dtype)
             )
-        return {
+        wire = {
             "kind": "trainable_state",
             "wire_dtype": wire_dtype_name,
             "params": params_wire,
@@ -1025,6 +1027,9 @@ class TrainableState:
             "prior_touched_rows": self.prior_touched_rows,
             "stats": self.stats,
         }
+        if self.engine_state is not None:
+            wire["engine_state"] = self.engine_state
+        return wire
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableState":
@@ -1051,6 +1056,9 @@ class TrainableState:
                 None if data.get("prior_touched_rows") is None else dict(data["prior_touched_rows"])
             ),
             stats=dict(data.get("stats") or {}),
+            engine_state=(
+                None if data.get("engine_state") is None else dict(data["engine_state"])
+            ),
         )
 
 
@@ -1067,6 +1075,7 @@ class TrainableDelta:
     prior_touched_rows: dict[str, torch.Tensor] = field(default_factory=dict)
     wire_dtype: str = "float32"
     stats: dict[str, Any] = field(default_factory=dict)
+    engine_state: dict[str, Any] | None = None
 
     def to_wire_dict(self) -> dict[str, Any]:
         wire_dtype_name, target_dtype = _resolve_wire_dtype(self.wire_dtype)
@@ -1094,7 +1103,7 @@ class TrainableDelta:
                 if self.prior_regularizer is None
                 else _cast_nested_moments_for_wire(self.prior_regularizer, target_dtype)
             )
-        return {
+        wire = {
             "kind": "trainable_delta",
             "delta_params": self.delta_params,
             "sparse_delta_params": {k: [idx, rows] for k, (idx, rows) in self.sparse_delta_params.items()},
@@ -1106,6 +1115,9 @@ class TrainableDelta:
             "wire_dtype": wire_dtype_name,
             "stats": self.stats,
         }
+        if self.engine_state is not None:
+            wire["engine_state"] = self.engine_state
+        return wire
 
     @classmethod
     def from_wire_dict(cls, data: Mapping[str, Any]) -> "TrainableDelta":
@@ -1132,6 +1144,9 @@ class TrainableDelta:
             prior_touched_rows=dict(data.get("prior_touched_rows") or {}),
             wire_dtype=wire_dtype_name,
             stats=dict(data.get("stats") or {}),
+            engine_state=(
+                None if data.get("engine_state") is None else dict(data["engine_state"])
+            ),
         )
 
 
@@ -1287,6 +1302,15 @@ def extract_trainable_state(
 
         prior_regularizer = _extract_prior_regularizer(trainer)
 
+    engine_state_out: dict[str, Any] | None = None
+    extract_engine_fn = getattr(trainer, "extract_engine_sync_state", None)
+    if callable(extract_engine_fn):
+        raw_engine_state = extract_engine_fn()
+        if raw_engine_state is not None:
+            if not isinstance(raw_engine_state, dict):
+                raise ValueError("trainer.extract_engine_sync_state() must return a dict or None")
+            engine_state_out = _to_cpu_clone(raw_engine_state)
+
     stats: dict[str, Any] = {
         "trainable_param_count": trainable_param_count,
         "frozen_param_count": frozen_param_count,
@@ -1303,6 +1327,7 @@ def extract_trainable_state(
         prior_regularizer=prior_regularizer,
         prior_touched_rows=None,
         stats=stats,
+        engine_state=engine_state_out,
     )
 
 
@@ -1435,6 +1460,7 @@ def compute_delta(
         prior_touched_rows=prior_touched_rows,
         wire_dtype=wire_dtype_name,
         stats=stats,
+        engine_state=None if current.engine_state is None else _to_cpu_clone(current.engine_state),
     )
 
 
@@ -1577,6 +1603,11 @@ def apply_delta_to_state(
     )
     stats_out = copy.deepcopy(base_state.stats)
     stats_out.update(copy.deepcopy(delta.stats))
+    engine_state_out = (
+        _to_cpu_clone(delta.engine_state)
+        if delta.engine_state is not None
+        else (_to_cpu_clone(base_state.engine_state) if base_state.engine_state is not None else None)
+    )
     return TrainableState(
         params=params_out,
         buffers=buffers_out,
@@ -1585,6 +1616,7 @@ def apply_delta_to_state(
         prior_regularizer=pr_out,
         prior_touched_rows=prior_touched_out,
         stats=stats_out,
+        engine_state=engine_state_out,
     )
 
 
@@ -2332,6 +2364,7 @@ def _apply_non_param_state(
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
     ema_update_decay: float | None = None,
+    engine_sync_role: str | None = "worker",
 ) -> None:
     """Apply mutable buffers, optional EMA, optimizers, prior_regularizer, and thermal sync."""
     effective_buffers = state.buffers if buffers_override is None else buffers_override
@@ -2477,6 +2510,11 @@ def _apply_non_param_state(
     if thermal_coordinator is not None and callable(getattr(thermal_coordinator, "synchronize", None)):
         thermal_coordinator.synchronize()
 
+    if engine_sync_role is not None and state.engine_state is not None:
+        apply_engine_fn = getattr(trainer, "apply_engine_sync_state", None)
+        if callable(apply_engine_fn):
+            apply_engine_fn(copy.deepcopy(state.engine_state), role=str(engine_sync_role), weight=1.0)
+
     if sync_step is not None:
         trainer.step = int(sync_step)
 
@@ -2490,6 +2528,7 @@ def apply_trainable_state(
     sync_optimizer_mode: str = "merge",
     apply_ema: bool = False,
     ema_update_decay: float | None = None,
+    engine_sync_role: str | None = "worker",
 ) -> None:
     """Apply a ``TrainableState`` onto ``trainer`` without ever mutating frozen state.
 
@@ -2553,6 +2592,7 @@ def apply_trainable_state(
         sync_optimizer_mode=sync_optimizer_mode,
         apply_ema=apply_ema,
         ema_update_decay=ema_update_decay,
+        engine_sync_role=engine_sync_role,
     )
 
 
@@ -2566,6 +2606,7 @@ def apply_reverse_merge_state(
     sync_step: int | None = None,
     sync_optimizer_mode: str = "local",
     apply_ema: bool = True,
+    engine_sync_role: str | None = "worker",
 ) -> None:
     """Apply reverse-merge directly on the trainer's device without extra GPU->CPU extraction.
 
@@ -2636,6 +2677,7 @@ def apply_reverse_merge_state(
         sync_step=sync_step,
         sync_optimizer_mode=sync_optimizer_mode,
         apply_ema=apply_ema,
+        engine_sync_role=engine_sync_role,
     )
 
 

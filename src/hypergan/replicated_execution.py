@@ -24,7 +24,8 @@ import warnings
 
 from .bounded_observer import AsyncBoundedObserver, BoundedObserver, _create_callback
 from .config import config_values, fingerprint, load_config, resolve_config, resume_compatible
-from .metrics import validate_update_scalars
+from .engine import resolve_engine
+from .metrics import validate_trainer_update_scalars, validate_update_scalars
 from .cpu_worker_service import CPUWorkerService, _json
 from .distributed_commit import CheckpointCommitAuthority
 from .execution_preflight import _resolve_profile
@@ -441,7 +442,9 @@ class ReplicatedExecution:
                 expected.update({key: self.profile['execution'][key] for key in ('accumulation_steps', 'microbatch_size')})
             if any(type(metrics.get(key)) is not type(value) or metrics[key] != value for key, value in expected.items()):
                 raise ValueError('Training metrics differ from completed step/global batch profile')
-            validate_update_scalars(metrics, len(self.config['objectives']))
+            validate_trainer_update_scalars(
+                None, resolve_engine(self.config), metrics, len(self.config['objectives'])
+            )
             self.step += 1
             self._inference_available = results[0]['inference_available']
             return CompletedUpdate(step=self.step, metrics=metrics, estimated_flops=results[0].get('estimated_flops'))
@@ -545,6 +548,7 @@ class ReplicatedExecution:
         sync_optimizer_mode='merge',
         apply_ema=False,
         ema_update_decay=None,
+        engine_sync_role='worker',
     ):
         """Apply a TrainableState wire dict on rank 0 and broadcast bit-identically across island ranks."""
         from .federated.island import write_payload_file
@@ -560,12 +564,53 @@ class ReplicatedExecution:
                     'sync_optimizer_mode': str(sync_optimizer_mode),
                     'apply_ema': bool(apply_ema),
                     'ema_update_decay': None if ema_update_decay is None else float(ema_update_decay),
+                    'engine_sync_role': engine_sync_role,
                 }),
                 expected_step=expected_step,
             )
             try:
                 self.service.assert_healthy()
                 self.step = int(results[0]['step'])
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_extract_engine_state(self):
+        """Extract optional engine sync state from rank 0 via zero-pickle attempt-local file."""
+        from .federated.island import read_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-engine-extract-', dir=attempt_dir) as tmp:
+            out_path = Path(tmp) / 'engine_state.hgfd'
+            results = self._results(
+                self._command('fed-engine-extract', {'path': str(out_path)}),
+                expected_step=self.step,
+            )
+            try:
+                self.service.assert_healthy()
+                if not results[0].get('has_state'):
+                    return None
+                if results[0].get('path') != str(out_path) or not out_path.is_file():
+                    raise ValueError('Replicated federated engine extract did not produce expected payload file')
+                return read_payload_file(out_path)
+            except BaseException as error:
+                self._fail(error)
+
+    def fed_apply_engine_state(self, engine_state, *, role='master', weight=1.0):
+        """Apply optional engine sync state across all island ranks."""
+        from .federated.island import write_payload_file
+        attempt_dir = self._fed_attempt_dir()
+        with tempfile.TemporaryDirectory(prefix='.fed-engine-apply-', dir=attempt_dir) as tmp:
+            in_path = Path(tmp) / 'engine_state.hgfd'
+            write_payload_file(in_path, engine_state)
+            self._results(
+                self._command('fed-engine-apply', {
+                    'path': str(in_path),
+                    'role': str(role),
+                    'weight': float(weight),
+                }),
+                expected_step=self.step,
+            )
+            try:
+                self.service.assert_healthy()
             except BaseException as error:
                 self._fail(error)
 

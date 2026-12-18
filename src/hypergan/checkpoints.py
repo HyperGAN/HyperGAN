@@ -184,6 +184,13 @@ def trainer_state(trainer, last_batch):
             prior_reg_ckpt = recipe.prior_regularizer_checkpoint(spread)
             if prior_reg_ckpt:
                 state['prior_regularizer'] = prior_reg_ckpt['prior_regularizer']
+        extra_fn = getattr(trainer, 'extra_state_dict', None)
+        if callable(extra_fn):
+            extra_state = extra_fn()
+            if extra_state is not None:
+                if not isinstance(extra_state, dict):
+                    raise ValueError('trainer.extra_state_dict() must return a dict or None')
+                state['engine_state'] = extra_state
         _portable(state)
         return state
     finally:
@@ -204,7 +211,7 @@ def _restore_trainer(trainer, state):
     import torch
     required = {'graph', 'prior', 'ema_graph', 'ema_prior', 'optimizers', 'base_lrs',
                 'step', 'streams', 'rng', 'data', 'modes', 'buffers', 'trainable', 'last_batch'}
-    if not isinstance(state, dict) or not required <= set(state) <= required | {'aggregation', 'prior_regularizer', 'critic_names'}:
+    if not isinstance(state, dict) or not required <= set(state) <= required | {'aggregation', 'prior_regularizer', 'critic_names', 'engine_state'}:
         raise ValueError('Checkpoint training state fields are incomplete or unsupported')
     if getattr(trainer, 'device', torch.device('cpu')).type == 'cuda':
         rng = state['rng']
@@ -267,6 +274,11 @@ def _restore_trainer(trainer, state):
         recipe.restore_prior_regularizer(getattr(trainer, 'spread', None), saved_prior_reg, validate_only=True)
     elif saved_prior_reg is not None:
         raise ValueError('Checkpoint contains prior_regularizer state unsupported by trainer')
+    if 'engine_state' in state:
+        if not isinstance(state['engine_state'], dict):
+            raise ValueError('Checkpoint engine_state must be a dictionary')
+        if not callable(getattr(trainer, 'load_extra_state_dict', None)):
+            raise ValueError('Checkpoint contains engine_state unsupported by trainer')
     for name in ('graph', 'prior', 'ema_graph', 'ema_prior'):
         module = getattr(trainer, name)
         module.load_state_dict(state[name], strict=True)
@@ -294,6 +306,9 @@ def _restore_trainer(trainer, state):
         strategy = getattr(trainer, 'aggregation_strategy', getattr(trainer, 'aggregation', None))
         if strategy is not None and hasattr(strategy, 'load_state_dict') and callable(strategy.load_state_dict):
             strategy.load_state_dict(state['aggregation'])
+    if 'engine_state' in state:
+        import copy
+        trainer.load_extra_state_dict(copy.deepcopy(state['engine_state']))
     # Constructors and custom load hooks can consume global randomness.
     restore_rng(state['rng'])
     from .recipes import move_tensors
@@ -346,7 +361,7 @@ def _restore_trainer_cross_topology(trainer, state, *, rank=0, world_size=1):
 
     required = {'graph', 'prior', 'ema_graph', 'ema_prior', 'optimizers', 'base_lrs',
                 'step', 'streams', 'rng', 'data', 'modes', 'buffers', 'trainable', 'last_batch'}
-    if not isinstance(state, dict) or not required <= set(state) <= required | {'aggregation', 'prior_regularizer', 'critic_names'}:
+    if not isinstance(state, dict) or not required <= set(state) <= required | {'aggregation', 'prior_regularizer', 'critic_names', 'engine_state'}:
         raise ValueError('Checkpoint training state fields are incomplete or unsupported')
     if type(state['step']) is not int or not 0 <= state['step'] <= trainer.config['training']['steps']:
         raise ValueError('Checkpoint step is outside the configured training schedule')
@@ -412,6 +427,11 @@ def _restore_trainer_cross_topology(trainer, state, *, rank=0, world_size=1):
         recipe.restore_prior_regularizer(getattr(trainer, 'spread', None), saved_prior_reg, validate_only=True)
     elif saved_prior_reg is not None:
         raise ValueError('Checkpoint contains prior_regularizer state unsupported by trainer')
+    if 'engine_state' in state:
+        if not isinstance(state['engine_state'], dict):
+            raise ValueError('Checkpoint engine_state must be a dictionary')
+        if not callable(getattr(trainer, 'load_extra_state_dict', None)):
+            raise ValueError('Checkpoint contains engine_state unsupported by trainer')
 
     for name in ('graph', 'prior', 'ema_graph', 'ema_prior'):
         module = getattr(trainer, name)
@@ -476,6 +496,9 @@ def _restore_trainer_cross_topology(trainer, state, *, rank=0, world_size=1):
         saved_data_state = copy.deepcopy(state['data'])
         if not (isinstance(saved_data_state, dict) and 'owner_rank' in saved_data_state and saved_data_state['owner_rank'] != rank):
             trainer.data.load_state_dict(saved_data_state)
+
+    if 'engine_state' in state:
+        trainer.load_extra_state_dict(copy.deepcopy(state['engine_state']))
 
     strategy = getattr(trainer, 'aggregation_strategy', getattr(trainer, 'aggregation', None))
     if strategy is not None:

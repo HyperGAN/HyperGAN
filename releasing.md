@@ -81,7 +81,7 @@ token. Configure the PyPI Trusted Publisher at
 
 ## GitBook preview
 
-The [GitBook preview workflow](https://github.com/HyperGAN/HyperGAN/blob/ecd282df46ccf647adefa22447e799a7de826542/.github/workflows/gitbook-preview.yml)
+The [GitBook preview workflow](https://github.com/HyperGAN/HyperGAN/blob/55a7cd59b45a1181ff63d47a6f713e858acd66f2/.github/workflows/gitbook-preview.yml)
 builds the tracked `docs/` pages and assets. It pins links outside the book to
 the build's GitHub commit. Once the workflow reaches `master`, documentation
 merges advance `gitbook-preview` with the generated book and its

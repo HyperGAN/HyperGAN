@@ -496,7 +496,10 @@ Scalar training metrics publish completed update diagnostics to `events.jsonl` a
 ```toml
 [metrics]
 preset = "standard"               # "standard" | "none"
-every_steps = 10                  # or every = 10
+every_steps = 10                  # or every = 10 (explicit non-default enables fixed-stride mode)
+# cadence = "adaptive"            # "adaptive" (default) | "fixed"
+# target_fps = 2.0                # adaptive frame-rate ceiling (Hz)
+# max_points = 2000               # per-run adaptive train-event budget (0/false disables)
 disable = ["loss/d_adversarial_raw", "loss/g_adversarial_raw"]
 
 [metrics.overrides."loss/total"]
@@ -564,6 +567,7 @@ seed = 42
 keep_last = 3
 keep_every = 50000
 keep_best = { metric = "fid50k_train", mode = "min", count = 2 }
+max_gb = 4.0                      # per-run checkpoint disk budget in GiB (0/false disables)
 export_bundle = "on_eval"         # "on_eval" | "on_checkpoint" | "never"
 ```
 
@@ -573,6 +577,7 @@ export_bundle = "on_eval"         # "on_eval" | "on_checkpoint" | "never"
 | `keep_last` | `int` | Number of most recent complete checkpoints to retain during pruning (default `3`). |
 | `keep_every` | `int` | Milestone step interval whose checkpoints are permanently retained (default `50000`). |
 | `keep_best` | `int` / `table` | Retain the checkpoints of the `count` best evaluations of the run's primary metric (`{ metric = "fid50k_train", mode = "min" | "max", count = 2 }`, or an integer `count` shorthand for `fid50k_train`). `count` defaults to `2`, also when the table names only `metric` or `mode`. Set `false` or `0` to disable. |
+| `max_gb` | `float` / `bool` | Per-run checkpoint disk budget in GiB (default `4.0`; set `0`, `false`, or omit via `null` to disable). When retained checkpoints exceed `max_gb`, lower-priority checkpoints are evicted in tier order — step zero, power-of-2 thinned milestones (keeping remaining milestones evenly spaced across the run), abandoned branch tips, older `keep_last`, then lower-ranked `keep_best` — while never evicting `latest`, active evaluations, or symlinks. |
 | `export_bundle` | `string` | Automatic standalone EMA inference bundle export policy (`"on_eval"` default, `"on_checkpoint"`, or `"never"`). Atomically writes `<run_dir>/model.pt` and `<run_dir>/model.sha256` on completed interval evaluations (`"on_eval"`) or on durable training checkpoints (`"on_checkpoint"`); `"never"` disables automatic in-run bundle export (`hypergan build` remains available at any time). |
 
 ### Build Defaults (`[build]`)

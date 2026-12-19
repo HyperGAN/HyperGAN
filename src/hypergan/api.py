@@ -1844,15 +1844,22 @@ def interpolate(v0, v1, steps=10, *, mode="slerp", t=None):
     return _interpolate(v0, v1, steps=steps, mode=mode, t=t)
 
 
-def prune_checkpoints(run=None, policy=None, dry_run=False):
-    """Prune obsolete checkpoints in run under the retention policy.
+def prune_checkpoints(run=None, policy=None, dry_run=False, *, all_runs=False, max_gb=None):
+    """Prune obsolete checkpoints in run (or across all idle workspace runs when ``all_runs=True``).
 
-    It deletes files, so ``run`` is resolved strictly, like ``rm`` and ``gc``:
+    For a single run, ``run`` is resolved strictly, like ``rm`` and ``gc``:
     an exact run ID, short ID, slug, tag, run directory name, or run path.
+    Pass ``max_gb`` (positive float GiB, or ``0``/``False`` to disable) to override
+    the run's configured ``[checkpoints].max_gb`` budget for this prune pass.
     """
-    from .checkpoints import prune_checkpoints as _prune
+    from .checkpoints import _UNSET, prune_checkpoints as _prune, prune_checkpoints_all as _prune_all
+    max_gb_arg = _UNSET if max_gb is None else max_gb
+    if all_runs:
+        root = run.path if isinstance(run, Run) else run
+        return _prune_all(root=root, policy=policy, dry_run=dry_run, max_gb=max_gb_arg)
     from .registry import resolve_destructive_target
-    return _prune(resolve_destructive_target(run), policy=policy, dry_run=dry_run)
+    target = run.path if isinstance(run, Run) else run
+    return _prune(resolve_destructive_target(target), policy=policy, dry_run=dry_run, max_gb=max_gb_arg)
 
 
 def resolve_checkpoint(run=None, target="latest"):
@@ -2121,27 +2128,27 @@ def runs_compare(runs, metric="loss/g_total", at_steps=None):
     return _compare_runs(runs, metric=metric, at_steps=at_steps)
 
 
-def gc(run=None, dry_run=False, stride=10, *, all_runs=False):
+def gc(run=None, dry_run=False, stride=None, *, all_runs=False, max_events=None):
     """Clean rebuildable views and compact events on a finished run (or all runs if all_runs=True)."""
     if all_runs:
-        return gc_all(root=run, dry_run=dry_run, stride=stride)
+        return gc_all(root=run, dry_run=dry_run, stride=stride, max_events=max_events)
     from .inspection import gc_run as _gc_run
-    return _gc_run(run.path if isinstance(run, Run) else run, dry_run=dry_run, stride=stride)
+    return _gc_run(run.path if isinstance(run, Run) else run, dry_run=dry_run, stride=stride, max_events=max_events)
 
 
 prune = gc
 
 
-def gc_all(root=None, dry_run=False, stride=10):
+def gc_all(root=None, dry_run=False, stride=None, *, max_events=None):
     """Clean all finished runs under root."""
     from .inspection import gc_all as _gc_all
-    return _gc_all(root, dry_run=dry_run, stride=stride)
+    return _gc_all(root, dry_run=dry_run, stride=stride, max_events=max_events)
 
 
-def compact_events(run, stride=10):
-    """Compact redundant train events in events.jsonl, returning reclaimed bytes."""
+def compact_events(run, stride=None, *, max_events=None):
+    """Compact redundant train and orphaned preview events in events.jsonl, returning reclaimed bytes."""
     from .inspection import compact_events as _compact
-    return _compact(run.path if isinstance(run, Run) else run, stride=stride)
+    return _compact(run.path if isinstance(run, Run) else run, stride=stride, max_events=max_events)
 
 
 # --------------------------------------------------------------------------- viewables

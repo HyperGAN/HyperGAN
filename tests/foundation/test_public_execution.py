@@ -262,7 +262,7 @@ def test_resume_inherits_only_an_explicit_preview_bound(tmp_path, entry):
     (run / 'manifest.json').write_text(json.dumps(manifest))
     prepared = prepare()
     assert prepared.operation == 'resume'
-    assert prepared.controls['preview_keep'] == DEFAULT_KEEP == 128
+    assert prepared.controls['preview_keep'] == DEFAULT_KEEP == 64
     assert prepared.controls['preview_keep_source'] == 'default'
 
     # A bound this run recorded as a default is likewise refreshed.
@@ -340,7 +340,7 @@ def test_train_control_defaults_distinguish_omission_from_disable(tmp_path):
     # A bound nobody asked for is recorded as the default, so a later release can
     # change it without a run being pinned to the value of the day.
     from hypergan.previews import DEFAULT_KEEP
-    assert prepared.controls['preview_keep'] == DEFAULT_KEEP == 128
+    assert prepared.controls['preview_keep'] == DEFAULT_KEEP == 64
     assert prepared.controls['preview_keep_source'] == 'default'
     assert prepared.controls['preview_name'] == 'g'
 

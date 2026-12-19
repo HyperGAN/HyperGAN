@@ -21,6 +21,7 @@ from .config import config_values, fingerprint, load_config, resolve_config, obs
 from .metrics import DEFAULT_METRICS, digest, metric_catalog, publish_catalog, select_metrics, select_preview_metrics, Throughput
 from .stream_cadence import (
     AdaptiveMetricCadence,
+    DEFAULT_METRIC_MAX_POINTS,
     DEFAULT_METRIC_TARGET_FPS,
     DEFAULT_SUMMARY_MIN_INTERVAL,
     PreviewCadence,
@@ -653,6 +654,10 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     )
     metrics_cfg = config['metrics']
     cadence_mode = resolve_metric_cadence_mode(metrics_cfg, default_every_steps=DEFAULT_METRICS['every_steps'])
+    prev_cadence = manifest.get('metric_cadence') if isinstance(manifest.get('metric_cadence'), dict) else {}
+    prev_published = prev_cadence.get('published_count', 0)
+    if type(prev_published) is not int or prev_published < 0:
+        prev_published = 0
     metric_cadence = AdaptiveMetricCadence(
         mode=cadence_mode,
         every_steps=metrics_cfg['every_steps'],
@@ -661,8 +666,16 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             if metrics_cfg.get('target_fps') is not None
             else DEFAULT_METRIC_TARGET_FPS
         ),
+        max_points=(
+            metrics_cfg['max_points']
+            if 'max_points' in metrics_cfg
+            else DEFAULT_METRIC_MAX_POINTS
+        ),
+        initial_published_count=prev_published,
     )
-    preview_cadence = PreviewCadence(manifest['preview_every'])
+    prev_seq = manifest.get('next_sample_sequence', 1)
+    initial_previews = max(0, prev_seq - 1) if type(prev_seq) is int else 0
+    preview_cadence = PreviewCadence(manifest['preview_every'], initial_published=initial_previews)
     throughput = Throughput()
     global_batch_size = config['training']['batch_size']
     # Cumulative training time continues across attempts; only the wall clock

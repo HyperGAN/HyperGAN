@@ -1389,10 +1389,42 @@ def _is_run_dir(path):
     return (path / 'checkpoints').is_dir() or (path / 'manifest.json').is_file()
 
 
+_UNSET = object()
+_BYTES_PER_GIB = 1024 ** 3
+
+
+def _thin_milestone_eviction_order(milestones):
+    """Order milestone checkpoints for GB-budget eviction via power-of-2 thinning.
+
+    Drops alternating interior milestones in successive halving passes so the
+    surviving milestones remain evenly distributed across the run's step range
+    rather than clustering at one end.
+    """
+    surviving = list(milestones)
+    eviction_order = []
+    while len(surviving) > 1:
+        if len(surviving) == 2:
+            eviction_order.append(surviving.pop(0))
+            break
+        last_idx = len(surviving) - 1
+        drop_indices = [i for i in range(1, last_idx, 2)]
+        if not drop_indices:
+            drop_indices = [0]
+        drop_set = set(drop_indices)
+        for idx in drop_indices:
+            eviction_order.append(surviving[idx])
+        surviving = [c for i, c in enumerate(surviving) if i not in drop_set]
+    if surviving:
+        eviction_order.append(surviving[0])
+    return eviction_order
+
+
 def prune_checkpoints(
     run_dir: Path | str,
     policy: dict | None = None,
     dry_run: bool = False,
+    *,
+    max_gb: float | int | bool | None = _UNSET,
 ) -> dict:
     """Apply the retention policy to one run, or to each run directly inside a directory of runs.
 
@@ -1407,7 +1439,7 @@ def prune_checkpoints(
         return _prune_report(run_dir, dry_run)
     if _is_run_dir(run_dir):
         with retry_lock(lambda: run_lock(run_dir)):
-            return _prune_run_checkpoints(run_dir, policy=policy, dry_run=dry_run)
+            return _prune_run_checkpoints(run_dir, policy=policy, dry_run=dry_run, max_gb=max_gb)
     # Symlinked children are not followed: they may point at another root.
     child_runs = sorted((d for d in run_dir.iterdir() if d.is_dir() and not d.is_symlink() and _is_run_dir(d)),
                         key=lambda p: p.name)
@@ -1422,7 +1454,7 @@ def prune_checkpoints(
                 skipped.append({'run_dir': str(child), 'reason': 'locked'})
                 continue
             try:
-                report = _prune_run_checkpoints(child, policy=policy, dry_run=dry_run)
+                report = _prune_run_checkpoints(child, policy=policy, dry_run=dry_run, max_gb=max_gb)
             except ValueError as exc:
                 skipped.append({'run_dir': str(child), 'reason': str(exc)})
                 continue
@@ -1430,6 +1462,65 @@ def prune_checkpoints(
         deleted.extend(report['deleted'])
         failed.extend(report['failed'])
     return _prune_report(run_dir, dry_run, retained, deleted, failed, skipped)
+
+
+def prune_checkpoints_all(
+    root: Path | str | None = None,
+    *,
+    policy: dict | None = None,
+    dry_run: bool = False,
+    max_gb: float | int | bool | None = _UNSET,
+    cwd: Path | str | None = None,
+) -> dict:
+    """Prune checkpoints across all idle runs under ``root`` or the current workspace."""
+    from .registry import _is_isolated_test_env, find_workspace_runs_root, list_registered_runs
+    from .workspace import find_workspace
+
+    base_cwd = Path(cwd).resolve() if cwd is not None else (_is_isolated_test_env() or Path.cwd().resolve())
+
+    if root is not None:
+        return prune_checkpoints(root, policy=policy, dry_run=dry_run, max_gb=max_gb)
+
+    ws_file = find_workspace(base_cwd)
+    if ws_file is None:
+        raise ValueError(
+            "checkpoints prune --all needs a workspace (a hypergan.toml in this directory or above) "
+            "or an explicit runs root: hypergan checkpoints prune --all <runs-root>"
+        )
+    ws_dir = ws_file.parent.resolve()
+    ws_root = find_workspace_runs_root(base_cwd)
+    candidates: list[Path] = []
+    if ws_root is not None and ws_root.is_dir():
+        candidates.extend(
+            c.resolve() for c in sorted(ws_root.iterdir(), key=lambda p: p.name)
+            if c.is_dir() and not c.is_symlink() and not c.name.startswith('.') and _is_run_dir(c)
+        )
+    for entry in list_registered_runs(cwd=base_cwd):
+        rdir = entry.get('run_dir')
+        if not rdir:
+            continue
+        rp = Path(rdir).resolve()
+        in_ws = rp.is_relative_to(ws_dir) or (ws_root is not None and rp.is_relative_to(ws_root))
+        if in_ws and rp not in candidates and rp.is_dir() and not rp.is_symlink() and _is_run_dir(rp):
+            candidates.append(rp)
+
+    retained, deleted, failed, skipped = [], [], [], []
+    for child in candidates:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(retry_lock(lambda: run_lock(child)))
+            except RuntimeError:
+                skipped.append({'run_dir': str(child), 'reason': 'locked'})
+                continue
+            try:
+                report = _prune_run_checkpoints(child, policy=policy, dry_run=dry_run, max_gb=max_gb)
+            except ValueError as exc:
+                skipped.append({'run_dir': str(child), 'reason': str(exc)})
+                continue
+        retained.extend(report['retained'])
+        deleted.extend(report['deleted'])
+        failed.extend(report['failed'])
+    return _prune_report(ws_root or ws_dir, dry_run, retained, deleted, failed, skipped)
 
 
 def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
@@ -1489,17 +1580,21 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
     # S5: Keep the best checkpoints of the run's one primary metric, ranked
     # exactly as summary "best" and resolve_checkpoint('best') rank them.
     keep_best = policy.get('keep_best')
+    best_rank = {}
     if isinstance(keep_best, dict) and keep_best.get('count', 0) > 0:
         from .summary import collect_evaluations
         metric, _, ranked = _rank_best(run_dir, collect_evaluations(run_dir), policy)
         matches = _checkpoints_for_records(checkpoints, ranked)
         remaining = keep_best['count']
+        rank_idx = 0
         for record in ranked:
             names = [c['name'] for c in matches[id(record)] if f'best({metric})' not in retained_reasons[c['name']]]
             if not names:
                 continue
             for name in names:
                 retained_reasons[name].add(f'best({metric})')
+                best_rank.setdefault(name, rank_idx)
+            rank_idx += 1
             remaining -= 1
             if remaining == 0:
                 break
@@ -1539,10 +1634,64 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
         else:
             deleted_candidates.append(c)
 
+    # GB-budget enforcement (max_gb): when retained checkpoints exceed the disk
+    # budget, evict lower-priority checkpoints until within budget while never
+    # violating S1/S2/S3 hard invariants (latest, symlink, active_evaluation,
+    # s3_no_newer_durable). Milestones use power-of-2 smart thinning so the
+    # surviving history stays evenly distributed across the run.
+    max_gb = policy.get('max_gb')
+    if isinstance(max_gb, (int, float)) and not isinstance(max_gb, bool) and max_gb > 0:
+        max_bytes = int(round(float(max_gb) * _BYTES_PER_GIB))
+        retained_list = [c for c in checkpoints if c['name'] in retained_reasons]
+        total_bytes = sum(c.get('size', 0) for c in retained_list)
+        if total_bytes > max_bytes:
+            hard_protected = {'latest', 'symlink', 'active_evaluation', 's3_no_newer_durable'}
+            tier_step_zero = []
+            tier_milestone = []
+            tier_abandoned = []
+            tier_keep_last = []
+            tier_best = []
+            for c in retained_list:
+                reasons = retained_reasons[c['name']]
+                if reasons & hard_protected:
+                    continue
+                if any(r.startswith('best(') for r in reasons):
+                    tier_best.append(c)
+                elif 'keep_last' in reasons:
+                    tier_keep_last.append(c)
+                elif 'abandoned_tip' in reasons:
+                    tier_abandoned.append(c)
+                elif c['step'] > 0 and any(r.startswith('milestone(') for r in reasons):
+                    tier_milestone.append(c)
+                else:
+                    tier_step_zero.append(c)
+
+            # Within each tier, evict lowest-value checkpoints first.
+            tier_step_zero.sort(key=lambda c: (c['step'], c['name']))
+            tier_milestone.sort(key=lambda c: (c['step'], c['name']))
+            tier_milestone = _thin_milestone_eviction_order(tier_milestone)
+            tier_abandoned.sort(key=lambda c: (c['step'], c['name']))
+            tier_keep_last.sort(key=lambda c: (c['step'], c['name']))
+            # Worst-ranked best first so #1 best stays protected right below latest.
+            tier_best.sort(key=lambda c: (-best_rank.get(c['name'], 0), c['step'], c['name']))
+
+            for candidate in (
+                *tier_step_zero,
+                *tier_milestone,
+                *tier_abandoned,
+                *tier_keep_last,
+                *tier_best,
+            ):
+                if total_bytes <= max_bytes:
+                    break
+                retained_reasons.pop(candidate['name'], None)
+                deleted_candidates.append(candidate)
+                total_bytes -= candidate.get('size', 0)
+
     return retained_reasons, deleted_candidates
 
 
-def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None):
+def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *, max_gb=_UNSET):
     """Retention for one run whose lock the caller holds, adhering to Invariants S1-S5.
 
     ``keep_last`` counts checkpoints on the live branch, the lineage that ends
@@ -1573,6 +1722,8 @@ def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None):
         if policy is None:
             policy = _run_policy(run_dir)
         policy = normalize_checkpoint_policy(policy)
+        if max_gb is not _UNSET and not policy.get('latest_only'):
+            policy = normalize_checkpoint_policy(dict(policy, max_gb=max_gb))
 
         # 2. Discover durable checkpoints across checkpoints/ and distributed-checkpoints/
         checkpoints = []

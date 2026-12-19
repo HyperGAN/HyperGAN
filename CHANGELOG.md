@@ -4,6 +4,13 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Add auto-trimming storage defaults: GB-scaled checkpoint retention (`[checkpoints].max_gb`), budget-aware metric/preview cadence, and smart-culling GC (`src/hypergan/{model_file,checkpoints,stream_cadence,metrics,config,run_controller,inspection,previews,api,cli,schema_info}.py`, `docs/`, `README.md`, `llms.txt`, `tests/unit/test_auto_trim_storage.py`).**
+  - Added per-run checkpoint disk budgeting via `[checkpoints] max_gb = 4.0` (GiB; `0`/`false`/`null` disables; observation-only and excluded from numerical fingerprints). When retained checkpoints exceed `max_gb`, `_retention_candidates` evicts lower-priority checkpoints in tier order — step zero, power-of-2 thinned milestones (keeping surviving milestones evenly spaced across the run), abandoned branch tips, older `keep_last`, then lower-ranked `keep_best` — while never violating S1–S3 invariants (`latest`, active evaluations, symlinks).
+  - Added `--all` and `--max-gb` to `hypergan checkpoints prune` (and `all_runs` / `max_gb` kwargs to `hg.prune_checkpoints` / `prune_checkpoints_all`), matching `hypergan gc --all`'s workspace safety boundaries.
+  - Added a per-run point budget (`[metrics] max_points = 2000`, `0`/`false`/`null` for unlimited) to `AdaptiveMetricCadence` so long GPU runs (e.g., 100k steps at ~1–3 it/s) keep dense early startup steps (`1..100`) and then widen step stride to stay near ~2,000 train events (~6 MB `events.jsonl` and ~28 MB `views/.../contributions.jsonl` instead of ~300 MB / ~1.4 GB), while explicit `[metrics] every_steps = 1` or `max_points = 0` retains full debug granularity.
+  - Added progressive backoff to `PreviewCadence('auto')` (5s for the first 32 publications, then doubling up to 5 minutes, restored on resume) and lowered default `preview_keep` (`DEFAULT_KEEP`) from `128` to `64`.
+  - Upgraded `hypergan gc` / `compact_events` to default to power-of-2 smart culling (`--max-events 2000`, dense tail `64`, preserving pinned step 0, checkpoint, evaluation, and attempt boundary steps; `--stride N` retained for fixed-stride compaction) and to prune orphaned `preview` and preview-sourced `metric` events whose generations were already removed from `previews/index.json`.
+
 
 ## 2.8.0 — 2026-12-18
 

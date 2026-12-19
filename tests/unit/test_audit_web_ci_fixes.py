@@ -669,7 +669,7 @@ def test_docs_and_site_version_preset_drift_resolved():
     assert "111 fields" not in llms
     assert "112 fields" not in llms
     assert "113 fields" not in llms
-    assert "194 fields" in llms
+    assert "195 fields" in llms
     assert "ParticleGAN (`0.19.0`, `unified_v21`)" in llms
     assert "HNDL (`0.19.1`)" in llms
     assert "89 HNDL operators" in llms

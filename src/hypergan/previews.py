@@ -31,7 +31,7 @@ MAX_EXTRA_GRIDS = 4
 # viewer's slider always reaches the beginning of the run. `KEEP_ALL` opts out
 # and keeps every published generation for the life of the run.
 KEEP_ALL = 0
-DEFAULT_KEEP = 128
+DEFAULT_KEEP = 64
 # The newest samples stay at full density inside a window that advances in whole
 # chunks of this many sequences, so a sample leaving the dense window is decided
 # together with its neighbours instead of one generation per publication.

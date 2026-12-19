@@ -210,11 +210,12 @@ hypergan queue stop --all
 ### Garbage Collection & Run Removal
 
 ```sh
-# Reclaim disk space by pruning rebuildable views and compacting routine train events
+# Reclaim disk space by pruning rebuildable views and smart-thinning routine train events
 hypergan gc baseline-dcgan32 --dry-run
 hypergan gc baseline-dcgan32
 hypergan gc --all            # every finished run in this workspace's runs root
 hypergan checkpoints prune baseline-dcgan32 --dry-run
+hypergan checkpoints prune --all --max-gb 2.0 --dry-run
 
 # Delete a run directory and unregister it from the global registry (-f stops if active)
 hypergan rm exp-lr2e4

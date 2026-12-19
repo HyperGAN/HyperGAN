@@ -11,7 +11,11 @@ import time
 from dataclasses import dataclass
 
 DEFAULT_METRIC_TARGET_FPS = 2.0
+DEFAULT_METRIC_MAX_POINTS = 2000
+DEFAULT_METRIC_DENSE_START = 100
 DEFAULT_PREVIEW_TARGET_FPS = 0.2
+DEFAULT_PREVIEW_BACKOFF_WINDOW = 32
+MAX_PREVIEW_AUTO_INTERVAL = 300.0
 MIN_TARGET_FPS = 0.1
 MAX_TARGET_FPS = 30.0
 DEFAULT_WARMUP_STEPS = 10
@@ -41,20 +45,30 @@ def validate_target_fps(
     return float(value)
 
 
+def validate_max_points(value, name: str = 'metrics.max_points') -> int | None:
+    """Validate optional per-run adaptive metric point budget (positive int, or 0/false/null for unlimited)."""
+    if value is None or value is False or (type(value) is int and value == 0):
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError(f'{name} must be a positive integer, 0, false, or null')
+    return int(value)
+
+
 def resolve_metric_cadence_mode(metrics_spec: dict, *, default_every_steps: int = 10) -> str:
     """Resolve effective producer cadence mode ('adaptive' or 'fixed').
 
-    Explicit ``cadence`` wins. Explicit ``target_fps`` implies ``adaptive``.
-    When neither is set, an explicit non-default ``every_steps`` (such as 1 or 2)
-    keeps deterministic fixed-stride publication, while the default ``every_steps``
-    uses adaptive frame-rate cadence automatically with no manual tuning.
+    Explicit ``cadence`` wins. Explicit ``target_fps`` or ``max_points`` implies
+    ``adaptive``. When none are set, an explicit non-default ``every_steps``
+    (such as 1 or 2) keeps deterministic fixed-stride publication, while the
+    default ``every_steps`` uses adaptive frame-rate cadence automatically with
+    no manual tuning.
     """
     if not isinstance(metrics_spec, dict):
         return 'adaptive'
     explicit = metrics_spec.get('cadence')
     if explicit in VALID_METRIC_CADENCES:
         return explicit
-    if metrics_spec.get('target_fps') is not None:
+    if metrics_spec.get('target_fps') is not None or metrics_spec.get('max_points') is not None:
         return 'adaptive'
     every_steps = metrics_spec.get('every_steps', default_every_steps)
     if type(every_steps) is int and every_steps != default_every_steps:
@@ -63,19 +77,33 @@ def resolve_metric_cadence_mode(metrics_spec: dict, *, default_every_steps: int 
 
 
 class PreviewCadence:
-    """Accumulate measured update time so evaluation pauses never advance the preview clock."""
+    """Accumulate measured update time so evaluation pauses never advance the preview clock.
 
-    def __init__(self, every):
+    In ``'auto'`` mode, previews start at ``DEFAULT_PREVIEW_TARGET_FPS`` (5s) for
+    the first ``DEFAULT_PREVIEW_BACKOFF_WINDOW`` publications and then double
+    their interval (capped at ``MAX_PREVIEW_AUTO_INTERVAL`` = 5 min) so long
+    runs do not render thousands of throwaway grids or flood ``events.jsonl``.
+    """
+
+    def __init__(self, every, *, initial_published: int = 0):
         self.every = every
         self.elapsed = 0.0
+        self.published = max(0, int(initial_published))
+
+    @property
+    def current_interval(self) -> float:
+        base = 1.0 / DEFAULT_PREVIEW_TARGET_FPS
+        shift = min(10, self.published // DEFAULT_PREVIEW_BACKOFF_WINDOW)
+        return min(MAX_PREVIEW_AUTO_INTERVAL, base * (1 << shift))
 
     def due(self, step, step_seconds):
         if self.every != 'auto':
             return self.every > 0 and step % self.every == 0
         self.elapsed += step_seconds
-        if self.elapsed < 1.0 / DEFAULT_PREVIEW_TARGET_FPS:
+        if self.elapsed < self.current_interval:
             return False
         self.elapsed = 0.0
+        self.published += 1
         return True
 
 
@@ -108,6 +136,9 @@ class AdaptiveMetricCadence:
         mode: str = 'adaptive',
         every_steps: int = 10,
         target_fps: float = DEFAULT_METRIC_TARGET_FPS,
+        max_points: int | None = DEFAULT_METRIC_MAX_POINTS,
+        dense_start: int = DEFAULT_METRIC_DENSE_START,
+        initial_published_count: int = 0,
         min_stride: int = 1,
         max_stride: int = MAX_ADAPTIVE_STRIDE,
         warmup_steps: int = DEFAULT_WARMUP_STEPS,
@@ -121,6 +152,8 @@ class AdaptiveMetricCadence:
         self.mode = mode
         self.every_steps = every_steps
         self.target_fps = validate_target_fps(target_fps)
+        self.max_points = validate_max_points(max_points)
+        self.dense_start = max(0, int(dense_start))
         self.target_interval = 1.0 / self.target_fps
         self.min_interval = 0.5 / self.target_fps
         self.min_stride = max(1, int(min_stride))
@@ -136,10 +169,28 @@ class AdaptiveMetricCadence:
         self._steps_since_publish = 0
         self._last_publish_time: float | None = None
         self._last_step_time: float | None = None
-        self.published_count = 0
+        self.published_count = max(0, int(initial_published_count))
         self.suppressed_empty_count = 0
 
-    def _update_rate(self, step_seconds: float, now: float) -> None:
+    def _budget_stride(self, step: int, total_steps: int | None) -> int:
+        """Minimum step spacing that keeps long runs within ``max_points``."""
+        if self.max_points is None:
+            return 1
+        dense = min(self.dense_start, max(1, self.max_points // 4))
+        if step <= dense:
+            return 1
+        remaining_budget = self.max_points - self.published_count
+        if total_steps is not None and total_steps > step:
+            if remaining_budget > 0:
+                return max(1, min(self.max_stride, (total_steps - step) // remaining_budget))
+        if remaining_budget <= 0:
+            over = self.published_count - self.max_points
+            bucket = max(1, self.max_points // 8)
+            shift = min(14, (over // bucket) + 1)
+            return max(1, min(self.max_stride, 1 << shift))
+        return 1
+
+    def _update_rate(self, step_seconds: float, now: float, *, floor_stride: int = 1) -> None:
         observed = float(step_seconds) if (type(step_seconds) in (int, float) and math.isfinite(step_seconds) and step_seconds >= 0) else 0.0
         if self._last_step_time is not None:
             wall_dt = max(0.0, now - self._last_step_time)
@@ -147,7 +198,10 @@ class AdaptiveMetricCadence:
                 observed = wall_dt
         self._last_step_time = now
 
+        min_eff = max(self.min_stride, int(floor_stride))
         if observed <= 0.0:
+            if self.effective_every_steps < min_eff:
+                self.effective_every_steps = min_eff
             return
         if self.ema_step_seconds is None:
             self.ema_step_seconds = observed
@@ -159,11 +213,11 @@ class AdaptiveMetricCadence:
             sps = 1.0 / self.ema_step_seconds
             if math.isfinite(sps):
                 self.steps_per_second = sps
-                desired = max(self.min_stride, min(self.max_stride, round(sps / self.target_fps) or 1))
-                if desired <= 1:
-                    self.effective_every_steps = self.min_stride
+                desired = max(min_eff, min(self.max_stride, round(sps / self.target_fps) or 1))
+                if desired <= min_eff:
+                    self.effective_every_steps = min_eff
                 elif (
-                    self.effective_every_steps <= 1
+                    self.effective_every_steps <= min_eff
                     or abs(desired - self.effective_every_steps) / max(1, self.effective_every_steps) >= 0.25
                 ):
                     self.effective_every_steps = desired
@@ -183,7 +237,8 @@ class AdaptiveMetricCadence:
         ts = self._clock() if now is None else float(now)
         self._attempt_steps = (self._attempt_steps + 1) if attempt_step is None else int(attempt_step)
         self._steps_since_publish += 1
-        self._update_rate(step_seconds, ts)
+        budget_stride = self._budget_stride(step, total_steps) if self.mode == 'adaptive' else 1
+        self._update_rate(step_seconds, ts, floor_stride=budget_stride)
 
         if self.mode == 'fixed':
             publish = bool(has_train_metrics and (step % self.every_steps == 0))
@@ -202,6 +257,7 @@ class AdaptiveMetricCadence:
         is_final = total_steps is not None and step >= total_steps
         in_warmup = self._attempt_steps <= self.warmup_steps
         dt = (ts - self._last_publish_time) if self._last_publish_time is not None else self.target_interval
+        min_eff = max(self.min_stride, budget_stride)
 
         publish = False
         reason = 'adaptive_skip'
@@ -217,18 +273,19 @@ class AdaptiveMetricCadence:
         elif is_final:
             publish = True
             reason = 'final_step'
-        elif dt >= self.target_interval:
-            # Time-deadline floor: immediately emit if step rate dropped mid-run.
+        elif dt >= self.target_interval and self._steps_since_publish >= budget_stride:
+            # Time-deadline floor: immediately emit if step rate dropped mid-run,
+            # while honoring the per-run point budget stride on long runs.
             publish = True
-            reason = 'frame_deadline'
+            reason = 'budget_stride' if budget_stride > 1 and self._steps_since_publish == budget_stride else 'frame_deadline'
             if dt > 0.0 and self._steps_since_publish > 0:
                 window_sps = self._steps_since_publish / dt
-                desired = max(self.min_stride, min(self.max_stride, round(window_sps / self.target_fps) or 1))
+                desired = max(min_eff, min(self.max_stride, round(window_sps / self.target_fps) or 1))
                 self.effective_every_steps = desired
         elif self._steps_since_publish >= self.max_stride:
             publish = True
             reason = 'max_stride'
-        elif self._steps_since_publish >= self.effective_every_steps and dt >= self.min_interval:
+        elif self._steps_since_publish >= max(self.effective_every_steps, budget_stride) and dt >= self.min_interval:
             publish = True
             reason = 'adaptive_stride'
 
@@ -262,6 +319,7 @@ class AdaptiveMetricCadence:
         }
         if self.mode == 'adaptive':
             data['target_fps'] = self.target_fps
+            data['max_points'] = self.max_points
             data['suppressed_empty_count'] = self.suppressed_empty_count
         if self.steps_per_second is not None and math.isfinite(self.steps_per_second):
             data['steps_per_second'] = round(self.steps_per_second, 3)

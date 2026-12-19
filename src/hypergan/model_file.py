@@ -51,6 +51,7 @@ Bindings name a value: ``latent``, ``batch.<field>``, ``generated``,
 from copy import deepcopy
 from pathlib import Path
 import difflib
+import math
 import re
 
 try:
@@ -65,7 +66,7 @@ FORMAT = 'hypergan-model/1'
 TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'engine', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
              'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'build', 'run', 'aggregation', 'federated', 'extends'}
 
-CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'export_bundle'}
+CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'max_gb', 'export_bundle'}
 ENGINE_FIELDS = {'name', 'factory', 'args'}
 ROLES = ('generator', 'critic', 'encoder', 'auxiliary')
 RESERVED = {'latent', 'batch', 'generated', 'candidate', 'prior', 'components', 'update', 'evaluation',
@@ -101,6 +102,7 @@ DEFAULT_CHECKPOINT_POLICY = {
     'keep_last': 3,
     'keep_best': {'metric': 'fid50k_train', 'mode': 'min', 'count': 2},
     'keep_every': 50000,
+    'max_gb': 4.0,
     'export_bundle': 'on_eval',
 }
 
@@ -120,7 +122,14 @@ def normalize_checkpoint_policy(policy=None):
     if type(latest_only) is not bool:
         raise ValueError("latest_only must be boolean")
     if latest_only:
-        return {'latest_only': True, 'keep_last': 1, 'keep_best': None, 'keep_every': 0, 'export_bundle': 'never'}
+        return {
+            'latest_only': True,
+            'keep_last': 1,
+            'keep_best': None,
+            'keep_every': 0,
+            'max_gb': None,
+            'export_bundle': 'never',
+        }
 
     defaults = DEFAULT_CHECKPOINT_POLICY
     keep_last = policy.get('keep_last', defaults['keep_last'])
@@ -130,6 +139,19 @@ def normalize_checkpoint_policy(policy=None):
     keep_every = policy.get('keep_every', defaults['keep_every'])
     if keep_every is not None and (not isinstance(keep_every, int) or isinstance(keep_every, bool) or keep_every < 0):
         raise ValueError("keep_every must be a non-negative integer or None")
+
+    raw_max_gb = policy.get('max_gb', defaults['max_gb'])
+    if raw_max_gb is None or raw_max_gb is False or (
+        isinstance(raw_max_gb, (int, float)) and not isinstance(raw_max_gb, bool) and raw_max_gb == 0
+    ):
+        max_gb = None
+    elif isinstance(raw_max_gb, (int, float)) and not isinstance(raw_max_gb, bool):
+        max_gb_f = float(raw_max_gb)
+        if not math.isfinite(max_gb_f) or max_gb_f < 0:
+            raise ValueError("max_gb must be a positive finite number, 0, false, or null")
+        max_gb = max_gb_f
+    else:
+        raise ValueError("max_gb must be a positive finite number, 0, false, or null")
 
     export_bundle = policy.get('export_bundle', defaults['export_bundle'])
     if export_bundle is not None and export_bundle not in ('on_eval', 'never', 'on_checkpoint'):
@@ -165,6 +187,7 @@ def normalize_checkpoint_policy(policy=None):
         'keep_last': keep_last,
         'keep_best': keep_best,
         'keep_every': keep_every,
+        'max_gb': max_gb,
         'export_bundle': export_bundle,
     }
 
@@ -653,9 +676,9 @@ class _Lowering:
         for name, metric in _table(spec.pop('custom', {}), 'metrics.custom').items():
             raw_custom.append((name, metric, f'metrics.custom.{name}'))
         for name in list(spec.keys()):
-            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps') and isinstance(spec[name], dict):
+            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps', 'max_points') and isinstance(spec[name], dict):
                 raw_custom.append((name, spec.pop(name), f'metrics.{name}'))
-        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps'})
+        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps', 'max_points'})
         custom = {}
         for name, metric, location in raw_custom:
             metric = deepcopy(_table(metric, location, {'fn', 'factory', 'args', 'inputs', 'every_steps', 'every', 'timeout', 'on_error',

@@ -28,14 +28,14 @@ def cli(tmp_path, *args):
 
 
 def test_preview_keep_accepts_a_count_or_the_whole_run():
-    """The flag takes a positive count, or 'all'; 128 is the default bound."""
+    """The flag takes a positive count, or 'all'; 64 is the default bound."""
     from hypergan.cli import _parser
     from hypergan.previews import DEFAULT_KEEP, KEEP_ALL
 
     def parsed(*extra):
         return _parser().parse_args(['resume', 'run', *extra]).preview_keep
 
-    assert DEFAULT_KEEP == 128 and KEEP_ALL == 0
+    assert DEFAULT_KEEP == 64 and KEEP_ALL == 0
     # Omitted is not an explicit bound: the run inherits only what it asked for.
     assert parsed() is None
     assert parsed('--preview-keep', '5') == 5

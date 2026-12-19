@@ -529,6 +529,11 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "description": "Step interval to retain perpetual milestone checkpoints.",
                     "default": 50000,
                 },
+                "max_gb": {
+                    "type": ["number", "boolean", "null"],
+                    "description": "Per-run checkpoint disk budget in GiB (0/false/null disables). When exceeded, evicts lowest-priority checkpoints (step 0, power-of-2 thinned milestones, abandoned tips, older keep_last, lower-ranked keep_best) while always preserving latest and active evaluations.",
+                    "default": 4.0,
+                },
                 "export_bundle": {
                     "type": "string",
                     "description": "When to automatically export standalone EMA generator bundles.",

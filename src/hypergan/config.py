@@ -425,7 +425,7 @@ def resolve_config(raw):
                 else (
                     {'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight'}
                     if key == 'adversarial'
-                    else ({'cadence', 'target_fps'} if key == 'metrics' else set())
+                    else ({'cadence', 'target_fps', 'max_points'} if key == 'metrics' else set())
                 )
             )
             allowed = set(result[key]) | extra

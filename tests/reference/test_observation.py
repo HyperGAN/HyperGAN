@@ -279,7 +279,7 @@ def test_resume_refreshes_a_stale_default_preview_bound(tmp_path):
     manifest.pop('preview_keep_source', None)
     (run / 'manifest.json').write_text(json.dumps(manifest))
     refreshed = resume(run, preview_every=1, stop_after_steps=1)
-    assert refreshed['preview_keep'] == DEFAULT_KEEP == 128
+    assert refreshed['preview_keep'] == DEFAULT_KEEP == 64
     assert refreshed['preview_keep_source'] == 'default'
 
     # An explicit bound on this attempt is recorded as explicit and inherited.

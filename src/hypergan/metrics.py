@@ -197,7 +197,7 @@ def preview_metrics_enabled(config):
 
 
 def validate_metrics(config):
-    from .stream_cadence import VALID_METRIC_CADENCES, validate_target_fps
+    from .stream_cadence import VALID_METRIC_CADENCES, validate_max_points, validate_target_fps
     spec = config['metrics']
     if spec['preset'] not in ('standard', 'none'):
         raise ValueError('metrics.preset must be standard or none')
@@ -209,6 +209,10 @@ def validate_metrics(config):
         validate_target_fps(spec['target_fps'], 'metrics.target_fps')
         if spec.get('cadence') == 'fixed':
             raise ValueError('metrics.target_fps cannot be combined with metrics.cadence = "fixed"')
+    if 'max_points' in spec and spec['max_points'] is not None:
+        validate_max_points(spec['max_points'], 'metrics.max_points')
+        if spec.get('cadence') == 'fixed':
+            raise ValueError('metrics.max_points cannot be combined with metrics.cadence = "fixed"')
     validate_custom(spec['custom'])
     available = _available(config)
     if set(available) & set(spec['custom']):

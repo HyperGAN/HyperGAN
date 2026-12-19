@@ -72,6 +72,13 @@ def _positive_seconds(value):
     return number
 
 
+def _non_negative_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return number
+
+
 def _positive_float(value):
     try:
         number = float(value)
@@ -480,7 +487,7 @@ def _run_options(parser):
     parser.add_argument("--preview-keep", type=_preview_keep, metavar="N",
                         help="retain at most N periodic previews; when the run outgrows N "
                              "the older samples are thinned by doubling their spacing, so "
-                             "the slider still spans the whole run (default: 128; pass "
+                             "the slider still spans the whole run (default: 64; pass "
                              "'all' to keep every sample; a resume inherits only a bound "
                              "that was asked for explicitly)")
     parser.add_argument("--preview-name", type=_sample_name,
@@ -748,7 +755,11 @@ def _parser():
     gc_cmd.add_argument("run_dir", nargs="?", type=Path, default=None, help=f"run to clean: {_RUN_TARGET}")
     gc_cmd.add_argument("--all", action="store_true", help="clean all runs in workspace runs root")
     gc_cmd.add_argument("--dry-run", action="store_true", help="calculate reclaimable space without modifying files")
-    gc_cmd.add_argument("--stride", type=_positive_int, default=10, help="compaction stride for routine train events (default: 10)")
+    gc_mode = gc_cmd.add_mutually_exclusive_group()
+    gc_mode.add_argument("--stride", type=_positive_int, default=None,
+                         help="fixed compaction stride for routine train events (overrides smart thinning)")
+    gc_mode.add_argument("--max-events", type=_positive_int, default=None,
+                         help="target train event budget for smart power-of-2 thinning (default: 2000)")
     gc_cmd.add_argument("--json", action="store_true", help="output cleanup statistics as JSON")
     model = commands.add_parser("model", help="Describe a run's formulation, losses, optimizers and networks")
     model.add_argument("path", nargs="?", type=Path, default=None, help="run directory, slug, short ID, manifest.json or project .toml")
@@ -832,6 +843,9 @@ def _parser():
     checkpoints_subs = checkpoints.add_subparsers(dest="checkpoints_command", required=True, parser_class=_CustomSubcommandParser)
     prune = checkpoints_subs.add_parser("prune", help="Prune obsolete checkpoints under the retention policy")
     prune.add_argument("run_dir", nargs="?", type=Path, default=None, help=_RUN_TARGET)
+    prune.add_argument("--all", action="store_true", help="prune all idle runs in workspace runs root or given directory")
+    prune.add_argument("--max-gb", type=_non_negative_float, default=None,
+                       help="override per-run checkpoint disk budget in GiB (0 disables)")
     prune.add_argument("--dry-run", action="store_true", help="evaluate retention without deleting any files")
     prune.add_argument("--json", action="store_true", help="output prune results as JSON")
     build_cmd = commands.add_parser("build", help="Compile and verify portable edge-compute artifacts from a trained run or bundle")
@@ -2250,7 +2264,12 @@ def _dispatch(args, *, output=None):
             return run_qualification_cli(args)
         elif args.command == "gc":
             if args.all:
-                res = hg.gc_all(root=args.run_dir, dry_run=args.dry_run, stride=args.stride)
+                res = hg.gc_all(
+                    root=args.run_dir,
+                    dry_run=args.dry_run,
+                    stride=args.stride,
+                    max_events=args.max_events,
+                )
                 if getattr(args, "json", False):
                     _print_json(res)
                 else:
@@ -2272,7 +2291,12 @@ def _dispatch(args, *, output=None):
                         print(f"  Skipped:  {skipped_count} active runs")
             else:
                 # gc resolves strictly itself; the fuzzy read-only resolver must not pick its target.
-                res = hg.gc(args.run_dir, dry_run=args.dry_run, stride=args.stride)
+                res = hg.gc(
+                    args.run_dir,
+                    dry_run=args.dry_run,
+                    stride=args.stride,
+                    max_events=args.max_events,
+                )
                 if getattr(args, "json", False):
                     _print_json(res)
                 else:
@@ -2348,12 +2372,17 @@ def _dispatch(args, *, output=None):
                 _print_json(hg.request_checkpoint(args.run_dir, attempt_id=args.attempt_id, request_id=args.request_id))
         elif args.command == "checkpoints":
             if getattr(args, "checkpoints_command", None) == "prune":
-                try:
-                    from .registry import resolve_destructive_target
-                    target = resolve_destructive_target(args.run_dir)
-                except (ValueError, FileNotFoundError):
-                    target = args.run_dir
-                _print_json(hg.prune_checkpoints(target, dry_run=args.dry_run))
+                if getattr(args, "all", False):
+                    _print_json(hg.prune_checkpoints(
+                        args.run_dir, dry_run=args.dry_run, all_runs=True, max_gb=args.max_gb,
+                    ))
+                else:
+                    try:
+                        from .registry import resolve_destructive_target
+                        target = resolve_destructive_target(args.run_dir)
+                    except (ValueError, FileNotFoundError):
+                        target = args.run_dir
+                    _print_json(hg.prune_checkpoints(target, dry_run=args.dry_run, max_gb=args.max_gb))
         elif args.command == "build":
             budgets = {
                 key: val

@@ -29,6 +29,8 @@ RESERVATION_RETENTION = timedelta(days=1)
 
 # Written by `hypergan tag`; the trainer never rewrites it, unlike manifest.json.
 TAG_FILE = "tag.json"
+# Filename of the persisted run registry JSON inside get_registry_dir().
+REGISTRY_FILE = "runs.json"
 
 
 @contextmanager
@@ -386,6 +388,11 @@ def get_registry_dir(cwd: Optional[Union[Path, str]] = None) -> Path:
     return Path.home() / ".local" / "share" / "hypergan"
 
 
+def get_registry_file(cwd: Optional[Union[Path, str]] = None) -> Path:
+    """Return the path to the persisted run registry JSON file (runs.json)."""
+    return get_registry_dir(cwd) / REGISTRY_FILE
+
+
 def _empty_registry() -> Dict[str, Any]:
     return {"schema_version": 1, "runs": {}, "roots": []}
 
@@ -431,7 +438,7 @@ def _load_registry(reg_dir: Path, *, locked: bool) -> Dict[str, Any]:
     Reading never rewrites entries. A corrupt file is moved aside with a warning
     (under the registry lock, so a concurrent valid write is never discarded).
     """
-    reg_file = reg_dir / "runs.json"
+    reg_file = reg_dir / REGISTRY_FILE
     data = _parse_registry(reg_file)
     if data is not None:
         return data
@@ -466,7 +473,7 @@ _read_registry_unlocked = read_registry
 def _registered_slugs(reg_dir: Path, *, exclude_run_id: str = "") -> set:
     """Slugs already claimed in the registry (read without the lock; best effort)."""
     try:
-        data = _parse_registry(reg_dir / "runs.json") or _empty_registry()
+        data = _parse_registry(reg_dir / REGISTRY_FILE) or _empty_registry()
     except RuntimeError:
         return set()
     return _slugs_in(data, exclude_run_id=exclude_run_id)
@@ -521,7 +528,7 @@ def _write_registry_unlocked(reg_dir: Path, data: Dict[str, Any]) -> None:
             r for r in data["roots"]
             if str(Path(r).resolve()) != "/tmp" and str(r).strip() != "/tmp"
         ]
-    atomic_write_json(reg_dir / "runs.json", data)
+    atomic_write_json(reg_dir / REGISTRY_FILE, data)
 
 
 def pid_has_file_open(pid: int, path: Union[Path, str]) -> Optional[bool]:
@@ -854,7 +861,7 @@ def relocate_missing_run(
     found = _relocate_missing_run_unlocked(entry, cwd=cwd, extra_roots=extra_roots)
     if found is not None:
         reg_dir = get_registry_dir(cwd or found)
-        if (reg_dir / "runs.json").is_file():
+        if (reg_dir / REGISTRY_FILE).is_file():
             with file_lock(reg_dir / "registry.lock"):
                 data = _load_registry(reg_dir, locked=True)
                 if old_key and old_key in data["runs"] and old_key != str(found):
@@ -1227,7 +1234,7 @@ def unregister_run(
     else:
         reg_dir = get_registry_dir(None)
 
-    if not (reg_dir / "runs.json").is_file():
+    if not (reg_dir / REGISTRY_FILE).is_file():
         return False
 
     removed = False
@@ -1592,7 +1599,7 @@ def resolve_run_target(
         # Snapshot raw runs.json before sync_registry prunes deleted entries
         reg_dir = get_registry_dir(cwd_path)
         raw_before_sync: List[Dict[str, Any]] = []
-        if (reg_dir / "runs.json").is_file():
+        if (reg_dir / REGISTRY_FILE).is_file():
             # Writes are atomic replaces, so this snapshot needs no lock.
             raw_data = read_registry(reg_dir)
             for k, v in raw_data.get("runs", {}).items():

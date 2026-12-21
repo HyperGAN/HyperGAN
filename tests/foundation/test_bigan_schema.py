@@ -1,4 +1,5 @@
 """Torch-free schema, lowering, config, API, and model-description tests for native BiGAN."""
+import importlib.util
 import json
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from hypergan.config import (
 )
 from hypergan.model_description import describe_config, describe_run, roles
 from hypergan.model_file import ModelFileError, lower
+from hypergan.particlegan_integration import is_particlegan_defaults
 from hypergan.schema_info import get_schema
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -248,6 +250,11 @@ def test_joint_false_omitted_and_preserves_legacy_fingerprint():
 def test_existing_configs_preserve_exact_fingerprint_and_validate(rel_path, expected_fp):
     path = ROOT / rel_path
     model = hg.load(path)
+    if (
+        is_particlegan_defaults(model.spec.get("defaults"))
+        and importlib.util.find_spec("particlegan") is None
+    ):
+        pytest.skip(f"{rel_path} requires particlegan preset metadata")
     warnings = hg.validate(model)
     assert isinstance(warnings, list)
     resolved = load_config(path)
@@ -564,7 +571,8 @@ device = "cpu"
     bad_toml.write_text(toml_path.read_text(encoding="utf-8").replace("joint = true\n", ""), encoding="utf-8")
     assert cli_main(["validate", str(bad_toml)]) != 0
 
-    # `hypergan model RUN --write` backfills model.json on a synthetic run dir.
+    # `hypergan model RUN` (torch-free) succeeds cleanly in lightweight environments;
+    # `hypergan model RUN --write` backfills model.json when torch + hndl are installed.
     resolved = load_config(toml_path)
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -572,10 +580,12 @@ device = "cpu"
         json.dumps({"run_id": "cli-bigan-run", "config_sha256": fingerprint(resolved), "config": resolved}),
         encoding="utf-8",
     )
-    assert cli_main(["model", str(run_dir), "--write"]) == 0
-    model_json = json.loads((run_dir / "model.json").read_text(encoding="utf-8"))
-    assert "encoder" in model_json["components"]
-    assert model_json["components"]["encoder"]["status"] == "built"
+    assert cli_main(["model", str(run_dir)]) == 0
+    if importlib.util.find_spec("torch") is not None and importlib.util.find_spec("hndl") is not None:
+        assert cli_main(["model", str(run_dir), "--write"]) == 0
+        model_json = json.loads((run_dir / "model.json").read_text(encoding="utf-8"))
+        assert "encoder" in model_json["components"]
+        assert model_json["components"]["encoder"]["status"] == "built"
 
 
 def test_bigan_schema_and_description_are_torch_free():

@@ -343,7 +343,18 @@ def with_noise(value, std, generator):
     """``value + std * eps`` from ``generator``; no draw when ``std`` is zero."""
     if std == 0:
         return value
-    return value + std * torch.randn(value.shape, generator=generator, device=value.device, dtype=value.dtype)
+    if isinstance(value, torch.Tensor):
+        if not value.is_floating_point():
+            return value
+        return value + std * torch.randn(value.shape, generator=generator, device=value.device, dtype=value.dtype)
+    if isinstance(value, dict):
+        return {key: with_noise(value[key], std, generator) for key in sorted(value)}
+    if isinstance(value, tuple):
+        items = tuple(with_noise(item, std, generator) for item in value)
+        return type(value)(*items) if hasattr(value, '_fields') else items
+    if isinstance(value, list):
+        return [with_noise(item, std, generator) for item in value]
+    return value
 
 
 def schedule_learning_rates(trainer, completed_steps):
@@ -495,11 +506,13 @@ class ReferenceTrainer:
         self.program = compile_objective_program(
             self.graph, self.prior, config, self.objectives, self.gan, self.penalty, self.spread, extra_term)
         groups = [{"params": list(self.program.generator_parameters), "lr": opt["lr"]}]
-        if config.get('recipe'):
+        if config.get('recipe') or self.program.encoder_parameters:
             groups[0]['role'] = 'generator'
+        if self.program.encoder_parameters:
+            groups.append({"params": list(self.program.encoder_parameters), "lr": opt["lr"], "role": "encoder"})
         if self.program.prior_parameters:
             groups.append({"params": list(self.program.prior_parameters), "lr": opt["lr"] * opt["prior_lr_mult"], "betas": tuple(opt["prior_betas"])})
-            if config.get('recipe'):
+            if config.get('recipe') or self.program.encoder_parameters:
                 groups[-1]['role'] = 'prior'
             if self.recipe.prior_eps is not None:
                 groups[-1]['eps'] = self.recipe.prior_eps
@@ -782,15 +795,27 @@ class ReferenceTrainer:
         generator parameters.
         """
         terms = getattr(self.program, 'adversarial_terms', ()) or ()
+        has_joint = any(getattr(term, 'joint', False) for term in terms)
+
+        def _iter_probe_paths(path):
+            if isinstance(path, str):
+                yield path
+            elif isinstance(path, tuple):
+                for _, target in path:
+                    if isinstance(target, str):
+                        yield target
+
         active_fake_paths = [
-            term.generator_phase.fake.path
+            target
             for term in terms
             if getattr(term, 'generator_weight', 0.0) != 0.0
+            for target in _iter_probe_paths(term.generator_phase.fake.path)
         ]
         inactive_fake_paths = [
-            term.generator_phase.fake.path
+            target
             for term in terms
             if getattr(term, 'generator_weight', 0.0) == 0.0
+            for target in _iter_probe_paths(term.generator_phase.fake.path)
         ]
         sampling_path = self.config.get('sampling', {}).get('generated')
 
@@ -802,15 +827,28 @@ class ReferenceTrainer:
                 seen.add(path)
                 candidates.append(path)
 
-        for path in active_fake_paths:
-            add_candidate(path)
-        for path in inactive_fake_paths:
-            add_candidate(path)
-        if sampling_path and self._is_trainable_root_path(sampling_path):
-            add_candidate(sampling_path)
-        add_candidate('generated')
-        if sampling_path:
-            add_candidate(sampling_path)
+        if has_joint:
+            # Joint BiGAN fake paths may wrap [G(z), z] or dict ports; probe the
+            # direct generator output first so constant z does not dilute secant norms.
+            add_candidate('generated')
+            if sampling_path and self._is_trainable_root_path(sampling_path):
+                add_candidate(sampling_path)
+            for path in active_fake_paths:
+                add_candidate(path)
+            for path in inactive_fake_paths:
+                add_candidate(path)
+            if sampling_path:
+                add_candidate(sampling_path)
+        else:
+            for path in active_fake_paths:
+                add_candidate(path)
+            for path in inactive_fake_paths:
+                add_candidate(path)
+            if sampling_path and self._is_trainable_root_path(sampling_path):
+                add_candidate(sampling_path)
+            add_candidate('generated')
+            if sampling_path:
+                add_candidate(sampling_path)
 
         fallback = None
         for path in candidates:

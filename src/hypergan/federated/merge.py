@@ -121,6 +121,14 @@ def _check_nested_finite(obj: Any, path: str) -> tuple[bool, str]:
     if isinstance(obj, torch.Tensor):
         if obj.is_floating_point() or obj.is_complex():
             if not bool(torch.isfinite(obj).all()):
+                # ParticleGAN's atomic_ledger.row_dist uses +inf as the unassigned-row sentinel.
+                if (
+                    path.endswith(".atomic_ledger.row_dist")
+                    and obj.is_floating_point()
+                    and not bool(torch.isnan(obj).any())
+                    and not bool(torch.isneginf(obj).any())
+                ):
+                    return True, ""
                 return False, f"non-finite tensor at {path}"
         return True, ""
     if isinstance(obj, bool):
@@ -203,12 +211,12 @@ def validate_payload_finite(
 
 
 def classify_param_component(key: str, spec: FederatedStateSpec | None = None) -> str:
-    """Classify a canonical parameter key into ``generator``, ``critic``, ``prior``, or ``other``."""
+    """Classify a canonical parameter key into ``generator``, ``encoder``, ``critic``, ``prior``, or ``other``."""
     if key.startswith("prior.") or (spec is not None and key in spec.prior_particle_keys):
         return "prior"
     parts = key.split(".")
     comp_name = parts[2] if (len(parts) >= 3 and parts[0] == "graph" and parts[1] == "models") else parts[0]
-    if spec is not None and comp_name in spec.critic_trainable_keys:
+    if spec is not None and (key in spec.critic_trainable_keys or comp_name in spec.critic_trainable_keys):
         return "critic"
     lower = comp_name.lower()
     if lower == "generator" or lower.startswith("generator_") or lower == "gen":
@@ -216,11 +224,20 @@ def classify_param_component(key: str, spec: FederatedStateSpec | None = None) -
     if (
         lower == "discriminator"
         or lower.startswith("discriminator_")
+        or lower.endswith("_discriminator")
         or lower == "critic"
         or lower.startswith("critic_")
+        or lower.endswith("_critic")
         or lower == "disc"
     ):
         return "critic"
+    if (
+        lower == "encoder"
+        or lower.startswith("encoder_")
+        or lower.endswith("_encoder")
+        or lower == "enc"
+    ):
+        return "encoder"
     return "other"
 
 

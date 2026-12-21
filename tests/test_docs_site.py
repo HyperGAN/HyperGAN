@@ -144,10 +144,10 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_21_sections_and_195_fields(self):
+    def test_schema_introspects_21_sections_and_196_fields(self):
         schema = self.data["schema"]
         self.assertEqual(schema["total_sections"], 21)
-        self.assertEqual(schema["total_fields"], 195)
+        self.assertEqual(schema["total_fields"], 196)
         self.assertEqual(len(schema["top_level"]), 5)
         self.assertEqual(len(schema["sections"]), 16)
 

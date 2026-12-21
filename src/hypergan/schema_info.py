@@ -486,6 +486,12 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "description": "Deterministic RNG seed for preview sampling.",
                     "default": 123,
                 },
+                "mode": {
+                    "type": "string",
+                    "description": "Preview representation mode: 'auto' detects image previews automatically (including image-shaped sampling outputs or comparisons on non-image domains), 'image' forces PNG-only image previews without requiring image-shaped batch.real, and 'tensor' forces raw JSON tensor previews.",
+                    "choices": ["auto", "image", "tensor"],
+                    "default": "auto",
+                },
                 "output": {
                     "type": "string",
                     "description": "Primary generator output binding to sample.",

@@ -33,6 +33,7 @@ except ModuleNotFoundError:  # Python 3.10
 
 
 VALID_TRAINING_PRECISIONS = ("float32", "bf16_channels_last")
+VALID_SAMPLING_MODES = ("auto", "image", "tensor")
 
 DEFAULT = {
     "schema_version": 1,
@@ -420,7 +421,7 @@ def resolve_config(raw):
             result[key] = deepcopy(value)
         elif isinstance(result[key], dict):
             extra = (
-                {'particle_ids', 'generated', 'views', 'comparison'}
+                {'mode', 'particle_ids', 'generated', 'views', 'comparison'}
                 if key == 'sampling'
                 else (
                     {'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight'}
@@ -646,6 +647,12 @@ def resolve_config(raw):
         _positive(result[section]["seed"], f"{section}.seed", integer=True, zero=True)
     _positive(result["sampling"]["count"], "sampling.count", integer=True)
     sampling = result['sampling']
+    if 'mode' in sampling:
+        mode = sampling['mode']
+        if not isinstance(mode, str) or mode not in VALID_SAMPLING_MODES:
+            raise ValueError(
+                'sampling.mode must be one of ' + ', '.join(VALID_SAMPLING_MODES)
+            )
     if 'generated' in sampling and (not isinstance(sampling['generated'], str)
             or not sampling['generated'].startswith('components.')
             or len(sampling['generated'].split('.')) < 2):
@@ -665,6 +672,8 @@ def resolve_config(raw):
                    or not isinstance(column['binding'], str) or not column['binding']
                    for column in comparison)):
         raise ValueError('sampling.comparison requires two to four labelled image bindings')
+    if sampling.get('mode') == 'tensor' and (views or comparison):
+        raise ValueError("sampling.mode = 'tensor' cannot be combined with sampling.views or sampling.comparison")
     _resolve_samplers(result)
     if "engine" in result:
         result["engine"] = normalize_engine_table(result["engine"], "engine")
@@ -883,6 +892,8 @@ def numerical_values(config):
         values['training'].pop('initialization', None)
     if values.get('training', {}).get('precision') == 'float32':
         values['training'].pop('precision', None)
+    if values.get('sampling', {}).get('mode') == 'auto':
+        values['sampling'].pop('mode', None)
     if isinstance(values.get('adversarial'), dict):
         values['adversarial'].pop('id', None)
     return values

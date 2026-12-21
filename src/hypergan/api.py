@@ -794,18 +794,28 @@ def explain(model):
         for name in seen:
             reach[name].append(f'loss {label}')
     terms = []
+    has_joint = False
     if 'adversarial' in recipe:
+        adv = recipe['adversarial']
         disc_inputs = components.get('discriminator', {}).get('inputs', {})
-        fake_path = recipe['adversarial'].get('fake', 'generated')
+        fake_path = adv.get('fake', 'generated')
+        real_path = adv.get('real', 'batch.real')
+        is_joint = bool(adv.get('joint'))
+        has_joint = has_joint or is_joint
         if any(p == 'candidate' or p.startswith('candidate.') or producer(p) == 'generator' for p in disc_inputs.values()):
-            terms.append(('discriminator', fake_path))
+            terms.append(('discriminator', fake_path, real_path if is_joint else None))
     for t in recipe.get('adversarial_terms', ()):
-        terms.append((t['component'], t['fake']))
-    for critic_name, fake in terms:
+        is_joint = bool(t.get('joint'))
+        has_joint = has_joint or is_joint
+        terms.append((t['component'], t['fake'], t['real'] if is_joint else None))
+    for critic_name, fake, joint_real in terms:
         orig_critic = inv_name_map.get(critic_name, critic_name)
         critic_label = f'{critic_name} ({orig_critic})' if orig_critic != critic_name else critic_name
         for name in upstream(fake, components):
             reach[name].append(f'fooling {critic_label}')
+        if joint_real is not None:
+            for name in upstream(joint_real, components):
+                reach[name].append(f'fooling {critic_label} (joint)')
 
     lines = []
     networks = model.spec.get('networks') if is_model_file(model.spec) else None
@@ -822,6 +832,8 @@ def explain(model):
                 group = f'parameters of {reuse_target}'
             elif net_spec.get('trainable') is False or spec.get('trainable') is False or net_spec.get('freeze_parameters') or spec.get('freeze_parameters'):
                 group = 'none (frozen)'
+            elif has_joint and role == 'encoder':
+                group = f'encoder optimizer group, lr = {g_lr_str}'
             else:
                 group = f'generator-side Adam, lr = {g_lr_str}'
             lines.append(f'{orig_name} [{role}] {factory}')
@@ -841,6 +853,8 @@ def explain(model):
             role = inferred[name]
             if role == 'critic':
                 group = f'{critic_group}, lr = {d_lr_str}'
+            elif has_joint and role == 'encoder' and spec.get('trainable', True) and 'reuse' not in spec:
+                group = f'encoder optimizer group, lr = {g_lr_str}'
             else:
                 group = f'generator-side Adam, lr = {g_lr_str}'
             lines.append(f'{orig_name} [{role}] {factory}')
@@ -943,13 +957,17 @@ def sampler(fn, *, inputs=None, count=None, seed=None, **args):
     return entry
 
 
-def adversarial(critic, *, weight=1.0, critic_weight=None, generator_weight=None, penalty=1.0, real=None, fake=None, inputs=None, id=None):
+def adversarial(critic, *, weight=1.0, critic_weight=None, generator_weight=None, penalty=1.0, real=None, fake=None, inputs=None, id=None, joint=False):
     """Define an adversarial loss term binding a critic network to real and generated inputs."""
+    if type(joint) is not bool:
+        raise ValueError('adversarial.joint must be boolean')
     loss = {'type': 'adversarial', 'critic': critic, 'weight': weight, 'penalty': penalty}
     for key, value in (('critic_weight', critic_weight), ('generator_weight', generator_weight),
                        ('real', real), ('fake', fake), ('inputs', inputs), ('id', id)):
         if value is not None:
             loss[key] = value
+    if joint:
+        loss['joint'] = True
     return loss
 
 
@@ -2238,6 +2256,8 @@ def lift(raw, *, base=None):
     def _lift_binding(b):
         if isinstance(b, str) and b.startswith('components.'):
             return b[len('components.'):]
+        if isinstance(b, dict):
+            return {k: _lift_binding(v) for k, v in b.items()}
         return b
 
     for name, spec in components.items():
@@ -2274,6 +2294,8 @@ def lift(raw, *, base=None):
         for key in ('critic_weight', 'generator_weight', 'id', 'real', 'fake'):
             if key in term:
                 entry[key] = _lift_binding(term[key]) if key in ('real', 'fake') else term[key]
+        if term.get('joint') is True:
+            entry['joint'] = True
         if 'inputs' in term and isinstance(term['inputs'], dict):
             entry['inputs'] = {ik: _lift_binding(iv) for ik, iv in term['inputs'].items()}
         losses.append(entry)
@@ -2289,6 +2311,8 @@ def lift(raw, *, base=None):
         for k in ('real', 'fake', 'id', 'critic_weight', 'generator_weight'):
             if k in term:
                 entry[k] = _lift_binding(term[k]) if k in ('real', 'fake') else term[k]
+        if term.get('joint') is True:
+            entry['joint'] = True
         if 'inputs' in term and isinstance(term['inputs'], dict):
             entry['inputs'] = {ik: _lift_binding(iv) for ik, iv in term['inputs'].items()}
         if term.get('penalty') is False:

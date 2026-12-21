@@ -27,9 +27,11 @@ class SampleBinding:
 
     ``detach_sample`` drops the graph before the critic forward.
     ``detach_score`` drops it after the forward. A policy that only detaches
-    inputs cannot express both cuts.
+    inputs cannot express both cuts. ``path`` is either a dotted path string
+    or a sorted tuple of ``(key, dotted_path)`` pairs for multi-port dict
+    candidates (e.g. joint BiGAN ``D(x, z)``).
     """
-    path: str
+    path: object
     detach_sample: bool
     detach_score: bool
     use_draw_cache: bool = False
@@ -63,6 +65,7 @@ class AdversarialTerm:
     critic_phase: PhaseSamples
     generator_phase: PhaseSamples
     id: str
+    joint: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,130 @@ class ObjectiveProgram:
     gan: object
     penalty: object
     spread: object
+    encoder_parameters: tuple = ()
+
+    @property
+    def generator_and_encoder_parameters(self):
+        if not self.encoder_parameters:
+            return self.generator_parameters
+        return (*self.generator_parameters, *self.encoder_parameters)
+
+
+def _is_candidate_route(path):
+    return isinstance(path, str) and (path == "candidate" or path.startswith("candidate."))
+
+
+def _normalize_sample_path(path):
+    if isinstance(path, str):
+        if not path:
+            raise ValueError("Adversarial sample path must be a non-empty string")
+        return path
+    if isinstance(path, dict):
+        if not path:
+            raise ValueError("Adversarial dict sample binding must be non-empty")
+        normalized = []
+        for key in sorted(path):
+            value = path[key]
+            if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
+                raise ValueError("Adversarial dict sample binding keys and paths must be non-empty strings")
+            normalized.append((key, value))
+        return tuple(normalized)
+    raise ValueError(f"Unsupported adversarial sample binding: {path!r}")
+
+
+def _path_may_call_component(path):
+    if isinstance(path, str):
+        return path.startswith("components.")
+    if isinstance(path, tuple):
+        return any(isinstance(target, str) and target.startswith("components.") for _, target in path)
+    return False
+
+
+def _resolve_sample_path(graph, context, path):
+    if isinstance(path, tuple):
+        return {key: graph.resolve(target, context) for key, target in path}
+    return graph.resolve(path, context)
+
+
+def _pack_candidate_dict(sample):
+    if not isinstance(sample, dict) or not sample:
+        raise ValueError("Candidate dict sample must be a non-empty mapping")
+    keys = sorted(sample)
+    tensors = []
+    for key in keys:
+        value = sample[key]
+        if not isinstance(value, torch.Tensor) or value.ndim < 1:
+            raise ValueError(f"Dict candidate entry {key!r} must be a tensor with a batch dimension")
+        tensors.append(value)
+    batch_n = int(tensors[0].shape[0])
+    for key, tensor in zip(keys, tensors):
+        if int(tensor.shape[0]) != batch_n:
+            raise ValueError(
+                f"Dict candidate entry {key!r} batch size {int(tensor.shape[0])} does not match {batch_n}"
+            )
+    float_dtypes = [tensor.dtype for tensor in tensors if tensor.is_floating_point()]
+    if float_dtypes:
+        common_dtype = float_dtypes[0]
+        for dt in float_dtypes[1:]:
+            common_dtype = torch.promote_types(common_dtype, dt)
+    else:
+        common_dtype = torch.float32
+    layout = []
+    flat_parts = []
+    offset = 0
+    for key, tensor in zip(keys, tensors):
+        tail_shape = tuple(int(dim) for dim in tensor.shape[1:])
+        flat = tensor.reshape(batch_n, -1)
+        width = int(flat.shape[1])
+        flat_parts.append(flat if flat.dtype == common_dtype else flat.to(dtype=common_dtype))
+        layout.append((key, tail_shape, tensor.dtype, offset, width))
+        offset += width
+    return torch.cat(flat_parts, dim=1), tuple(layout)
+
+
+def _unpack_candidate_dict(packed, layout):
+    batch_n = int(packed.shape[0])
+    unpacked = {}
+    for key, tail_shape, orig_dtype, offset, width in layout:
+        part = packed[:, offset:offset + width].reshape((batch_n, *tail_shape))
+        if part.dtype != orig_dtype:
+            part = part.to(dtype=orig_dtype)
+        unpacked[key] = part
+    return unpacked
+
+
+def _candidate_route_keys(routes):
+    bare = [route for route in routes if route.path == "candidate"]
+    dotted = [route for route in routes if route.path.startswith("candidate.")]
+    if bare and dotted:
+        raise ValueError("The adversarial term cannot mix bare 'candidate' and 'candidate.<key>' inputs")
+    if bare:
+        if len(bare) != 1:
+            raise ValueError("The adversarial term requires exactly one candidate input")
+        return None
+    if not dotted:
+        raise ValueError("The adversarial term requires exactly one candidate input")
+    keys = []
+    for route in dotted:
+        subpath = route.path.split(".", 1)[1]
+        if not subpath or "." in subpath:
+            raise ValueError(f"Unsupported candidate input route {route.path!r}; expected 'candidate.<key>'")
+        keys.append(subpath)
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate 'candidate.<key>' critic input routes are not allowed")
+    return tuple(sorted(keys))
+
+
+def _eval_generator_adversarial_loss(term, fake_score, real_score):
+    if term.joint:
+        joint_fn = getattr(term.gan, "joint_g_loss", None)
+        if not callable(joint_fn):
+            raise ValueError(
+                f"Adversarial term {term.id!r} sets joint=True, but loss "
+                f"{type(term.gan).__name__} does not implement joint_g_loss()"
+            )
+        return joint_fn(fake_score, real_score)
+    return term.gan.g_loss(fake_score, real_score)
 
 
 def _ordered_unique(parameters):
@@ -101,24 +228,41 @@ def _ordered_unique(parameters):
     return tuple(ordered)
 
 
-def _phases(real, fake, *, shared_fake=False):
+def _phases(real, fake, *, shared_fake=False, joint=False):
+    real_path = _normalize_sample_path(real)
+    fake_path = _normalize_sample_path(fake)
+    if joint:
+        # Joint BiGAN: critic step detaches both fake (G(z), z) and real (x, E(x))
+        # samples before the critic forward; generator step keeps both live so
+        # joint_g_loss flows gradients into G, E, and prior.
+        critic = PhaseSamples(
+            SampleBinding(real_path, detach_sample=True, detach_score=False),
+            SampleBinding(fake_path, detach_sample=True, detach_score=False, use_draw_cache=shared_fake))
+        generator = PhaseSamples(
+            SampleBinding(real_path, detach_sample=False, detach_score=False),
+            SampleBinding(fake_path, detach_sample=False, detach_score=False))
+        return critic, generator
     # Critic step detaches the fake sample before the forward. Generator step
     # detaches the real score after the forward. Those cuts are not the same.
     critic = PhaseSamples(
-        SampleBinding(real, detach_sample=False, detach_score=False),
-        SampleBinding(fake, detach_sample=True, detach_score=False, use_draw_cache=shared_fake))
+        SampleBinding(real_path, detach_sample=False, detach_score=False),
+        SampleBinding(fake_path, detach_sample=True, detach_score=False, use_draw_cache=shared_fake))
     generator = PhaseSamples(
-        SampleBinding(real, detach_sample=False, detach_score=True),
-        SampleBinding(fake, detach_sample=False, detach_score=False))
+        SampleBinding(real_path, detach_sample=False, detach_score=True),
+        SampleBinding(fake_path, detach_sample=False, detach_score=False))
     return critic, generator
 
 
 def _routes(inputs):
     routes = tuple(
-        InputRoute(argument, path, path != "candidate", path != "candidate")
+        InputRoute(
+            argument,
+            path,
+            not _is_candidate_route(path),
+            not _is_candidate_route(path),
+        )
         for argument, path in inputs.items())
-    if sum(route.path == "candidate" for route in routes) != 1:
-        raise ValueError("The adversarial term requires exactly one candidate input")
+    _candidate_route_keys(routes)
     return routes
 
 
@@ -135,14 +279,37 @@ def compile_objective_program(graph, prior, config, objectives, gan, penalty, sp
     shared_fake = bool(config.get("recipe")) and any(spec["component"] != "discriminator" for spec in extra_specs)
 
     def compile_term(spec, module, routes, loss, penalty_fn):
+        term_routes = _routes(routes)
+        route_keys = _candidate_route_keys(term_routes)
+        real_spec = spec.get("real", "batch.real")
+        fake_spec = spec.get("fake", "generated")
+        if route_keys is None:
+            if isinstance(real_spec, dict) or isinstance(fake_spec, dict):
+                raise ValueError(
+                    "Dict adversarial 'real'/'fake' bindings require 'candidate.<key>' critic inputs"
+                )
+        else:
+            if not isinstance(real_spec, dict) or not isinstance(fake_spec, dict):
+                raise ValueError(
+                    "'candidate.<key>' critic inputs require dict adversarial 'real' and 'fake' bindings"
+                )
+            real_keys = tuple(sorted(real_spec))
+            fake_keys = tuple(sorted(fake_spec))
+            if real_keys != route_keys or fake_keys != route_keys:
+                raise ValueError(
+                    f"Dict adversarial 'real' ({real_keys}) and 'fake' ({fake_keys}) keys must match "
+                    f"critic candidate routes ({route_keys})"
+                )
+        joint = bool(spec.get("joint", False))
         critic_phase, generator_phase = _phases(
-            spec.get("real", "batch.real"), spec.get("fake", "generated"), shared_fake=shared_fake)
+            real_spec, fake_spec, shared_fake=shared_fake, joint=joint)
         return AdversarialTerm(
-            module=module, routes=_routes(routes), weight=spec["weight"],
+            module=module, routes=term_routes, weight=spec["weight"],
             critic_weight=spec.get("critic_weight", spec["weight"]),
             generator_weight=spec.get("generator_weight", spec["weight"]),
             penalty=penalty_fn is not None, penalty_fn=penalty_fn, gan=loss,
-            critic_phase=critic_phase, generator_phase=generator_phase, id=spec.get("id", "adversarial"))
+            critic_phase=critic_phase, generator_phase=generator_phase,
+            id=spec.get("id", "adversarial"), joint=joint)
 
     terms = [compile_term(primary, discriminator, graph.specs["discriminator"]["inputs"], gan, penalty)]
     for spec in extra_specs:
@@ -154,7 +321,7 @@ def compile_objective_program(graph, prior, config, objectives, gan, penalty, sp
         # here: a discriminator parameter that appears in the generator sequence is
         # an overlap, which the ownership check below rejects.
         critic_parameters = _ordered_unique(parameter for parameter in discriminator.parameters() if parameter.requires_grad)
-        generator_parameters = _ordered_unique(graph.generator_parameters())
+        non_critic_parameters = _ordered_unique(graph.generator_parameters())
     else:
         critic_parameters = _ordered_unique(
             parameter
@@ -169,12 +336,37 @@ def compile_objective_program(graph, prior, config, objectives, gan, penalty, sp
                 continue
             for parameter in term.module.parameters():
                 owned.add(id(parameter))
-        generator_parameters = _ordered_unique(
+        non_critic_parameters = _ordered_unique(
             parameter for parameter in graph.generator_parameters() if id(parameter) not in owned)
+    is_joint = any(term.joint for term in terms)
+    if is_joint:
+        critic_comp_names = {"discriminator", *(spec["component"] for spec in extra_specs)}
+        for name in critic_comp_names:
+            if graph.specs.get(name, {}).get("role") == "encoder":
+                raise ValueError(f"Critic component {name!r} cannot have role='encoder'")
+        encoder_parameters = _ordered_unique(
+            parameter
+            for name, model in graph.models.items()
+            if name not in critic_comp_names and graph.specs.get(name, {}).get("role") == "encoder"
+            for parameter in model.parameters()
+            if parameter.requires_grad
+        )
+        encoder_ids = {id(parameter) for parameter in encoder_parameters}
+        generator_parameters = _ordered_unique(
+            parameter for parameter in non_critic_parameters if id(parameter) not in encoder_ids
+        )
+    else:
+        encoder_parameters = ()
+        generator_parameters = non_critic_parameters
     prior_checked = tuple(prior.parameters())
     prior_parameters = _ordered_unique(parameter for parameter in prior_checked if parameter.requires_grad)
     seen = {}
-    for name, parameters in (("critic", critic_parameters), ("generator", generator_parameters), ("prior", prior_parameters)):
+    for name, parameters in (
+        ("critic", critic_parameters),
+        ("generator", generator_parameters),
+        ("encoder", encoder_parameters),
+        ("prior", prior_parameters),
+    ):
         for parameter in parameters:
             previous = seen.get(id(parameter))
             if previous is not None:
@@ -187,7 +379,8 @@ def compile_objective_program(graph, prior, config, objectives, gan, penalty, sp
         for term, function in zip(config["objectives"], objectives))
     return ObjectiveProgram(
         "d-then-g-v1", critic_parameters, generator_parameters, prior_parameters, prior_checked,
-        terms, compiled, config["prior_regularizer"]["rows"], gan, penalty, spread)
+        terms, compiled, config["prior_regularizer"]["rows"], gan, penalty, spread,
+        encoder_parameters=encoder_parameters)
 
 
 def _phase_detaches(route, phase):
@@ -210,14 +403,14 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
     through a fresh component forward. Detached routes keep the generation cache.
     """
     from .training import with_noise
-    source_candidate = candidate
+    source_candidate = candidate if isinstance(candidate, torch.Tensor) else None
     candidate = with_noise(candidate, *noise)
     detached = detach(context)
     detached["candidate"] = candidate
     live = None
     kwargs = {}
     for route in term.routes:
-        if condition_overrides is not None and route.path != "candidate" and route.argument in condition_overrides:
+        if condition_overrides is not None and not _is_candidate_route(route.path) and route.argument in condition_overrides:
             kwargs[route.argument] = detach(condition_overrides[route.argument])
             continue
         if _phase_detaches(route, phase):
@@ -237,28 +430,79 @@ def score_candidate(term, candidate, context, graph, phase, *, module=None, nois
 
 def critic_conditioning_kwargs(term, context, graph):
     """Resolve detached non-candidate conditioning tensors for a conditional critic penalty."""
-    non_candidate = [route for route in term.routes if route.path != "candidate"]
+    non_candidate = [route for route in term.routes if not _is_candidate_route(route.path)]
     if not non_candidate:
         return {}
     detached = detach(context)
     return {route.argument: detach(graph.resolve(route.path, detached)) for route in non_candidate}
 
 
-def make_scored_critic(term, context, graph, *, noise=(0, None)):
+def make_scored_critic(term, context, graph, *, noise=(0, None), pack_layout=None):
     """Wrap ``term.module`` in ``ScoredCritic`` with dynamic ``.bf16`` parity."""
     from .training import ScoredCritic
     use_bf16 = bool(graph._training_bf16_active and graph.uses_bf16(term.module))
     critic = ScoredCritic(term.module, None, bf16=use_bf16)
-    critic.score = lambda module, value, _critic=critic, **condition_overrides: score_candidate(
-        term, value, context, graph, "critic",
-        module=module, noise=noise, bf16=_critic.bf16,
-        condition_overrides=condition_overrides or None,
-    )
+    if pack_layout is None:
+        critic.score = lambda module, value, _critic=critic, **condition_overrides: score_candidate(
+            term, value, context, graph, "critic",
+            module=module, noise=noise, bf16=_critic.bf16,
+            condition_overrides=condition_overrides or None,
+        )
+    else:
+        def _packed_score(module, value, _critic=critic, _layout=pack_layout, **condition_overrides):
+            unpacked = _unpack_candidate_dict(value, _layout)
+            return score_candidate(
+                term, unpacked, context, graph, "critic",
+                module=module, noise=noise, bf16=_critic.bf16,
+                condition_overrides=condition_overrides or None,
+            )
+        critic.score = _packed_score
     return critic
 
 
+def invoke_term_critic_penalty(term, context, graph, real, fake, *, noise=(0, None)):
+    """Evaluate a term's critic penalty, packing dict-port candidates for joint fwAD R1/R2."""
+    from .particlegan_runtime import invoke_critic_penalty
+    pack_layout = None
+    penalty_real, penalty_fake = real, fake
+    uses_dict_ports = isinstance(term.critic_phase.real.path, tuple) or isinstance(term.critic_phase.fake.path, tuple)
+    if uses_dict_ports:
+        if not (isinstance(real, dict) and isinstance(fake, dict)):
+            raise ValueError("Adversarial real and fake samples must both be dicts when using 'candidate.<key>' routes")
+        penalty_real, real_layout = _pack_candidate_dict(real)
+        penalty_fake, fake_layout = _pack_candidate_dict(fake)
+        real_sig = tuple((key, shape, width) for key, shape, _, _, width in real_layout)
+        fake_sig = tuple((key, shape, width) for key, shape, _, _, width in fake_layout)
+        if real_sig != fake_sig:
+            raise ValueError(
+                f"Dict real and fake candidate shapes must match for critic penalty: {real_sig} vs {fake_sig}"
+            )
+        pack_layout = real_layout
+    critic = make_scored_critic(term, context, graph, noise=noise, pack_layout=pack_layout)
+    cond_kwargs = critic_conditioning_kwargs(term, context, graph)
+    return invoke_critic_penalty(term.penalty_fn, critic, penalty_real, penalty_fake, **cond_kwargs)
+
+
 def _sample_tensor(graph, context, binding):
-    value = graph.resolve(binding.path, context)
+    if binding.detach_sample and not binding.use_draw_cache:
+        saved_bn = []
+        if _path_may_call_component(binding.path):
+            for sub in graph.modules():
+                if (
+                    isinstance(sub, torch.nn.modules.batchnorm._BatchNorm)
+                    and sub.training
+                    and sub.track_running_stats
+                ):
+                    sub.track_running_stats = False
+                    saved_bn.append(sub)
+        try:
+            with torch.no_grad():
+                value = _resolve_sample_path(graph, context, binding.path)
+        finally:
+            for sub in saved_bn:
+                sub.track_running_stats = True
+        return detach(value)
+    value = _resolve_sample_path(graph, context, binding.path)
     return detach(value) if binding.detach_sample else value
 
 
@@ -364,7 +608,7 @@ def _bound_scores(term, context, graph, phase_name, phase, *, first, noise, prep
                 or getattr(term.module, "_unified_v19_record", None)
                 or getattr(term.module, "_unified_v18_record", None)
             )
-        if candidate_rec is not None and hasattr(candidate_rec, "prepare_step_etc"):
+        if candidate_rec is not None and hasattr(candidate_rec, "prepare_step_etc") and isinstance(real, torch.Tensor):
             rec_etc = candidate_rec
             etc_real = prepare_etc_real(real) if prepare_etc_real is not None else real
             rec_etc.prepare_step_etc(etc_real)
@@ -479,7 +723,7 @@ def _rhbi_generator_context(trainer, terms, real=None):
     """Return ``(rhbi_module, is_discrete, use_simplex)`` for the current generator step."""
     from particlegan import ParticlePrior
 
-    if len(terms) != 1:
+    if len(terms) != 1 or getattr(terms[0], "joint", False):
         return None, False, False
     rhbi = getattr(terms[0].gan, "t1c", None) or getattr(terms[0].gan, "rhbi", None)
     if rhbi is None or not hasattr(rhbi, "bind_discrete_prior_step"):
@@ -583,6 +827,12 @@ def batch_diversity_ratio(fake_samples, real_samples):
     Returns 1.0 when batch size < 2 or real sample spread is zero, so a
     collapsed generator emitting one identical non-flat image reports 0.0.
     """
+    if isinstance(fake_samples, dict) and isinstance(real_samples, dict):
+        try:
+            fake_samples, _ = _pack_candidate_dict(fake_samples)
+            real_samples, _ = _pack_candidate_dict(real_samples)
+        except ValueError:
+            return torch.ones((), dtype=torch.float32)
     if (
         not isinstance(fake_samples, torch.Tensor)
         or not isinstance(real_samples, torch.Tensor)
@@ -769,7 +1019,8 @@ def _select_pullback_kind(trainer, program, real, latent, ids):
         return None
     term = program.adversarial_terms[0]
     if (
-        len(term.routes) != 1
+        term.joint
+        or len(term.routes) != 1
         or term.generator_weight != 1.0
         or term.generator_phase.real.path != "batch.real"
         or term.generator_phase.fake.path != "generated"
@@ -1003,12 +1254,8 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
     stream = trainer.streams["noise"]
     noise = ((output_std, stream), (input_std, stream))
 
-    from .particlegan_runtime import invoke_critic_penalty
-
     def penalty(term, real, fake):
-        critic = make_scored_critic(term, context, trainer.graph, noise=(input_std, stream))
-        cond_kwargs = critic_conditioning_kwargs(term, context, trainer.graph)
-        return invoke_critic_penalty(term.penalty_fn, critic, real, fake, **cond_kwargs)
+        return invoke_term_critic_penalty(term, context, trainer.graph, real, fake, noise=(input_std, stream))
     thermal_coordinator = getattr(trainer, "thermal_coordinator", None)
     if thermal_coordinator is not None:
         thermal_coordinator.synchronize()
@@ -1156,7 +1403,10 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                 trainer, program, d_real_samples, context.get("latent"), ids
             )
             gen_checked = list(program.generator_parameters)
+            enc_checked = list(program.encoder_parameters)
+            all_gen_checked = list(program.generator_and_encoder_parameters)
             prior_checked = list(program.prior_checked) if program.prior_checked else []
+            enc_grad_norm_t = zero_scalar
             if pullback_kind is not None:
                 objective_losses = []
                 grad_norms = {"gen": zero_scalar, "prior": zero_scalar}
@@ -1204,6 +1454,12 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                 prior_grad_norm_t = grad_norms["prior"]
             else:
                 trainer.opt_g.zero_grad(set_to_none=True)
+                has_joint_term = any(term.joint for term in terms)
+                set_rows = getattr(trainer.opt_g, 'set_sampled_rows', None)
+                rows_set = False
+                if has_joint_term and set_rows is not None and ids is not None and program.prior_parameters:
+                    set_rows(trainer.prior.z, ids)
+                    rows_set = True
                 effective_simplex = _prepare_discrete_prior_step(
                     trainer, rhbi_mod, is_discrete_prior, use_rhbi_simplex, ids, gen_real_batch
                 )
@@ -1212,7 +1468,7 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                     term = terms[0]
                     real, fake, real_score, fake_score = _bound_scores(
                         term, context, trainer.graph, "generator", term.generator_phase, first="fake", noise=noise)
-                    g_adversarial = term.gan.g_loss(fake_score, real_score)
+                    g_adversarial = _eval_generator_adversarial_loss(term, fake_score, real_score)
                     prior_loss, objective_losses = _generator_tail(trainer, program, context, ids, fake)
                     if effective_simplex and rhbi_mod is not None:
                         unique_ids = ids.unique() if ids is not None else None
@@ -1227,7 +1483,7 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                     for term in eval_terms:
                         real, fake, real_score, fake_score = _bound_scores(
                             term, context, trainer.graph, "generator", term.generator_phase, first="fake", noise=noise)
-                        loss = term.gan.g_loss(fake_score, real_score)
+                        loss = _eval_generator_adversarial_loss(term, fake_score, real_score)
                         unweighted.append(loss)
                         weighted.append(term.generator_weight * loss)
                     g_adversarial = _sum_tensors(unweighted)
@@ -1236,19 +1492,26 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                 g_loss = g_adversarial_weighted + prior_loss + sum(objective_losses)
                 if simplex_loss is not None:
                     g_loss = g_loss + simplex_loss
-                set_rows = getattr(trainer.opt_g, 'set_sampled_rows', None)
-                if set_rows is not None and ids is not None and program.prior_parameters:
+                if not rows_set and set_rows is not None and ids is not None and program.prior_parameters:
                     set_rows(trainer.prior.z, ids)
                 _generator_backward(trainer, g_loss, g_adversarial_weighted, prior_loss, simplex_loss, objective_losses)
-                trainer._refuse_nonfinite(g_loss, "Nonfinite generator loss; run stopped",
-                                          [("Nonfinite generator/auxiliary gradient; run stopped", gen_checked),
-                                           ("Nonfinite prior gradient; run stopped", prior_checked)])
+                nonfinite_groups = [("Nonfinite generator/auxiliary gradient; run stopped", gen_checked)]
+                if enc_checked:
+                    nonfinite_groups.append(("Nonfinite encoder gradient; run stopped", enc_checked))
+                nonfinite_groups.append(("Nonfinite prior gradient; run stopped", prior_checked))
+                trainer._refuse_nonfinite(g_loss, "Nonfinite generator loss; run stopped", nonfinite_groups)
                 with torch.no_grad():
                     try:
-                        g_grads = [p.grad.detach() for p in gen_checked if p.grad is not None]
+                        g_grads = [p.grad.detach() for p in all_gen_checked if p.grad is not None]
                         gen_grad_norm_t = _grad_l2_norm(g_grads, zero_scalar)
                     except Exception:
                         gen_grad_norm_t = zero_scalar
+                    if enc_checked:
+                        try:
+                            e_grads = [p.grad.detach() for p in enc_checked if p.grad is not None]
+                            enc_grad_norm_t = _grad_l2_norm(e_grads, zero_scalar)
+                        except Exception:
+                            enc_grad_norm_t = zero_scalar
                     try:
                         p_grads = [p.grad.detach() for p in prior_checked if p.grad is not None]
                         prior_grad_norm_t = _grad_l2_norm(p_grads, zero_scalar)
@@ -1256,6 +1519,9 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
                         prior_grad_norm_t = zero_scalar
                 trainer.opt_g.step()
     finally:
+        clear_rows = getattr(trainer.opt_g, 'clear_sampled_rows', None)
+        if clear_rows is not None:
+            clear_rows()
         _clear_discrete_prior_step(trainer, rhbi_mod)
         for sub in saved_bn_tracking:
             sub.track_running_stats = True
@@ -1282,13 +1548,17 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
             diversity_ratio_t = one_scalar
 
     n_objectives = len(objective_losses)
-    values = trainer._metric_transfer([d_loss, d_adversarial, d_adversarial_weighted,
+    has_encoder_norm = bool(enc_checked)
+    transfer_list = [d_loss, d_adversarial, d_adversarial_weighted,
         g_adversarial_weighted, g_loss, g_adversarial, prior_loss, d_penalty,
         critic_real_mean_t, critic_fake_mean_t, critic_accuracy_t,
         critic_grad_norm_t, post_critic_grad_norm_t, gen_grad_norm_t, prior_grad_norm_t,
         particle_rms_t, diversity_ratio_t,
         *objective_losses,
-        *per_term_tensors])
+        *per_term_tensors]
+    if has_encoder_norm:
+        transfer_list.append(enc_grad_norm_t)
+    values = trainer._metric_transfer(transfer_list)
     row = dict(zip(("d_loss", "d_adversarial", "d_adversarial_weighted",
                     "g_adversarial_weighted", "g_loss", "g_adversarial",
                     "prior_loss", "gradient_penalty"), values[:8]))
@@ -1336,10 +1606,16 @@ def _run_native_program_unlocked(trainer, batch, latent_draw, generator_batch, g
     row["grad_norm/critic"] = critic_grad_norm
     row["grad_norm/generator"] = gen_grad_norm
     row["grad_norm/prior"] = prior_grad_norm
+    if has_encoder_norm:
+        raw_gn_enc = values[-1]
+        enc_grad_norm = float(raw_gn_enc) if math.isfinite(raw_gn_enc) else 0.0
+        row["grad_norm_encoder"] = enc_grad_norm
+        row["grad_norm/encoder"] = enc_grad_norm
     row["optimizer/d_guard_ratio"] = d_guard_ratio
     row["prior/particle_rms"] = particle_rms
     row["diversity/ratio"] = diversity_ratio
-    per_term_values = values[17 + n_objectives:]
+    per_term_end = len(values) - (1 if has_encoder_norm else 0)
+    per_term_values = values[17 + n_objectives:per_term_end]
     for idx, (tid, _, _, _, _, _) in enumerate(per_term_records):
         offset = idx * 5
         d_adv_w_v, d_pen_v, d_tot_v, r_mean_v, f_mean_v = per_term_values[offset:offset + 5]

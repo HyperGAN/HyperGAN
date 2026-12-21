@@ -24,13 +24,14 @@ from .training import NOISE_SEED_OFFSET, ReferenceTrainer, ScoredCritic, noise_l
 from .objective_program import (
     _bound_scores,
     _clear_discrete_prior_step,
+    _eval_generator_adversarial_loss,
     _generator_backward,
+    _pack_candidate_dict,
     _prepare_discrete_prior_step,
     _rhbi_generator_context,
     _rhbi_simplex_loss,
     _sum_tensors,
-    make_scored_critic,
-    score_candidate,
+    invoke_term_critic_penalty,
 )
 
 DEFAULT_BUCKET_CAP_BYTES = 25 * 1024 * 1024  # 25 MB default bucket size
@@ -747,6 +748,8 @@ class ReplicatedTrainer(ReferenceTrainer):
     @staticmethod
     def _term_real_sample(phase, context):
         path = phase.real.path
+        if not isinstance(path, str):
+            return None
         if path == 'generated':
             return context.get('generated')
         if path == 'latent':
@@ -1314,6 +1317,11 @@ class ReplicatedTrainer(ReferenceTrainer):
             zero = torch.zeros((), dtype=torch.float64, device=self.device)
 
             def stats_for(sample):
+                if isinstance(sample, dict):
+                    try:
+                        sample, _ = _pack_candidate_dict(sample)
+                    except ValueError:
+                        return None, zero, 0, 0
                 if isinstance(sample, torch.Tensor) and sample.ndim >= 1 and sample.shape[0] > 0 and sample.numel() > 0:
                     b = int(sample.shape[0])
                     flat = sample.detach().reshape(b, -1).double()
@@ -1549,16 +1557,14 @@ class ReplicatedTrainer(ReferenceTrainer):
         terms = self.program.adversarial_terms
         noise = ((output_std, noise_stream), (input_std, noise_stream))
 
-        from .particlegan_runtime import invoke_critic_penalty
         thermal_coordinator = getattr(self, 'thermal_coordinator', None)
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
-        from .objective_program import critic_conditioning_kwargs
         def penalty_fn(term, real_sample, fake_sample):
-            critic_fn = make_scored_critic(term, context, self.graph, noise=(input_std, noise_stream))
-            cond_kwargs = critic_conditioning_kwargs(term, context, self.graph)
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
+            return invoke_term_critic_penalty(
+                term, context, self.graph, real_sample, fake_sample, noise=(input_std, noise_stream)
+            )
 
         def discriminator_forward():
             unweighted = []
@@ -1581,7 +1587,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                     pen_t = penalty_fn(term, r_s, f_s)
                     penalties.append(pen_t)
                 else:
-                    pen_t = f_s.new_zeros(())
+                    pen_t = f_s.new_zeros(()) if isinstance(f_s, torch.Tensor) else torch.zeros((), device=self.device)
                 tot_t = weighted_t + pen_t
                 r_mean_t, f_mean_t, _ = self._critic_score_scalars(r_sc, f_sc)
                 per_term_tensors.extend((
@@ -1598,7 +1604,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                     first_f_sc = f_sc
             d_adv = _sum_tensors(unweighted)
             d_adv_weighted = _sum_tensors(weighted)
-            d_pen = _sum_tensors(penalties) if penalties else (first_fake.new_zeros(()) if first_fake is not None else real.new_zeros(()))
+            d_pen = _sum_tensors(penalties) if penalties else (
+                first_fake.new_zeros(()) if isinstance(first_fake, torch.Tensor) else real.new_zeros(())
+            )
             d_tot = d_adv_weighted + d_pen
             score_stats = self._critic_score_scalars(first_r_sc, first_f_sc)
             diversity_stats = self._sample_diversity_stats(first_fake, first_real)
@@ -1658,7 +1666,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         pen_t = penalty_fn(term, r_s, f_s)
                         penalties.append(pen_t)
                     else:
-                        pen_t = f_s.new_zeros(())
+                        pen_t = f_s.new_zeros(()) if isinstance(f_s, torch.Tensor) else torch.zeros((), device=self.device)
                     tot_t = weighted_t + pen_t
                     r_mean_t, f_mean_t, _ = self._critic_score_scalars(r_sc, f_sc)
                     per_term_tensors.extend((
@@ -1675,7 +1683,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                         first_f_sc = f_sc
                 d_adv = _sum_tensors(unweighted)
                 d_adv_weighted = _sum_tensors(weighted)
-                d_pen = _sum_tensors(penalties) if penalties else (first_fake.new_zeros(()) if first_fake is not None else real.new_zeros(()))
+                d_pen = _sum_tensors(penalties) if penalties else (
+                    first_fake.new_zeros(()) if isinstance(first_fake, torch.Tensor) else real.new_zeros(())
+                )
                 d_tot = d_adv_weighted + d_pen
                 score_stats = self._critic_score_scalars(first_r_sc, first_f_sc)
                 diversity_stats = self._sample_diversity_stats(first_fake, first_real)
@@ -1752,6 +1762,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                 )
 
                 eval_g_terms = [term for term in terms if term.generator_weight != 0.0] or [terms[0]]
+                has_joint_g = any(term.joint for term in eval_g_terms)
 
                 def generator_adversarial_forward():
                     unweighted = []
@@ -1760,7 +1771,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         r_s, f_s, r_sc, f_sc = _bound_scores(
                             term, gen_context, self.graph, "generator", term.generator_phase, first="fake", noise=noise)
                         r_sc, f_sc = self._logits(r_sc, f_sc)
-                        loss = term.gan.g_loss(f_sc, r_sc)
+                        loss = _eval_generator_adversarial_loss(term, f_sc, r_sc)
                         unweighted.append(loss)
                         weighted.append(term.generator_weight * loss)
                     return _sum_tensors(unweighted), _sum_tensors(weighted)
@@ -1788,6 +1799,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                     getattr(self.aggregation_strategy, 'reduces_gradients', False)
                     and any(self._uses_coupled_generator_loss(term, self._term_real_sample(term.generator_phase, gen_context)) for term in eval_g_terms)
                 )
+                set_rows = getattr(self.opt_g, 'set_sampled_rows', None)
                 if coupled_g:
                     def generator_scores_only():
                         return [
@@ -1803,6 +1815,11 @@ class ReplicatedTrainer(ReferenceTrainer):
                         for term, (r_s, f_s, r_sc, f_sc) in zip(eval_g_terms, g_scored)
                     ]
                     self._sync_coupled_generator_latents(eval_g_terms)
+                    global_gen_ids = (
+                        self._all_gather_coupled(gen_ids.detach())
+                        if (has_joint_g and gen_ids is not None and self.program.prior_parameters and set_rows is not None)
+                        else None
+                    )
                     global_simplex_real = (
                         self._all_gather_coupled(gen_real.detach())
                         if (effective_simplex and rhbi_mod is not None)
@@ -1815,15 +1832,21 @@ class ReplicatedTrainer(ReferenceTrainer):
                         for term, (_, _, r_sc, f_sc), g_pair in zip(eval_g_terms, g_scored, g_global_pairs):
                             if g_pair is not None:
                                 gf_sc, gr_sc = g_pair
-                                loss = self._scale_coupled_backward(term.gan.g_loss(gf_sc, gr_sc))
+                                loss = self._scale_coupled_backward(
+                                    _eval_generator_adversarial_loss(term, gf_sc, gr_sc)
+                                )
                             else:
                                 r_sc_l, f_sc_l = self._logits(r_sc, f_sc)
-                                loss = term.gan.g_loss(f_sc_l, r_sc_l)
+                                loss = _eval_generator_adversarial_loss(term, f_sc_l, r_sc_l)
                             unweighted.append(loss)
                             weighted.append(term.generator_weight * loss)
                         return _sum_tensors(unweighted), _sum_tensors(weighted)
 
                     with self._folded('generator backward'):
+                        rows_set = False
+                        if set_rows is not None and self.program.prior_parameters and global_gen_ids is not None:
+                            set_rows(self.prior.z, global_gen_ids)
+                            rows_set = True
                         g_adversarial, g_adversarial_weighted = self._phase(
                             'generator critic forward', generator_coupled_adversarial)
                         prior_loss, simplex_loss, objective_losses = self._phase(
@@ -1831,8 +1854,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         g_loss = g_adversarial_weighted + prior_loss + sum(objective_losses)
                         if simplex_loss is not None:
                             g_loss = g_loss + simplex_loss
-                        set_rows = getattr(self.opt_g, 'set_sampled_rows', None)
-                        if set_rows is not None and gen_selected is not None and self.program.prior_parameters:
+                        if not rows_set and set_rows is not None and gen_selected is not None and self.program.prior_parameters:
                             set_rows(self.prior.z, gen_selected)
                         self._phase('generator loss', lambda: self._finite_loss(g_loss))
                         self._phase(
@@ -1844,6 +1866,14 @@ class ReplicatedTrainer(ReferenceTrainer):
                 else:
                     simplex_real_local = gen_real if (effective_simplex and rhbi_mod is not None) else None
                     with self._folded('generator backward'):
+                        rows_set = False
+                        if has_joint_g and set_rows is not None and self.program.prior_parameters:
+                            if gen_ids is not None and not getattr(self.aggregation_strategy, 'reduces_gradients', False):
+                                set_rows(self.prior.z, gen_ids)
+                                rows_set = True
+                            elif gen_selected is not None:
+                                set_rows(self.prior.z, gen_selected)
+                                rows_set = True
                         g_adversarial, g_adversarial_weighted = self._phase(
                             'generator critic forward', generator_adversarial_forward)
                         prior_loss, simplex_loss, objective_losses = self._phase(
@@ -1851,8 +1881,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         g_loss = g_adversarial_weighted + prior_loss + sum(objective_losses)
                         if simplex_loss is not None:
                             g_loss = g_loss + simplex_loss
-                        set_rows = getattr(self.opt_g, 'set_sampled_rows', None)
-                        if set_rows is not None and gen_selected is not None and self.program.prior_parameters:
+                        if not rows_set and set_rows is not None and gen_selected is not None and self.program.prior_parameters:
                             set_rows(self.prior.z, gen_selected)
                         self._phase('generator loss', lambda: self._finite_loss(g_loss))
                         self._phase(
@@ -1865,7 +1894,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                 self._reduce_protected(self.opt_g)
 
                 self._reduce_gradients(self.opt_g, 'generator/prior/auxiliary')
-                gen_grad_norm_t = self._grad_norm_scalar(self.program.generator_parameters)
+                gen_grad_norm_t = self._grad_norm_scalar(self.program.generator_and_encoder_parameters)
+                enc_grad_norm_t = (
+                    self._grad_norm_scalar(self.program.encoder_parameters)
+                    if self.program.encoder_parameters
+                    else None
+                )
                 prior_grad_norm_t = (
                     self._grad_norm_scalar(self.program.prior_checked)
                     if self.program.prior_checked
@@ -1874,6 +1908,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                 self._sync_unified_v11_g_probe()
                 self._optimizer_step(self.opt_g, 'generator')
         finally:
+            clear_rows = getattr(self.opt_g, 'clear_sampled_rows', None)
+            if clear_rows is not None:
+                clear_rows()
             _clear_discrete_prior_step(self, rhbi_mod)
             for sub in saved_bn_tracking:
                 sub.track_running_stats = True
@@ -1885,7 +1922,8 @@ class ReplicatedTrainer(ReferenceTrainer):
         )
         particle_rms_t = self._particle_rms_scalar()
         n_objectives = len(objective_losses)
-        transferred = self._metric_transfer([
+        has_encoder_norm = enc_grad_norm_t is not None
+        transfer_list = [
             d_loss, g_loss, g_adversarial, prior_loss,
             d_penalty, d_adversarial, d_adversarial_weighted, g_adversarial_weighted,
             *objective_losses,
@@ -1895,7 +1933,10 @@ class ReplicatedTrainer(ReferenceTrainer):
             fake_var_t, real_var_t,
             d_guard_ratio_t,
             *per_term_tensors,
-        ])
+        ]
+        if has_encoder_norm:
+            transfer_list.append(enc_grad_norm_t)
+        transferred = self._metric_transfer(transfer_list)
         values = self._complete(step, transferred)
         self.step = step
         self.checkpoint_ready = True
@@ -1910,8 +1951,13 @@ class ReplicatedTrainer(ReferenceTrainer):
             global_fake_batch,
             global_real_batch,
         )
+        per_term_end = len(values) - (1 if has_encoder_norm else 0)
+        if has_encoder_norm:
+            enc_grad_norm = float(values[-1]) if math.isfinite(values[-1]) else 0.0
+            row["grad_norm_encoder"] = enc_grad_norm
+            row["grad_norm/encoder"] = enc_grad_norm
         self._populate_per_critic_metrics(
-            row, terms, values[telemetry_start + 10:], thermal_coordinator=thermal_coordinator
+            row, terms, values[telemetry_start + 10:per_term_end], thermal_coordinator=thermal_coordinator
         )
         return row, detach(batch)
 
@@ -2067,16 +2113,14 @@ class ReplicatedTrainer(ReferenceTrainer):
         terms = self.program.adversarial_terms
         acc_noise = ((0, None), (0, None))
 
-        from .particlegan_runtime import invoke_critic_penalty
         thermal_coordinator = getattr(self, 'thermal_coordinator', None)
         if thermal_coordinator is not None:
             thermal_coordinator.synchronize()
 
-        from .objective_program import critic_conditioning_kwargs
         def penalty_fn_acc(term, real_sample, fake_sample, micro_context):
-            critic_fn = make_scored_critic(term, micro_context, self.graph, noise=(0, None))
-            cond_kwargs = critic_conditioning_kwargs(term, micro_context, self.graph)
-            return invoke_critic_penalty(term.penalty_fn, critic_fn, real_sample, fake_sample, **cond_kwargs)
+            return invoke_term_critic_penalty(
+                term, micro_context, self.graph, real_sample, fake_sample, noise=(0, None)
+            )
 
         def discriminator_micro(index, start, *, capture_moments=False):
             local_batch = self._microbatch(batch, start)
@@ -2095,7 +2139,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                 if term.penalty_fn is not None:
                     pen = penalty_fn_acc(term, r_s, f_s, context)
                 else:
-                    pen = f_s.new_zeros(())
+                    pen = f_s.new_zeros(()) if isinstance(f_s, torch.Tensor) else torch.zeros((), device=self.device)
                 term_records.append((r_sc, f_sc, pen))
             if capture_moments:
                 return term_records, self._digest(context['generated']), self._sample_diversity_stats(first_fake, first_real)
@@ -2194,7 +2238,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         r_s, f_s, r_sc, f_sc = _bound_scores(
                             term, context, self.graph, "generator", term.generator_phase, first="fake", noise=acc_noise)
                         self._micro_logits(f_sc, r_sc)
-                        term_records.append((f_sc, r_sc.detach()))
+                        term_records.append((f_sc, r_sc if term.joint else r_sc.detach()))
                     objectives = []
                     for term_spec, objective in zip(cfg['objectives'], self.objectives):
                         inputs = {arg: self.graph.resolve(path, context) for arg, path in term_spec['inputs'].items()}
@@ -2221,20 +2265,43 @@ class ReplicatedTrainer(ReferenceTrainer):
                             )
                         g_records.append((rng, self._phase(f'G micro {index} discovery', prepass)))
                     eval_g_terms = [term for term in terms if term.generator_weight != 0.0] or [terms[0]]
+                    set_rows = getattr(self.opt_g, 'set_sampled_rows', None)
+                    rows_set = False
+                    if set_rows is not None and ids is not None and self.program.prior_parameters and any(t.joint for t in eval_g_terms):
+                        acc_rows = selected if getattr(self.aggregation_strategy, 'reduces_gradients', False) else ids
+                        if acc_rows is not None:
+                            set_rows(self.prior.z, acc_rows)
+                            rows_set = True
                     all_gf = []
+                    joint_gr_targets = []
                     g_unweighted, g_weighted = [], []
                     for t, term in enumerate(eval_g_terms):
                         gf_t = torch.cat([rec[1][0][t][0] for rec in g_records]).requires_grad_(True)
                         gr_t = torch.cat([rec[1][0][t][1] for rec in g_records])
+                        if term.joint:
+                            gr_t = gr_t.requires_grad_(True)
+                            joint_gr_targets.append((t, gr_t))
                         global_gr_t, global_gf_t = self._logits(gr_t, gf_t)
-                        loss_raw = term.gan.g_loss(global_gf_t, global_gr_t)
+                        loss_raw = _eval_generator_adversarial_loss(term, global_gf_t, global_gr_t)
                         g_unweighted.append(loss_raw)
                         g_weighted.append(term.generator_weight * loss_raw)
                         all_gf.append(gf_t)
                     g_adversarial = _sum_tensors(g_unweighted)
                     weighted_adversarial = _sum_tensors(g_weighted)
                     self._phase('accumulated G objective', lambda: self._finite_loss(weighted_adversarial))
-                    g_cotangents = self._phase('accumulated G logit derivatives', lambda: torch.autograd.grad(weighted_adversarial, tuple(all_gf)))
+                    diff_targets = tuple(all_gf) + tuple(gr_t for _, gr_t in joint_gr_targets)
+                    all_g_cotangents = self._phase(
+                        'accumulated G logit derivatives',
+                        lambda: torch.autograd.grad(weighted_adversarial, diff_targets, allow_unused=True),
+                    )
+                    g_cotangents = [
+                        (c if c is not None else torch.zeros_like(t_val))
+                        for c, t_val in zip(all_g_cotangents[:len(all_gf)], all_gf)
+                    ]
+                    gr_cotangents = {
+                        t_idx: (c if c is not None else torch.zeros_like(t_val))
+                        for (t_idx, t_val), c in zip(joint_gr_targets, all_g_cotangents[len(all_gf):])
+                    }
                     objective_factors = [1 / self.accumulation_steps if reduction == 'mean' else 1 for reduction in self._objective_reductions]
                     objective_losses = [sum(record[1][1][i] * factor for record in g_records) for i, factor in enumerate(objective_factors)]
                     self.opt_g.zero_grad(set_to_none=True)
@@ -2255,9 +2322,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                             if fake_digest != expected[2]:
                                 raise ValueError('Generator microbatch replay differs from discovery outputs')
                             adv_loss = 0
-                            for t, (gf_m, _) in enumerate(term_records):
+                            for t, (gf_m, gr_m) in enumerate(term_records):
                                 gf_slice = g_cotangents[t][start:start + self.microbatch_size]
                                 adv_loss = adv_loss + (gf_m * gf_slice).sum()
+                                if t in gr_cotangents:
+                                    gr_slice = gr_cotangents[t][start:start + self.microbatch_size]
+                                    adv_loss = adv_loss + (gr_m * gr_slice).sum()
                             if needs_protected and isinstance(adv_loss, torch.Tensor) and adv_loss.requires_grad:
                                 targets_p = list(trainable_opt_g) + ([local_z] if adv_z_cotangent is not None else [])
                                 if targets_p:
@@ -2281,8 +2351,7 @@ class ReplicatedTrainer(ReferenceTrainer):
                         prior_loss = self.recipe.prior_regularization(rows, regularizer=self.spread, prior=self.prior) if rows is not None else z.new_zeros(())
                         self._finite_loss(prior_loss)
                         self._finite_loss(weighted_adversarial.detach() + prior_loss.detach() + sum(objective_losses))
-                        set_rows = getattr(self.opt_g, 'set_sampled_rows', None)
-                        if set_rows is not None and selected is not None and self.program.prior_parameters:
+                        if not rows_set and set_rows is not None and selected is not None and self.program.prior_parameters:
                             set_rows(self.prior.z, selected)
                         if needs_protected:
                             if any_adv_z_gradient and adv_z_cotangent is not None:
@@ -2325,7 +2394,12 @@ class ReplicatedTrainer(ReferenceTrainer):
                     prior_loss = self._phase('global prior regularizer and latent backward', prior_backward)
                 self._reduce_protected(self.opt_g)
                 self._reduce_gradients(self.opt_g, 'generator/prior/auxiliary')
-                gen_grad_norm_t = self._grad_norm_scalar(self.program.generator_parameters)
+                gen_grad_norm_t = self._grad_norm_scalar(self.program.generator_and_encoder_parameters)
+                enc_grad_norm_t = (
+                    self._grad_norm_scalar(self.program.encoder_parameters)
+                    if self.program.encoder_parameters
+                    else None
+                )
                 prior_grad_norm_t = (
                     self._grad_norm_scalar(self.program.prior_checked)
                     if self.program.prior_checked
@@ -2334,6 +2408,9 @@ class ReplicatedTrainer(ReferenceTrainer):
                 self._sync_unified_v11_g_probe()
                 self._optimizer_step(self.opt_g, 'generator')
         finally:
+            clear_rows = getattr(self.opt_g, 'clear_sampled_rows', None)
+            if clear_rows is not None:
+                clear_rows()
             for sub in saved_bn_tracking:
                 sub.track_running_stats = True
             for module, flags in saved_flags:
@@ -2356,7 +2433,8 @@ class ReplicatedTrainer(ReferenceTrainer):
         )
         particle_rms_t = self._particle_rms_scalar()
         n_objectives = len(objective_losses)
-        transferred = self._metric_transfer([
+        has_encoder_norm = enc_grad_norm_t is not None
+        transfer_list = [
             d_loss, g_loss, g_adversarial, prior_loss,
             d_penalty, d_adversarial_raw, d_adversarial, weighted_adversarial,
             *objective_losses,
@@ -2366,7 +2444,10 @@ class ReplicatedTrainer(ReferenceTrainer):
             fake_var_t, real_var_t,
             d_guard_ratio_t,
             *acc_per_term_tensors,
-        ])
+        ]
+        if has_encoder_norm:
+            transfer_list.append(enc_grad_norm_t)
+        transferred = self._metric_transfer(transfer_list)
         values = self._complete(step, transferred)
         self.step, self.checkpoint_ready = step, True
         self._handshake_complete = True
@@ -2381,8 +2462,13 @@ class ReplicatedTrainer(ReferenceTrainer):
             global_fake_batch,
             global_real_batch,
         )
+        per_term_end = len(values) - (1 if has_encoder_norm else 0)
+        if has_encoder_norm:
+            enc_grad_norm = float(values[-1]) if math.isfinite(values[-1]) else 0.0
+            row["grad_norm_encoder"] = enc_grad_norm
+            row["grad_norm/encoder"] = enc_grad_norm
         self._populate_per_critic_metrics(
-            row, terms, values[telemetry_start + 10:], thermal_coordinator=thermal_coordinator
+            row, terms, values[telemetry_start + 10:per_term_end], thermal_coordinator=thermal_coordinator
         )
         return row, detach(batch)
 

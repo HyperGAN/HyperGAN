@@ -99,7 +99,7 @@ def _factory(value, builtins, location):
 
 
 def _spec(value, location, objectives=False):
-    allowed = {"id", "factory", "args", "inputs", "weight", "detach"} if objectives else {"factory", "args", "inputs", "trainable", "reuse", "freeze_parameters"}
+    allowed = {"id", "factory", "args", "inputs", "weight", "detach"} if objectives else {"factory", "args", "inputs", "trainable", "reuse", "freeze_parameters", "role"}
     _keys(value, allowed, location)
     if not objectives and 'reuse' in value:
         value.setdefault('factory', 'reuse')
@@ -130,10 +130,147 @@ def _spec(value, location, objectives=False):
             raise ValueError(f'{location}.freeze_parameters requires a boolean on a reused component')
         if 'reuse' in value and not value['trainable']:
             raise ValueError(f'{location}: reuse inherits trainability; use freeze_parameters for a frozen forward')
+        if 'role' in value:
+            if value['role'] != 'encoder':
+                raise ValueError(f"{location}.role must be 'encoder' when set on a component")
+            if 'reuse' in value:
+                raise ValueError(f"{location}.role cannot be set on a reused component")
 
 
 _TERM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
-_ADVERSARIAL_TERM_FIELDS = {"id", "component", "weight", "critic_weight", "generator_weight", "penalty", "penalty_coeff", "real", "fake", "inputs"}
+_ADVERSARIAL_TERM_FIELDS = {"id", "component", "weight", "critic_weight", "generator_weight", "penalty", "penalty_coeff", "real", "fake", "inputs", "joint"}
+
+
+def _is_candidate_path(path):
+    return isinstance(path, str) and (path == "candidate" or path.startswith("candidate."))
+
+
+def _candidate_keys(inputs, location):
+    """Validate critic candidate routes: 1 bare 'candidate' (returns None) or >=1 'candidate.<key>' (returns frozenset)."""
+    bare = []
+    sub = []
+    for path in inputs.values():
+        if path == "candidate":
+            bare.append(path)
+        elif isinstance(path, str) and path.startswith("candidate."):
+            sub.append(path)
+    if bare and sub:
+        raise ValueError(f"{location}: cannot mix bare 'candidate' and 'candidate.<key>' inputs")
+    if bare:
+        if len(bare) != 1:
+            raise ValueError(f"{location} must bind exactly one input to 'candidate'")
+        return None
+    if sub:
+        keys = set()
+        for path in sub:
+            parts = path.split(".")
+            if len(parts) != 2 or not parts[1]:
+                raise ValueError(f"{location}: invalid candidate binding {path!r}; expected 'candidate.<key>'")
+            keys.add(parts[1])
+        return frozenset(keys)
+    raise ValueError(f"{location} must bind exactly one input to 'candidate' (or one or more 'candidate.<key>' inputs)")
+
+
+def _validate_sample_pair(real_val, fake_val, cand_keys, location):
+    """Validate adversarial real/fake bindings against critic candidate keys."""
+    for label, val in (("real", real_val), ("fake", fake_val)):
+        if isinstance(val, str):
+            if not val:
+                raise ValueError(f"{location}.{label} must be a non-empty binding path")
+        elif isinstance(val, dict):
+            if not val:
+                raise ValueError(f"{location}.{label} binding table must not be empty")
+            for k, v in val.items():
+                if not isinstance(k, str) or not k or "." in k:
+                    raise ValueError(f"{location}.{label}: key {k!r} must be a non-empty string without dots")
+                if not isinstance(v, str) or not v:
+                    raise ValueError(f"{location}.{label}.{k} must be a non-empty binding path")
+        else:
+            raise ValueError(f"{location}.{label} must be a binding path or a table of named binding paths")
+    if isinstance(real_val, dict) != isinstance(fake_val, dict):
+        raise ValueError(f"{location}: real and fake must both be binding strings or both be tables with matching keys")
+    if isinstance(real_val, dict):
+        if set(real_val) != set(fake_val):
+            raise ValueError(
+                f"{location}: real and fake binding tables must have identical keys "
+                f"(got {sorted(real_val)} vs {sorted(fake_val)})"
+            )
+        if cand_keys is None:
+            raise ValueError(f"{location}: dict real/fake bindings require 'candidate.<key>' critic inputs")
+        if set(real_val) != set(cand_keys):
+            raise ValueError(
+                f"{location}: real/fake keys {sorted(real_val)} must match critic candidate.<key> routes {sorted(cand_keys)}"
+            )
+    elif cand_keys is not None:
+        raise ValueError(
+            f"{location}: critic inputs bind 'candidate.<key>' ({sorted(cand_keys)}); "
+            f"real and fake must be matching binding tables"
+        )
+
+
+def _iter_binding_paths(binding):
+    if isinstance(binding, str):
+        yield binding
+    elif isinstance(binding, dict):
+        yield from binding.values()
+
+
+def _has_joint_adversarial(config):
+    adv = config.get("adversarial")
+    if isinstance(adv, dict) and adv.get("joint") is True:
+        return True
+    return any(
+        isinstance(term, dict) and term.get("joint") is True
+        for term in (config.get("adversarial_terms") or ())
+    )
+
+
+def _upstream_components(binding, components, *, seen=None):
+    seen = set() if seen is None else seen
+    for path in _iter_binding_paths(binding):
+        if path == "generated" or path.startswith("generated."):
+            source = "generator"
+        elif path.startswith("components.") and len(path.split(".")) >= 2:
+            source = path.split(".")[1]
+        else:
+            source = None
+        if source is None or source in seen or source not in components:
+            continue
+        seen.add(source)
+        spec = components[source]
+        if "reuse" in spec:
+            seen.add(spec["reuse"])
+        for sub_path in spec.get("inputs", {}).values():
+            _upstream_components(sub_path, components, seen=seen)
+    return seen
+
+
+def _trainable_upstream_components(binding, components, critics, *, _seen=None, _trainable=None):
+    _seen = set() if _seen is None else _seen
+    _trainable = set() if _trainable is None else _trainable
+    for path in _iter_binding_paths(binding):
+        if path == "generated" or path.startswith("generated."):
+            source = "generator"
+        elif path.startswith("components.") and len(path.split(".")) >= 2:
+            source = path.split(".")[1]
+        else:
+            source = None
+        if source is None or source in _seen or source not in components:
+            continue
+        _seen.add(source)
+        spec = components[source]
+        if "reuse" in spec:
+            target = spec["reuse"]
+            if (not spec.get("freeze_parameters", False)
+                    and target in components
+                    and components[target].get("trainable", True)
+                    and target not in critics):
+                _trainable.add(target)
+        elif spec.get("trainable", True) and source not in critics:
+            _trainable.add(source)
+        for sub_path in spec.get("inputs", {}).values():
+            _trainable_upstream_components(sub_path, components, critics, _seen=_seen, _trainable=_trainable)
+    return _trainable
 
 
 def _validate_adversarial_weights(term, location):
@@ -148,10 +285,23 @@ def _resolve_adversarial_terms(result):
     ``[adversarial]`` stays the implicit legacy term. These tables are further
     terms only, so they are not part of ``DEFAULT`` and do not change a legacy fingerprint.
     """
-    primary_id = result["adversarial"].get("id", "adversarial")
-    if "id" in result["adversarial"]:
+    primary = result["adversarial"]
+    primary_id = primary.get("id", "adversarial")
+    if "id" in primary:
         if not isinstance(primary_id, str) or _TERM_ID.fullmatch(primary_id) is None:
             raise ValueError("adversarial.id must be 1–128 letters, digits, dots, underscores or hyphens")
+    if "joint" in primary:
+        if type(primary["joint"]) is not bool:
+            raise ValueError("adversarial.joint must be boolean")
+        if not primary["joint"]:
+            del primary["joint"]
+    disc_cand_keys = _candidate_keys(result["components"]["discriminator"]["inputs"], "components.discriminator.inputs")
+    _validate_sample_pair(
+        primary.get("real", "batch.real"),
+        primary.get("fake", "generated"),
+        disc_cand_keys,
+        "adversarial",
+    )
     if "adversarial_terms" not in result:
         return
     terms = result["adversarial_terms"]
@@ -173,21 +323,23 @@ def _resolve_adversarial_terms(result):
             raise ValueError(f"{location}.component must name an existing non-reuse component")
         term.setdefault("weight", 1.0)
         _validate_adversarial_weights(term, location)
+        if "joint" in term:
+            if type(term["joint"]) is not bool:
+                raise ValueError(f"{location}.joint must be boolean")
+            if not term["joint"]:
+                del term["joint"]
         term.setdefault("penalty", False)
         if type(term["penalty"]) is not bool:
             raise ValueError(f"{location}.penalty must be boolean")
         term.setdefault("penalty_coeff", result["gradient_penalty"]["coeff"])
         _positive(term["penalty_coeff"], f"{location}.penalty_coeff", zero=True)
-        for key in ("real", "fake"):
-            if not isinstance(term.get(key), str) or not term[key]:
-                raise ValueError(f"{location}.{key} must be a binding path")
         if "inputs" not in term:
             term["inputs"] = deepcopy(components[component]["inputs"])
         inputs = term["inputs"]
         if not isinstance(inputs, dict) or not inputs or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in inputs.items()):
             raise ValueError(f"{location}.inputs must bind argument names to context paths")
-        if sum(path == "candidate" for path in inputs.values()) != 1:
-            raise ValueError(f"{location} must bind exactly one input to 'candidate'")
+        term_cand_keys = _candidate_keys(inputs, location)
+        _validate_sample_pair(term.get("real"), term.get("fake"), term_cand_keys, location)
     result["adversarial_terms"] = terms
 
 
@@ -338,7 +490,7 @@ def _apply_engine_defaults(result, payload, engine_name):
         if not isinstance(section_val, Mapping):
             raise ValueError(f"Engine {engine_name!r} resolve_defaults()[{section!r}] must be a mapping")
         extra = (
-            {"id", "real", "fake", "inputs", "critic_weight", "generator_weight"}
+            {"id", "real", "fake", "inputs", "critic_weight", "generator_weight", "joint"}
             if section == "adversarial"
             else set()
         )
@@ -424,7 +576,7 @@ def resolve_config(raw):
                 {'mode', 'particle_ids', 'generated', 'views', 'comparison'}
                 if key == 'sampling'
                 else (
-                    {'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight'}
+                    {'id', 'real', 'fake', 'inputs', 'critic_weight', 'generator_weight', 'joint'}
                     if key == 'adversarial'
                     else ({'cadence', 'target_fps', 'max_points'} if key == 'metrics' else set())
                 )
@@ -455,8 +607,9 @@ def resolve_config(raw):
     for name in ("generator", "discriminator"):
         if not components[name]["trainable"]:
             raise ValueError(f"The adversarial loop requires trainable {name}; frozen auxiliary modules are supported")
-    if "candidate" not in components["discriminator"]["inputs"].values():
-        raise ValueError("discriminator must bind its candidate input to 'candidate'")
+        if "role" in components[name]:
+            raise ValueError(f"components.{name}.role cannot be set on {name}")
+    _candidate_keys(components["discriminator"]["inputs"], "components.discriminator.inputs")
     _factory(result["data"]["factory"], {"gaussian_grid", "paired_linear", "image_folder"}, "data.factory")
     if not isinstance(result["data"]["args"], dict):
         raise ValueError("data.args must be a table")
@@ -697,11 +850,13 @@ def resolve_config(raw):
     adv_cfg = result.get("adversarial", {})
     for k in ("real", "fake"):
         if k in adv_cfg:
-            paths.append(adv_cfg[k])
+            paths.extend(_iter_binding_paths(adv_cfg[k]))
     if isinstance(adv_cfg.get("inputs"), dict):
         paths.extend(adv_cfg["inputs"].values())
     for term in result.get("adversarial_terms", ()):
-        paths.extend((term["real"], term["fake"], *term["inputs"].values()))
+        paths.extend(_iter_binding_paths(term["real"]))
+        paths.extend(_iter_binding_paths(term["fake"]))
+        paths.extend(term["inputs"].values())
     # Particle IDs have their own validation below, including their field name
     # in errors and requiring an output of the selected inference graph.
     inference_paths = sampling_bindings({k: v for k, v in sampling.items() if k != 'particle_ids'}, preview=True)
@@ -752,13 +907,15 @@ def resolve_config(raw):
             if path.startswith("components."):
                 visit(path.split(".")[1], set())
     for k in ("real", "fake"):
-        path = adv_cfg.get(k)
-        if isinstance(path, str) and path.startswith("components."):
-            visit(path.split(".")[1], set())
+        if k in adv_cfg:
+            for path in _iter_binding_paths(adv_cfg[k]):
+                if isinstance(path, str) and path.startswith("components."):
+                    visit(path.split(".")[1], set())
     for term in result.get("adversarial_terms", ()):
-        for path in (term["real"], term["fake"]):
-            if path.startswith("components."):
-                visit(path.split(".")[1], set())
+        for k in ("real", "fake"):
+            for path in _iter_binding_paths(term[k]):
+                if path.startswith("components."):
+                    visit(path.split(".")[1], set())
     g_reachable.update(reachable)
     visit("discriminator", set())
     critic_components = {"discriminator"}
@@ -768,7 +925,7 @@ def resolve_config(raw):
         critic_components.add(term["component"])
         reachable.add(term["component"])
         for path in term["inputs"].values():
-            if path != "candidate" and path.startswith("components."):
+            if not _is_candidate_path(path) and path.startswith("components."):
                 visit(path.split(".")[1], set())
     sampling_only = inference_reachable - reachable
     if set(components) - (reachable | sampling_only):
@@ -781,6 +938,45 @@ def resolve_config(raw):
     for name in reachable - g_reachable - critic_components:
         if components[name]["trainable"]:
             raise ValueError(f"Component {name} is only discriminator conditioning, which is detached; mark it trainable=false or bind it into a generator objective")
+    trained_by_loss = set()
+    for term in result["objectives"]:
+        detached = set(term.get("detach", []))
+        for arg, path in term["inputs"].items():
+            if arg not in detached:
+                trained_by_loss.update(_upstream_components(path, components))
+    non_joint_real = set()
+    adv_entries = [
+        ("adversarial", adv_cfg.get("real", "batch.real"), adv_cfg.get("fake", "generated"), bool(adv_cfg.get("joint"))),
+        *[
+            (f"adversarial_terms[{i}]", term["real"], term["fake"], bool(term.get("joint")))
+            for i, term in enumerate(result.get("adversarial_terms", ()))
+        ],
+    ]
+    for loc, real_val, fake_val, is_joint in adv_entries:
+        trained_by_loss.update(_upstream_components(fake_val, components))
+        if is_joint:
+            if not _trainable_upstream_components(real_val, components, critic_components):
+                raise ValueError(
+                    f"{loc}: joint = true requires 'real' to depend on at least one trainable non-critic component (e.g. an encoder)"
+                )
+            if not _trainable_upstream_components(fake_val, components, critic_components):
+                raise ValueError(
+                    f"{loc}: joint = true requires 'fake' to depend on at least one trainable non-critic component (e.g. the generator)"
+                )
+            trained_by_loss.update(_upstream_components(real_val, components))
+        else:
+            non_joint_real.update(_upstream_components(real_val, components))
+    for name, spec in components.items():
+        if (spec.get("role") == "encoder"
+                and "reuse" not in spec
+                and spec.get("trainable", True)
+                and name in non_joint_real
+                and name not in trained_by_loss):
+            raise ValueError(
+                f"Component {name!r} has role = 'encoder' and only feeds the 'real' side of a non-joint "
+                f"adversarial loss, which is detached during generator updates; set joint = true on that "
+                f"adversarial loss for BiGAN training (or add an objective loss)"
+            )
     warnings = []
     if result["prior"]["kind"] == "gaussian":
         if result["prior_regularizer"]["weight"] != 0:
@@ -896,6 +1092,15 @@ def numerical_values(config):
         values['sampling'].pop('mode', None)
     if isinstance(values.get('adversarial'), dict):
         values['adversarial'].pop('id', None)
+        if values['adversarial'].get('joint') is False:
+            values['adversarial'].pop('joint', None)
+    for term in values.get('adversarial_terms') or ():
+        if isinstance(term, dict) and term.get('joint') is False:
+            term.pop('joint', None)
+    if not _has_joint_adversarial(values) and isinstance(values.get('components'), dict):
+        for spec in values['components'].values():
+            if isinstance(spec, dict):
+                spec.pop('role', None)
     return values
 
 
@@ -980,6 +1185,12 @@ def resume_compatible(config, original, *, include_observation=False, details=Fa
         if include_observation:
             current.pop('name', None)
             saved.pop('name', None)
+            if not _has_joint_adversarial(current) and not _has_joint_adversarial(saved):
+                for side in (current, saved):
+                    if isinstance(side.get('components'), dict):
+                        for spec in side['components'].values():
+                            if isinstance(spec, dict):
+                                spec.pop('role', None)
             if 'checkpoints' in saved:
                 # Retention never changes training; omitting the table means the defaults.
                 for side in (current, saved):

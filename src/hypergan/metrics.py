@@ -156,6 +156,33 @@ def _available(config):
         'optimizer/d_guard_ratio': ('optimizer/d_guard_ratio', 'Discriminator guard ratio', 'ratio'),
         'prior/particle_rms': ('prior/particle_rms', 'Particle table RMS', 'rms'),
     }
+    critic_names = {
+        'discriminator',
+        *(
+            t.get('component')
+            for t in (config.get('adversarial_terms') or ())
+            if isinstance(t, dict)
+        ),
+    }
+    adv_entries = (
+        config.get('adversarial') or {},
+        *(config.get('adversarial_terms') or ()),
+    )
+    has_joint_encoder = (
+        any(bool(t.get('joint')) for t in adv_entries if isinstance(t, dict))
+        and any(
+            name not in critic_names
+            and isinstance(spec, dict)
+            and spec.get('role') == 'encoder'
+            and spec.get('trainable', True)
+            and 'reuse' not in spec
+            for name, spec in (config.get('components') or {}).items()
+        )
+    )
+    if has_joint_encoder:
+        specs['grad_norm/encoder'] = (
+            'grad_norm/encoder', 'Encoder L2 gradient norm', 'norm'
+        )
     for term in adv_terms:
         tid = term['id']
         specs[f'loss/critics/{tid}/d_adversarial'] = (
@@ -416,11 +443,16 @@ def metric_catalog(config):
         enabled = spec['overrides'].get(name, {}).get('enabled', spec['preset'] == 'standard')
         if not enabled or name in spec['disable']:
             continue
+        gen_prefixes = (
+            'loss/g_', 'loss/prior', 'loss/objectives/',
+            'grad_norm/generator', 'grad_norm/encoder', 'grad_norm/prior',
+            'prior/particle_rms',
+        )
         definition = {'kind': 'scalar', 'source': source, 'label': label, 'unit': unit,
                       'numerical_sha256': fingerprint(config), 'preset_version': PRESET_VERSION,
                       'direction': 'none', 'scope': 'complete_update',
                       'owner': 'discriminator' if name.startswith(('loss/d_', 'loss/gradient', 'loss/critics/', 'critic/', 'optimizer/d_guard_ratio', 'grad_norm/critic')) else
-                               'generator' if name.startswith(('loss/g_', 'loss/prior', 'loss/objectives/', 'grad_norm/generator', 'grad_norm/prior', 'prior/particle_rms')) else 'run',
+                               'generator' if name.startswith(gen_prefixes) else 'run',
                       'view': {'panel': 'Loss' if name.startswith('loss/') else 'Diagnostics' if name.startswith(('critic/', 'grad_norm/')) else 'Federated' if name.startswith('federated/') else 'Progress'}}
         if name in engine_defs:
             edef = engine_defs[name]
@@ -618,6 +650,7 @@ def select_metrics(config, catalog, row, step, step_seconds, progress=None, *, p
         ('critic_accuracy', 'critic/accuracy'),
         ('grad_norm_critic', 'grad_norm/critic'),
         ('grad_norm_generator', 'grad_norm/generator'),
+        ('grad_norm_encoder', 'grad_norm/encoder'),
         ('grad_norm_prior', 'grad_norm/prior'),
         ('d_guard_ratio', 'optimizer/d_guard_ratio'),
         ('particle_rms', 'prior/particle_rms'),
@@ -687,10 +720,12 @@ def validate_update_scalars(row, objective_count):
             raise ValueError(f'Invalid finite global metric: {name}')
     for name in (
         'critic_real_mean', 'critic_fake_mean', 'critic_margin', 'critic_accuracy',
-        'grad_norm_critic', 'grad_norm_generator', 'grad_norm_prior',
+        'grad_norm_critic', 'grad_norm_generator', 'grad_norm_encoder',
+        'grad_norm_prior',
         'd_guard_ratio', 'particle_rms', 'diversity_ratio',
         'critic/real_mean', 'critic/fake_mean', 'critic/margin', 'critic/accuracy',
-        'grad_norm/critic', 'grad_norm/generator', 'grad_norm/prior',
+        'grad_norm/critic', 'grad_norm/generator', 'grad_norm/encoder',
+        'grad_norm/prior',
         'optimizer/d_guard_ratio', 'prior/particle_rms', 'diversity/ratio',
     ):
         if name in row and (type(row[name]) not in (int, float) or not math.isfinite(row[name])):

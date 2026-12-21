@@ -176,7 +176,8 @@ def _producer(path):
 def roles(config, *, aliases=True):
     """Each engine component's model-file role; the one place roles are inferred.
 
-    Lowering records network names (``name_map``) but not roles, so they are read
+    Lowering records network names (``name_map``) and preserves explicit
+    ``role = "encoder"`` declarations. Legacy recipes without ``role`` are read
     back from the graph: ``generator`` by name, critics from the adversarial
     terms, encoders by their prior inputs, and everything else ``auxiliary``. A
     ``reuse`` network is ``alias`` unless ``aliases=False``, which gives it the
@@ -193,6 +194,8 @@ def roles(config, *, aliases=True):
             result[name] = 'generator'
         elif name in critics:
             result[name] = 'critic'
+        elif spec.get('role') == 'encoder':
+            result[name] = 'encoder'
         elif any(path in ('prior.means', 'prior.sigma') for path in inputs):
             result[name] = 'encoder'
         else:
@@ -265,6 +268,10 @@ def _prior_table(config):
 
 
 
+def _has_joint_adversarial(config):
+    return any(bool(term.get('joint')) for term in _adversarial_terms(config))
+
+
 def _losses(config):
     terms = _adversarial_terms(config)
     several = len(terms) > 1
@@ -278,16 +285,25 @@ def _losses(config):
     discriminator, generator = [], []
     for term in terms:
         tid = term['id']
-        discriminator.append({'id': tid, 'kind': 'adversarial_d', 'critic': term['critic'], 'weight': term.get('critic_weight', term['weight']),
-                              'real': term['real'], 'fake': term['fake'], 'detach': ['fake sample'],
-                              **series('loss/d_adversarial', f'loss/critics/{tid}/d_adversarial')})
+        is_joint = bool(term.get('joint'))
+        d_entry = {'id': tid, 'kind': 'adversarial_d', 'critic': term['critic'], 'weight': term.get('critic_weight', term['weight']),
+                   'real': term['real'], 'fake': term['fake'],
+                   'detach': ['real sample', 'fake sample'] if is_joint else ['fake sample'],
+                   **series('loss/d_adversarial', f'loss/critics/{tid}/d_adversarial')}
+        if is_joint:
+            d_entry['joint'] = True
+        discriminator.append(d_entry)
         if term['penalty_coeff'] is not None:
             discriminator.append({'id': f"{tid}:penalty", 'kind': 'critic_regularizer', 'critic': term['critic'],
                                   'coeff': term['penalty_coeff'],
                                   **series('loss/gradient_penalty', f'loss/critics/{tid}/gradient_penalty')})
-        generator.append({'id': tid, 'kind': 'adversarial_g', 'critic': term['critic'], 'weight': term.get('generator_weight', term['weight']),
-                          'real': term['real'], 'fake': term['fake'], 'detach': ['real score'],
-                          **series('loss/g_adversarial')})
+        g_entry = {'id': tid, 'kind': 'adversarial_g', 'critic': term['critic'], 'weight': term.get('generator_weight', term['weight']),
+                   'real': term['real'], 'fake': term['fake'],
+                   'detach': [] if is_joint else ['real score'],
+                   **series('loss/g_adversarial')}
+        if is_joint:
+            g_entry['joint'] = True
+        generator.append(g_entry)
     spread = _section(config, 'prior_regularizer')
     if spread and _section(config, 'prior').get('kind') != 'gaussian':
         trainable, reason = _prior_table(config)
@@ -337,7 +353,13 @@ def _optimizers(config):
     prior_lr_mult = optimizer.get('prior_lr_mult') if optimizer.get('prior_lr_mult') is not None else recipe_sec.get('prior_lr_mult')
     prior_betas = optimizer.get('prior_betas') if optimizer.get('prior_betas') is not None else recipe_sec.get('prior_betas')
     critics = list(dict.fromkeys(['discriminator'] + [t.get('component') for t in config.get('adversarial_terms') or ()]))
-    generator_groups = [name for name, role in roles(config).items() if role not in ('critic', 'alias')]
+    component_roles = roles(config)
+    joint_active = _has_joint_adversarial(config)
+    encoder_groups = [name for name, role in component_roles.items() if role == 'encoder'] if joint_active else []
+    generator_groups = [
+        name for name, role in component_roles.items()
+        if role not in ('critic', 'alias') and name not in encoder_groups
+    ]
     trainable, reason = _prior_table(config)
     prior_group = ({'lr': _product(lr, prior_lr_mult),
                     'lr_mult': prior_lr_mult, 'betas': prior_betas}
@@ -360,6 +382,10 @@ def _optimizers(config):
                   'generator_output_std': training.get('output_noise_std'),
                   'generator_output_warmup': training.get('output_noise_warmup')},
     }
+    if encoder_groups:
+        result['encoder'] = {'type': 'ParticleGAN', 'implementation': 'particlegan',
+                             'lr': lr, 'betas': betas, 'components': encoder_groups,
+                             'owner': 'particlegan'}
     return result
 
 
@@ -374,9 +400,9 @@ def _defaults_source(config, manifest):
     return recorded if (recorded == 'hypergan' or has_engine_defaults(recorded)) else 'unknown'
 
 
-def _network(name, spec, role, display_name=None):
+def _network(name, spec, role, display_name=None, *, joint_active=False):
     group = ('critic' if role == 'critic' else 'shared with ' + str(spec['reuse']) if 'reuse' in spec
-             else 'generator')
+             else 'encoder' if (joint_active and role == 'encoder') else 'generator')
     entry = {'name': name, 'display_name': display_name or name, 'role': role, 'optimizer_group': group,
              'factory': spec.get('factory', 'reuse'),
              'inputs': spec.get('inputs') or {}, 'trainable': spec.get('trainable', True),
@@ -414,6 +440,7 @@ def describe_config(config, manifest=None):
     runtime = manifest.get('runtime') or {}
     formulation = _formulation(config, manifest)
     component_roles = roles(config)
+    joint_active = _has_joint_adversarial(config)
     raw_name_map = config.get('name_map') if isinstance(config.get('name_map'), dict) else {}
     inv_name_map = {v: k for k, v in raw_name_map.items()}
     data, metrics = _section(config, 'data'), _section(config, 'metrics')
@@ -430,7 +457,7 @@ def describe_config(config, manifest=None):
         'prior': _prior(config),
         'losses': _losses(config),
         'optimizers': _optimizers(config),
-        'networks': [_network(n, s, component_roles[n], display_name=inv_name_map.get(n, n)) for n, s in config['components'].items()],
+        'networks': [_network(n, s, component_roles[n], display_name=inv_name_map.get(n, n), joint_active=joint_active) for n, s in config['components'].items()],
         'edges': _edges(config),
         'data': {'factory': data.get('factory'), 'args': _bounded(data.get('args') or {}, 4096)},
         'training': redact(_section(config, 'training')),

@@ -288,6 +288,21 @@ MODEL_SCHEMA: Dict[str, Any] = {
                         "type": "string",
                         "description": "Name of the critic network scoring real and fake samples (for type='adversarial').",
                     },
+                    "real": {
+                        "type": ["string", "object"],
+                        "description": "Real-sample binding path or named binding table (e.g. 'real_pair' or { x = 'batch.real', z = 'encoder' }) for type='adversarial'.",
+                        "default": "batch.real",
+                    },
+                    "fake": {
+                        "type": ["string", "object"],
+                        "description": "Generated-sample binding path or named binding table (e.g. 'fake_pair' or { x = 'generated', z = 'latent' }) for type='adversarial'.",
+                        "default": "generated",
+                    },
+                    "joint": {
+                        "type": "boolean",
+                        "description": "Enable bidirectional BiGAN training via ParticleGAN joint_g_loss (keeps real-branch encoder gradients live in the generator/encoder phase and assigns role='encoder' networks a separate optimizer group).",
+                        "default": False,
+                    },
                     "penalty": {
                         "type": "number",
                         "description": "Critic gradient penalty coefficient (for type='adversarial'; 0 disables).",

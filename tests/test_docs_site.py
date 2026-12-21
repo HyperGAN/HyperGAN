@@ -144,10 +144,10 @@ class IntrospectTests(unittest.TestCase):
         self.assertIn("run", top_by_name["ps"]["summary"].lower())
         self.assertIn("hndl", top_by_name["ops"]["summary"].lower())
 
-    def test_schema_introspects_21_sections_and_196_fields(self):
+    def test_schema_introspects_21_sections_and_199_fields(self):
         schema = self.data["schema"]
         self.assertEqual(schema["total_sections"], 21)
-        self.assertEqual(schema["total_fields"], 196)
+        self.assertEqual(schema["total_fields"], 199)
         self.assertEqual(len(schema["top_level"]), 5)
         self.assertEqual(len(schema["sections"]), 16)
 
@@ -155,7 +155,7 @@ class IntrospectTests(unittest.TestCase):
         # Ensure all 3 field keys (`fields`, `properties`, `items["fields"]`) worked
         self.assertEqual(len(sec_map["data"]["fields"]), 15)
         self.assertEqual(len(sec_map["networks"]["fields"]), 13)
-        self.assertEqual(len(sec_map["losses"]["fields"]), 13)
+        self.assertEqual(len(sec_map["losses"]["fields"]), 16)
         self.assertEqual(len(sec_map["federated"]["fields"]), 65)
         self.assertEqual(sec_map["losses"]["toml_header"], "[[losses]]")
         self.assertEqual(sec_map["networks"]["toml_header"], "[networks.<name>]")

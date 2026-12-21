@@ -632,8 +632,8 @@ class _Lowering:
             recipe.setdefault('run', {}).update(run_cadence)
 
     def sampling(self, spec):
-        _table(spec, 'sampling', {'count', 'seed', 'output', 'particle_ids', 'views', 'comparison'})
-        result = {key: spec[key] for key in ('count', 'seed') if key in spec}
+        _table(spec, 'sampling', {'count', 'seed', 'mode', 'output', 'particle_ids', 'views', 'comparison'})
+        result = {key: spec[key] for key in ('count', 'seed', 'mode') if key in spec}
         if 'output' in spec:
             result['generated'] = self.bind(spec['output'], 'sampling.output')
         if 'particle_ids' in spec:

@@ -1,8 +1,11 @@
 """Bounded immutable EMA previews, separate from deployable inference bundles."""
 import atexit
+from collections.abc import Mapping
+import copy
 import json
 import base64
 import hashlib
+import math
 import os
 from pathlib import Path
 import queue
@@ -93,31 +96,181 @@ def _conditioned(binding, specs):
     return False
 
 
+def _sampling_mode(sampling):
+    mode = sampling.get('mode', 'auto')
+    if not isinstance(mode, str) or mode not in ('auto', 'image', 'tensor'):
+        raise ValueError('sampling.mode must be one of auto, image, tensor')
+    return mode
+
+
 def _image(value):
-    return value.ndim == 4 and value.shape[1] in (1, 3) and value.is_floating_point()
+    import torch
+    return (isinstance(value, torch.Tensor) and value.ndim == 4
+            and value.shape[1] in (1, 3) and value.is_floating_point())
+
+
+def _batch_numel_per_sample(value):
+    """Return tensor elements per sample for a nonempty batched preview input, or None if invalid."""
+    import torch
+    if isinstance(value, torch.Tensor):
+        if value.ndim < 1 or not len(value):
+            return None
+        return value[0].numel()
+    if isinstance(value, dict) and value:
+        total = 0
+        for child in value.values():
+            child_n = _batch_numel_per_sample(child)
+            if child_n is None:
+                return None
+            total += child_n
+        return total
+    if isinstance(value, (list, tuple)) and value:
+        if any(isinstance(item, torch.Tensor) for item in value):
+            if not all(isinstance(item, torch.Tensor) and item.ndim >= 1 and len(item) > 0 for item in value):
+                return None
+            return sum(item[0].numel() for item in value)
+        return 0
+    return None
+
+
+def _batch_tensor_numel(value):
+    import torch
+    if isinstance(value, torch.Tensor):
+        return value.numel()
+    if isinstance(value, dict):
+        return sum(_batch_tensor_numel(child) for child in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_batch_tensor_numel(item) for item in value)
+    return 0
+
+
+def _cycle_batch_value(value, count):
+    import torch
+    if isinstance(value, torch.Tensor):
+        return value[torch.arange(count) % len(value)].detach().clone()
+    if isinstance(value, dict):
+        return {k: _cycle_batch_value(v, count) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if value and all(isinstance(item, torch.Tensor) for item in value):
+            cycled = [_cycle_batch_value(item, count) for item in value]
+        else:
+            cycled = [copy.deepcopy(value[i % len(value)]) for i in range(count)]
+        return tuple(cycled) if isinstance(value, tuple) else cycled
+    raise ValueError(f'Unsupported preview input container: {type(value).__name__}')
+
+
+def _slice_batch_value(value, count):
+    import torch
+    if isinstance(value, torch.Tensor):
+        return value[:count].detach().clone()
+    if isinstance(value, dict):
+        return {k: _slice_batch_value(v, count) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if value and all(isinstance(item, torch.Tensor) for item in value):
+            sliced = [_slice_batch_value(item, count) for item in value]
+        else:
+            sliced = [copy.deepcopy(item) for item in value[:count]]
+        return tuple(sliced) if isinstance(value, tuple) else sliced
+    raise ValueError(f'Unsupported preview input container: {type(value).__name__}')
+
+
+def _to_cpu_value(value):
+    import torch
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {k: _to_cpu_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_cpu_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_to_cpu_value(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _serialize_input_value(value, *, image_only, omit_nonimage_tensors=False):
+    import torch
+    if isinstance(value, torch.Tensor):
+        if image_only and _image(value):
+            return {'shape': list(value.shape), 'representation': 'png'}
+        if omit_nonimage_tensors:
+            return {'shape': list(value.shape), 'representation': 'omitted'}
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return {'length': len(value), 'representation': 'non-tensor'}
+    if isinstance(value, dict):
+        return {'keys': sorted(str(k) for k in value), 'representation': 'non-tensor'}
+    return {'type': type(value).__name__, 'representation': 'non-tensor'}
+
+
+def _tensor_grid_count_limit(max_count, channels, height, width):
+    from .image_grids import MAX_SIDE, MAX_PIXELS
+    if height < 1 or width < 1 or channels not in (1, 3):
+        return 0
+    per_image = channels * height * width
+    limit = min(max_count, MAX_IMAGE_ELEMENTS // per_image)
+    while limit >= 1:
+        columns = math.ceil(math.sqrt(limit))
+        rows = math.ceil(limit / columns)
+        if (columns * width <= MAX_SIDE and rows * height <= MAX_SIDE
+                and (columns * width) * (rows * height) <= MAX_PIXELS):
+            return limit
+        limit -= 1
+    return 0
+
+
+def _comparison_count_limit(height, width, columns):
+    from .image_grids import MAX_SIDE, MAX_PIXELS
+    if height < 1 or width < 1 or columns < 1 or width * columns > MAX_SIDE:
+        return 0
+    return min((MAX_SIDE - 24) // height,
+               (MAX_PIXELS // (width * columns) - 24) // height)
 
 
 def preview_budget(trainer, batch, inputs):
-    """Keep tensor fixtures small; allow bounded images without tensor JSON."""
+    """Keep tensor fixtures small; allow bounded images without tensor JSON.
+
+    With ``sampling.mode = "image"``, enters PNG-only preview mode (and the
+    bounded image element budget) regardless of whether ``batch["real"]`` is
+    an image tensor, a non-image tensor (e.g. token IDs or RL states), a
+    non-tensor container, or absent.
+    """
     import torch
-    real = batch['real']
-    for name, value in dict(inputs, real=real).items():
-        if not isinstance(value, torch.Tensor) or value.ndim < 1 or not len(value):
+    if not isinstance(batch, Mapping):
+        raise ValueError('Preview requires a batch mapping')
+    sampling = trainer.config['sampling']
+    mode = _sampling_mode(sampling)
+    real = batch.get('real')
+    if isinstance(real, torch.Tensor) and (real.ndim < 1 or not len(real)):
+        raise ValueError('Preview input real must be a nonempty batched tensor')
+    input_sizes = {}
+    for name, value in inputs.items():
+        size = _batch_numel_per_sample(value)
+        if size is None:
             raise ValueError(f'Preview input {name} must be a nonempty batched tensor')
-    per_sample = real[0].numel() + sum(value[0].numel() for value in inputs.values())
-    image_only = _image(real) and per_sample * min(trainer.config['sampling']['count'], MAX_COUNT) > MAX_ELEMENTS
+        input_sizes[name] = size
+    real_is_tensor = isinstance(real, torch.Tensor)
+    real_is_image = _image(real)
+    inputs_per_sample = sum(input_sizes.values())
+    if mode == 'image':
+        # Non-image batch["real"] does not describe rendered image output size.
+        per_sample = (real[0].numel() if real_is_image else 0) + inputs_per_sample
+        image_only = True
+    elif mode == 'tensor':
+        per_sample = (real[0].numel() if real_is_tensor else 0) + inputs_per_sample
+        image_only = False
+    else:
+        per_sample = (real[0].numel() if real_is_tensor else 0) + inputs_per_sample
+        image_only = real_is_image and per_sample * min(sampling['count'], MAX_COUNT) > MAX_ELEMENTS
     budget = MAX_IMAGE_ELEMENTS if image_only else MAX_ELEMENTS
-    count = min(trainer.config['sampling']['count'], MAX_COUNT, budget // max(1, per_sample))
-    comparison = trainer.config['sampling'].get('comparison', [])
-    if comparison and _image(real):
-        from .image_grids import MAX_SIDE, MAX_PIXELS
+    count = min(sampling['count'], MAX_COUNT, budget // max(1, per_sample))
+    comparison = sampling.get('comparison', [])
+    if mode != 'tensor' and comparison and real_is_image:
         height, width = real.shape[2:]
-        columns = len(comparison)
-        count = min(count, (MAX_SIDE - 24) // height,
-                    (MAX_PIXELS // (width * columns) - 24) // height)
+        count = min(count, _comparison_count_limit(height, width, len(comparison)))
     if count < 1:
         raise ValueError(f'One preview sample exceeds the {budget}-element output/input budget')
-    if image_only and sum(count * value[0].numel() for value in inputs.values() if not _image(value)) > MAX_ELEMENTS:
+    if (mode == 'auto' and image_only
+            and sum(count * input_sizes[name] for name, value in inputs.items() if not _image(value)) > MAX_ELEMENTS):
         raise ValueError('Nonimage preview inputs exceed the tensor element budget')
     return count, per_sample, budget, image_only
 
@@ -138,7 +291,6 @@ def _initial_preview_batch(config):
 
 def render_preview(trainer, batch, identity):
     """Copy EMA state before eval: custom forwards cannot mutate live buffers."""
-    import copy
     import random
     import numpy as np
     import torch
@@ -146,7 +298,9 @@ def render_preview(trainer, batch, identity):
     from .recipes import generation_output, generation_particle_ids
     rng = capture_rng()
     try:
-        seed = trainer.config['sampling']['seed']
+        sampling = trainer.config['sampling']
+        mode = _sampling_mode(sampling)
+        seed = sampling['seed']
         torch.manual_seed(seed)
         random.seed(seed)
         np.random.seed(seed % (2 ** 32))
@@ -154,45 +308,136 @@ def render_preview(trainer, batch, identity):
         if batch is None and trainer.step == 0:
             batch = _initial_preview_batch(trainer.config)
             conditioning = 'initial-preview-batch-cycled'
+        if not isinstance(batch, Mapping):
+            raise ValueError('Preview requires a batch mapping')
         inputs = _inputs(trainer, batch)
-        real = batch['real']
+        real = batch.get('real')
         count, per_sample, budget, image_only = preview_budget(trainer, batch, inputs)
-        normalized = {key: value[torch.arange(count) % len(value)].detach().clone() for key, value in inputs.items()}
-        recorded_inputs = {key: value.clone() for key, value in normalized.items()}
+        normalized = {key: _cycle_batch_value(value, count) for key, value in inputs.items()}
+        recorded_inputs = {key: _to_cpu_value(value) for key, value in normalized.items()}
         graph = copy.deepcopy(trainer.ema_graph).cpu().eval().requires_grad_(False)
         prior = copy.deepcopy(trainer.ema_prior).cpu().eval().requires_grad_(False)
-        normalized = {key: value.cpu() for key, value in normalized.items()}
-        recorded_inputs = {key: value.cpu() for key, value in recorded_inputs.items()}
+        normalized = {key: _to_cpu_value(value) for key, value in normalized.items()}
         with torch.inference_mode():
             latent, ids = prior.sample(count, generator=torch.Generator().manual_seed(seed))
             context = graph.generate(latent, normalized, prior=prior)
-            values = generation_output(graph, context, trainer.config['sampling'])
-            ids = generation_particle_ids(graph, context, ids, trainer.config['sampling'])
+            values = generation_output(graph, context, sampling)
+            ids = generation_particle_ids(graph, context, ids, sampling)
             views = {name: graph.resolve(binding, context) for name, binding
-                     in trainer.config['sampling'].get('views', {}).items()}
+                     in sampling.get('views', {}).items()}
             comparison = [(column['label'], graph.resolve(column['binding'], context))
-                          for column in trainer.config['sampling'].get('comparison', [])]
+                          for column in sampling.get('comparison', [])]
+        if mode == 'tensor' and (views or comparison):
+            raise ValueError("sampling.mode = 'tensor' cannot be combined with sampling.views or sampling.comparison")
         if not isinstance(values, torch.Tensor) or values.ndim < 1 or len(values) != count:
             raise ValueError('Preview generator must return a tensor with the requested batch size')
-        if values.numel() + sum(value.numel() for value in recorded_inputs.values()) > budget:
-            raise ValueError(f'Preview exceeds the {budget}-element output/input budget')
-        if image_only and not _image(values):
-            raise ValueError('Large previews require floating NCHW RGB/grayscale generator output')
         if not torch.isfinite(values).all():
             raise ValueError('Preview contains nonfinite values')
+        if views:
+            for value in views.values():
+                if not isinstance(value, torch.Tensor) or not _image(value) or len(value) != count:
+                    raise ValueError('Additional preview views must be bounded image batches')
+        if comparison:
+            if any(not isinstance(value, torch.Tensor) or value.ndim < 1 or len(value) != count
+                   for _, value in comparison):
+                raise ValueError('Comparison columns must match the requested preview count')
+        values_is_image = _image(values)
+        has_image_views = bool(views)
+        has_image_comparison = bool(comparison) and all(_image(value) for _, value in comparison)
+        has_any_image = values_is_image or has_image_views or has_image_comparison
+        if mode == 'image' and not has_any_image and not comparison:
+            raise ValueError('Image preview mode requires floating NCHW RGB/grayscale output, views, or comparison images')
+        tensor_inputs_numel = sum(_batch_tensor_numel(value) for value in recorded_inputs.values())
+        if (mode == 'auto' and not image_only and has_any_image
+                and values.numel() + tensor_inputs_numel > MAX_ELEMENTS):
+            # Honor image-shaped [sampling] outputs/views/comparisons directly
+            # even when batch["real"] is non-image.
+            image_only = True
+            budget = MAX_IMAGE_ELEMENTS
+        limited_reasons = []
+        if mode != 'tensor' and has_any_image:
+            # Fit sample count to actual rendered image shapes when batch["real"]
+            # did not predict output or comparison dimensions upfront.
+            fitted = count
+            inputs_per_sample = sum(
+                _batch_numel_per_sample(value) or 0 for value in recorded_inputs.values()
+            )
+            if values_is_image:
+                elem_limit = budget // max(1, values[0].numel() + inputs_per_sample)
+                grid_limit = _tensor_grid_count_limit(fitted, *values.shape[1:])
+                if elem_limit < fitted:
+                    limited_reasons.append('element-budget')
+                if grid_limit < fitted:
+                    limited_reasons.append('image-layout')
+                fitted = min(fitted, elem_limit, grid_limit)
+            for value in views.values():
+                view_limit = _tensor_grid_count_limit(fitted, *value.shape[1:])
+                if view_limit < fitted:
+                    limited_reasons.append('image-layout')
+                fitted = min(fitted, view_limit)
+            if has_image_comparison:
+                height, width = comparison[0][1].shape[2:]
+                if all(tuple(value.shape[2:]) == (height, width) for _, value in comparison):
+                    comp_limit = _comparison_count_limit(height, width, len(comparison))
+                    for _, value in comparison:
+                        comp_limit = min(comp_limit, MAX_IMAGE_ELEMENTS // max(1, value[0].numel()))
+                    if comp_limit < fitted:
+                        limited_reasons.append('comparison-layout')
+                    fitted = min(fitted, comp_limit)
+            if fitted < 1:
+                if values_is_image and values[0].numel() + inputs_per_sample > budget:
+                    raise ValueError(f'Preview exceeds the {budget}-element output/input budget')
+                raise ValueError('One preview sample exceeds the bounded PNG image dimensions')
+            if fitted < count:
+                count = fitted
+                values = values[:count]
+                ids = ids[:count] if ids is not None else None
+                recorded_inputs = {key: _slice_batch_value(value, count) for key, value in recorded_inputs.items()}
+                views = {name: value[:count] for name, value in views.items()}
+                comparison = [(label, value[:count]) for label, value in comparison]
+                if values_is_image:
+                    per_sample = values[0].numel() + inputs_per_sample
+                tensor_inputs_numel = sum(_batch_tensor_numel(value) for value in recorded_inputs.values())
+        if not image_only:
+            if values.numel() + tensor_inputs_numel > budget:
+                raise ValueError(f'Preview exceeds the {budget}-element output/input budget')
+        elif values_is_image:
+            if values.numel() + tensor_inputs_numel > budget:
+                raise ValueError(f'Preview exceeds the {budget}-element output/input budget')
+        else:
+            if not has_any_image and not comparison:
+                raise ValueError('Large previews require floating NCHW RGB/grayscale generator output')
+            if tensor_inputs_numel > budget:
+                raise ValueError(f'Preview exceeds the {budget}-element output/input budget')
+        nonimage_inputs_numel = sum(
+            _batch_tensor_numel(value) for value in recorded_inputs.values() if not _image(value)
+        )
+        if mode == 'auto' and image_only and nonimage_inputs_numel > MAX_ELEMENTS:
+            raise ValueError('Nonimage preview inputs exceed the tensor element budget')
+        omit_nonimage_tensors = (mode == 'image' and nonimage_inputs_numel > MAX_ELEMENTS)
+        count_limited_by = [
+            name for name, limit in [
+                ('count-cap', MAX_COUNT),
+                ('element-budget', budget // max(1, per_sample)),
+            ]
+            if count < sampling['count'] and count == limit
+        ]
+        for reason in limited_reasons:
+            if count < sampling['count'] and reason not in count_limited_by:
+                count_limited_by.append(reason)
         payload = {'schema_version': 1, 'kind': 'ema-preview', 'identity': dict(identity),
                 'name': _identity_name(identity),
                 'step': trainer.step, 'seed': seed, 'count': count,
-                'requested_count': trainer.config['sampling']['count'],
-                'count_limited_by': [name for name, limit in [('count-cap', MAX_COUNT), ('element-budget', budget // max(1, per_sample))] if count < trainer.config['sampling']['count'] and count == limit],
+                'requested_count': sampling['count'],
+                'count_limited_by': count_limited_by,
                 'shape': list(values.shape),
                 'samples': None if image_only else values.tolist(), 'particle_ids': ids.tolist() if ids is not None else None,
                 'representation': 'png' if image_only else 'tensor',
-                'inputs': {key: {'shape': list(value.shape), 'representation': 'png'}
-                           if image_only and _image(value) else value.tolist()
+                'inputs': {key: _serialize_input_value(value, image_only=image_only,
+                                                       omit_nonimage_tensors=omit_nonimage_tensors)
                            for key, value in recorded_inputs.items()},
                 'conditioning': (conditioning if _conditioned(
-                    trainer.config['sampling'].get('generated', 'generated'), trainer.config['components']) else 'unconditional'),
+                    sampling.get('generated', 'generated'), trainer.config['components']) else 'unconditional'),
                 'resume_supported': False}
         if ids is not None:
             _, frequencies = ids.unique(return_counts=True)
@@ -203,34 +448,36 @@ def render_preview(trainer, batch, identity):
             from .diversity_metrics import batch_diversity
             # Unlike the display grid, never cycle a short real batch: repeated
             # rows would bias the unbiased sample variance and hide N=1.
-            reference = real[:count].detach().cpu()
+            reference = real[:count].detach().cpu() if isinstance(real, torch.Tensor) else None
             diversity = batch_diversity(values, reference)
             coarse = batch_diversity(values, reference, pool_size=4)
             for field in ('metrics', 'unavailable'):
                 diversity[field].update({'pooled4_' + key: value for key, value in coarse[field].items()})
             payload['diversity'] = dict(diversity, schema_version=1,
-                generated_count=count, reference_count=len(reference),
-                generated_binding=trainer.config['sampling'].get('generated', 'generated'))
-        if (views or comparison) and not _image(values):
-            raise ValueError('Additional preview views and comparisons require image output')
+                generated_count=count, reference_count=len(reference) if reference is not None else 0,
+                generated_binding=sampling.get('generated', 'generated'))
         if payload['name'] in views or (comparison and payload['name'] == 'comparison'):
             raise ValueError('Preview name collides with an additional view or comparison')
-        if values.ndim == 4 and values.shape[1] in (1, 3):
+        if mode != 'tensor' and (values_is_image or views or comparison):
             from .image_grids import tensor_grid
             provenance = {key: payload[key] for key in (
                 'identity', 'step', 'seed', 'count', 'shape', 'particle_ids', 'conditioning')}
-            encoded, grid = tensor_grid(values, dict(provenance, name=payload['name']))
-            payload['image_grid'] = dict(grid, name=payload['name'],
-                                         png_base64=base64.b64encode(encoded).decode('ascii'))
-            # The comparable real batch is published beside it under its own name
-            # so the viewer can index both sources; it is not regenerated data.
-            rows = real[torch.arange(count) % len(real)].detach().cpu()
-            if (rows.ndim == 4 and rows.shape[1] == values.shape[1] and rows.is_floating_point()
-                    and rows.numel() <= budget and torch.isfinite(rows).all()):
-                encoded, grid = tensor_grid(rows, dict(provenance, name=REAL_NAME,
-                                                       shape=list(rows.shape), source='batch.real'))
-                payload['real_image_grid'] = dict(grid, name=REAL_NAME, source='batch.real',
-                                                  png_base64=base64.b64encode(encoded).decode('ascii'))
+            if values_is_image:
+                encoded, grid = tensor_grid(values, dict(provenance, name=payload['name']))
+                payload['image_grid'] = dict(grid, name=payload['name'],
+                                             png_base64=base64.b64encode(encoded).decode('ascii'))
+                # Publish the comparable real batch only when batch["real"] is
+                # itself a compatible finite image tensor. Non-image domains
+                # (RL/text) skip real.png cleanly instead of writing a blank grid.
+                if isinstance(real, torch.Tensor) and real.ndim >= 1 and len(real) > 0:
+                    rows = real[torch.arange(count) % len(real)].detach().cpu()
+                    if (rows.ndim == 4 and rows.shape[1] == values.shape[1] and rows.is_floating_point()
+                            and rows.numel() <= budget and torch.isfinite(rows).all()
+                            and _tensor_grid_count_limit(count, *rows.shape[1:]) >= count):
+                        encoded, grid = tensor_grid(rows, dict(provenance, name=REAL_NAME,
+                                                               shape=list(rows.shape), source='batch.real'))
+                        payload['real_image_grid'] = dict(grid, name=REAL_NAME, source='batch.real',
+                                                          png_base64=base64.b64encode(encoded).decode('ascii'))
             image_inputs = [(key, value) for key, value in sorted(recorded_inputs.items())
                             if key != 'real' and _image(value)]
             if len(image_inputs) > MAX_INPUT_GRIDS:
@@ -258,20 +505,17 @@ def render_preview(trainer, batch, identity):
                         or len(value) != count or value.numel() > MAX_IMAGE_ELEMENTS):
                     raise ValueError('Additional preview views must be bounded image batches')
                 encoded, grid = tensor_grid(value, dict(provenance, name=name,
-                    particle_ids=None, source=trainer.config['sampling']['views'][name],
+                    particle_ids=None, source=sampling['views'][name],
                     conditioning=(conditioning if _conditioned(
-                        trainer.config['sampling']['views'][name], trainer.config['components']) else 'unconditional')))
+                        sampling['views'][name], trainer.config['components']) else 'unconditional')))
                 payload[f'extra_image_grid_{index}'] = dict(grid, name=name,
-                    source=trainer.config['sampling']['views'][name],
+                    source=sampling['views'][name],
                     png_base64=base64.b64encode(encoded).decode('ascii'))
             if comparison:
-                if any(not isinstance(value, torch.Tensor) or value.ndim < 1 or len(value) != count
-                       for _, value in comparison):
-                    raise ValueError('Comparison columns must match the requested preview count')
                 from .image_grids import comparison_grid
                 encoded, grid = comparison_grid(comparison, dict(provenance, name='comparison'))
                 payload['comparison_image_grid'] = dict(grid, name='comparison',
-                    sources=trainer.config['sampling']['comparison'],
+                    sources=sampling['comparison'],
                     png_base64=base64.b64encode(encoded).decode('ascii'))
         return payload
     finally:
@@ -311,7 +555,8 @@ def publish_preview_payload(run_dir, payload, identity, step, keep=DEFAULT_KEEP)
             or sample_name(payload.get('name')) != sample_name((identity or {}).get('name'))):
         raise ValueError('Rendered preview identity, step, name or shape is invalid')
     if payload.get('representation') == 'png' and (
-            payload.get('samples') is not None or not isinstance(payload.get('image_grid'), dict)):
+            payload.get('samples') is not None
+            or not any(isinstance(payload.get(field), dict) for field, _ in GRIDS)):
         raise ValueError('PNG-only previews require an image grid and no raw sample tensor')
     return _publish_preview(run_dir, identity, step, lambda: payload, keep)
 

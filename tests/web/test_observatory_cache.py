@@ -17,6 +17,7 @@ from hypergan.web_autostart import (
 )
 from hypergan.web_server import (
     ServiceRegistry,
+    _stat_watermark,
     create_app,
     read_run_summary,
 )
@@ -451,3 +452,156 @@ def test_api_runs_and_live_stop_checkpoint_endpoints_and_ui(tmp_path, monkeypatc
         assert detail_res.status_code == 200
         assert "← All Runs" not in detail_res.text
         assert 'href="/"' in detail_res.text
+
+
+def test_live_discovery_of_newly_registered_nested_runs_invalidates_cache(tmp_path, monkeypatch):
+    """Newly registered nested runs appear immediately without restarting ServiceRegistry/server."""
+    import hypergan.web_autostart as autostart
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    existing_dir = _make_run(runs_root, "run_existing", status="stopped", step=10)
+
+    reg_file = registry.get_registry_file(runs_root)
+    assert registry.REGISTRY_FILE == "runs.json"
+    assert reg_file == registry.get_registry_dir(runs_root) / registry.REGISTRY_FILE
+    assert not reg_file.exists()
+
+    svc_reg = ServiceRegistry(runs_root)
+    session = LocalSession(8765)
+    app = create_app(runs_root, session=session)
+
+    with TestClient(app, base_url=session.origin) as client:
+        # 1. Prime caches while runs.json does not exist yet
+        assert svc_reg._candidate_run_dirs() == [existing_dir.resolve()]
+        assert svc_reg._registered_dirs_cache is not None
+
+        res0 = client.get("/api/v1/runs")
+        assert res0.status_code == 200
+        assert {r["run_id"] for r in res0.json()} == {"run_existing"}
+        assert app.state.registry._registered_dirs_cache is not None
+
+        # 2. Register a new nested run so runs.json transitions non-existent -> created
+        nested_new = _make_run(runs_root / "nested", "run_new", status="stopped", step=20)
+        registry.register_run(nested_new, status="stopped")
+        assert reg_file.is_file()
+
+        assert nested_new.resolve() in svc_reg._candidate_run_dirs()
+        res1 = client.get("/api/v1/runs")
+        assert res1.status_code == 200
+        assert {r["run_id"] for r in res1.json()} == {"run_existing", "run_new"}
+        assert client.get("/api/v1/runs/run_new").status_code == 200
+        assert client.get("/api/v1/capabilities").json()["run_count"] == 2
+
+        # 3. Unchanged runs.json hits the cache without re-reading the registry
+        reg_read_calls: list[Path] = []
+        orig_registered_run_dirs = autostart.registered_run_dirs
+
+        def spy_registered_run_dirs(root):
+            reg_read_calls.append(Path(root).resolve())
+            return orig_registered_run_dirs(root)
+
+        monkeypatch.setattr(autostart, "registered_run_dirs", spy_registered_run_dirs)
+        assert nested_new.resolve() in svc_reg._candidate_run_dirs()
+        assert client.get("/api/v1/runs").status_code == 200
+        assert reg_read_calls == []
+
+        # 4. Subsequent registration atomically replaces runs.json and invalidates caches
+        nested_second = _make_run(runs_root / "hillclimb", "run_new_2", status="stopped", step=30)
+        registry.register_run(nested_second, status="stopped")
+
+        assert nested_second.resolve() in svc_reg._candidate_run_dirs()
+        res2 = client.get("/api/v1/runs")
+        assert res2.status_code == 200
+        assert {r["run_id"] for r in res2.json()} == {"run_existing", "run_new", "run_new_2"}
+        assert len(reg_read_calls) == 2
+
+        # 5. Unregistering a nested run invalidates caches immediately too
+        assert registry.unregister_run(nested_new) is True
+        assert nested_new.resolve() not in svc_reg._candidate_run_dirs()
+        res3 = client.get("/api/v1/runs")
+        assert res3.status_code == 200
+        assert {r["run_id"] for r in res3.json()} == {"run_existing", "run_new_2"}
+
+
+def test_stat_watermark_and_registry_cache_atomic_replace_and_delete_recreate(tmp_path):
+    """_stat_watermark detects creation, same-mtime/same-size atomic replace, and delete/recreate."""
+    # Non-existent vs 0-byte epoch-0 file must never collide
+    probe = tmp_path / "probe.json"
+    assert _stat_watermark(probe) is None
+    probe.write_bytes(b"")
+    os.utime(probe, ns=(0, 0))
+    wm_empty = _stat_watermark(probe)
+    assert wm_empty is not None
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    direct_dir = _make_run(runs_root, "run_direct", status="stopped")
+    run_a_dir = _make_run(runs_root / "nested", "run_a", status="stopped")
+    run_b_dir = _make_run(runs_root / "nested", "run_b", status="stopped")
+
+    registry.register_run(run_a_dir, status="stopped")
+    reg_file = registry.get_registry_file(runs_root)
+    assert reg_file.is_file()
+
+    svc_reg = ServiceRegistry(runs_root)
+    cands_a = svc_reg._candidate_run_dirs()
+    assert run_a_dir.resolve() in cands_a
+    assert run_b_dir.resolve() not in cands_a
+
+    # Same-mtime, same-size atomic replace (inode changes) must invalidate the cache
+    raw_a = reg_file.read_bytes()
+    st_a = reg_file.stat()
+    wm_a = _stat_watermark(reg_file)
+    raw_b = raw_a.replace(b"run_a", b"run_b")
+    assert len(raw_b) == len(raw_a)
+
+    staged = reg_file.with_name(".runs.json.atomic.tmp")
+    staged.write_bytes(raw_b)
+    os.utime(staged, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+    os.replace(staged, reg_file)
+
+    st_b = reg_file.stat()
+    assert st_b.st_size == st_a.st_size
+    assert st_b.st_mtime_ns == st_a.st_mtime_ns
+    if os.name != "nt":
+        assert st_b.st_ino != st_a.st_ino
+    assert _stat_watermark(reg_file) != wm_a
+
+    cands_b = svc_reg._candidate_run_dirs()
+    assert run_b_dir.resolve() in cands_b
+    assert run_a_dir.resolve() not in cands_b
+
+    # Deletion -> observed missing -> recreation transitions cleanly
+    reg_file.unlink()
+    assert _stat_watermark(reg_file) is None
+    assert svc_reg._candidate_run_dirs() == [direct_dir.resolve()]
+
+    registry.register_run(run_a_dir, status="stopped")
+    assert _stat_watermark(reg_file) is not None
+    cands_recreated = svc_reg._candidate_run_dirs()
+    assert run_a_dir.resolve() in cands_recreated
+    assert run_b_dir.resolve() not in cands_recreated
+
+
+def test_empty_root_discovers_nested_registered_runs_live(tmp_path):
+    """A viewer started on an empty root discovers nested registered runs as they appear."""
+    empty_root = tmp_path / "workspace_runs"
+    empty_root.mkdir()
+    session = LocalSession(8765)
+    app = create_app(empty_root, session=session)
+
+    with TestClient(app, base_url=session.origin) as client:
+        assert client.get("/api/v1/runs").json() == []
+
+        nested_1 = _make_run(empty_root / "nested", "run_first", status="stopped")
+        registry.register_run(nested_1, status="stopped")
+        res1 = client.get("/api/v1/runs")
+        assert res1.status_code == 200
+        assert {r["run_id"] for r in res1.json()} == {"run_first"}
+
+        nested_2 = _make_run(empty_root / "nested", "run_second", status="stopped")
+        registry.register_run(nested_2, status="stopped")
+        res2 = client.get("/api/v1/runs")
+        assert res2.status_code == 200
+        assert {r["run_id"] for r in res2.json()} == {"run_first", "run_second"}

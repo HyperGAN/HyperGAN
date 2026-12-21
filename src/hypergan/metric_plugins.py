@@ -71,6 +71,45 @@ def scalar_values(value, outputs):
     return finite_json(result)
 
 
+def _valid_dotted_path(path):
+    """Return True when ``path`` has at least two non-empty, whitespace-free dot segments."""
+    parts = path.split('.')
+    return len(parts) >= 2 and all(part and not any(ch.isspace() for ch in part) for part in parts)
+
+
+def _validate_snapshot_input_source(metric_name, key, source):
+    """Validate one snapshot evaluation input binding."""
+    if source in ('evaluation.generated', 'evaluation.reference'):
+        return
+    if source == 'batch' or source.startswith('batch.'):
+        if not _valid_dotted_path(source):
+            raise ValueError(
+                f'{metric_name}.inputs.{key}: malformed batch binding {source!r}; '
+                'expected "batch.<field>" with non-empty dot-separated path segments'
+            )
+        return
+    if source == 'components' or source.startswith('components.'):
+        if not _valid_dotted_path(source):
+            raise ValueError(
+                f'{metric_name}.inputs.{key}: malformed component binding {source!r}; '
+                'expected "components.<name>" with non-empty dot-separated path segments'
+            )
+        return
+    raise ValueError(
+        f'{metric_name}.inputs.{key}: unsupported source {source!r}; '
+        f'{metric_name}.inputs must select evaluation.generated, evaluation.reference, '
+        'batch.<field> or a network output (components.<name>)'
+    )
+
+
+def _uses_reference_data(inputs):
+    """Whether snapshot inputs read ``batch.real`` directly or via ``evaluation.reference``."""
+    return any(
+        source == 'evaluation.reference' or source == 'batch.real' or source.startswith('batch.real.')
+        for source in inputs.values()
+    )
+
+
 def validate_custom(specs):
     if not isinstance(specs, dict) or len(specs) > MAX_CUSTOM_METRICS:
         raise ValueError('metrics.custom must be a table with at most 32 metrics')
@@ -124,9 +163,8 @@ def validate_custom(specs):
                 raise ValueError(f'{name}: manual snapshot metrics do not accept every_steps, on_busy or execution_mode')
             if 'execution_mode' in spec and spec['execution_mode'] not in ('auto', 'pause', 'parallel'):
                 raise ValueError(f'{name}.execution_mode must be auto, pause or parallel')
-            if any(source not in ('evaluation.generated', 'evaluation.reference')
-                   and not (source.startswith('components.') and all(source.split('.'))) for source in inputs.values()):
-                raise ValueError(f'{name}.inputs must select generated, reference or a network output')
+            for key, source in inputs.items():
+                _validate_snapshot_input_source(name, key, source)
             evaluation = spec.get('evaluation')
             required = {'data', 'sample_count', 'batch_size', 'seed'}
             if not isinstance(evaluation, dict) or not required <= set(evaluation) or set(evaluation) - required - {'device', 'generated', 'prior_seed', 'data_seed'}:
@@ -160,7 +198,7 @@ def validate_custom(specs):
                 raise ValueError(f'{name}.evaluation.data.factory requires built-in data or module:object')
             # A shuffled folder wraps into a new epoch instead of running out,
             # so reference statistics could silently count images twice.
-            if (data['factory'] == 'image_folder' and 'evaluation.reference' in inputs.values()
+            if (data['factory'] == 'image_folder' and _uses_reference_data(inputs)
                     and data['args'].get('shuffle', True) is not False):
                 raise ValueError(
                     f'{name}.evaluation.data: image_folder reference data must set shuffle = false, so '
@@ -185,7 +223,7 @@ def check_evaluation_data(data, evaluation, inputs):
             f'Evaluation sample_count {sample_count} exceeds the {len(data)} samples of its evaluation '
             'data; lower the evaluation sample count or use evaluation data with at least '
             f'{sample_count} items, since repeated items would bias the statistics')
-    if 'evaluation.reference' in inputs.values():
+    if _uses_reference_data(inputs):
         if isinstance(data, ImageFolder) and data.shuffle:
             raise ValueError('Reference evaluation data must not shuffle: set shuffle = false in the '
                              'evaluation data args so each reference image is used at most once')

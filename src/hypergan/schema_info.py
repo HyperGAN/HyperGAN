@@ -1093,7 +1093,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "inputs": {
                     "type": "object",
-                    "description": "Bind plugin inputs to generated, reference or named EMA network outputs.",
+                    "description": "Bind plugin inputs to generated, reference, batch.<field> (tensor or typed reference fields), or named EMA network outputs.",
                 },
                 "device": {
                     "type": "string",

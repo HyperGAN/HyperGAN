@@ -1221,11 +1221,14 @@ def sampling_bindings(sampling, *, preview=False):
 
 
 def evaluation_bindings(config):
-    """Explicit snapshot output overrides; omitted values use sampling output."""
+    """Explicit snapshot output and batch bindings; omitted generated uses sampling output."""
     paths = []
     for spec in config['metrics']['custom'].values():
         if spec['mode'] == 'snapshot':
             if 'generated' in spec['evaluation']:
                 paths.append(spec['evaluation']['generated'])
-            paths.extend(path for path in spec['inputs'].values() if path.startswith('components.'))
+            paths.extend(
+                path for path in spec['inputs'].values()
+                if path.startswith(('components.', 'batch.'))
+            )
     return paths

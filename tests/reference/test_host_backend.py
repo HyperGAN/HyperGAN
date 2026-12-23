@@ -28,7 +28,12 @@ def test_components_and_joint2_extras_do_not_replace_the_train_backend():
     assert "cryptography" in joint  # Embedded TLS must work without a system openssl binary.
     components = requirements("components")
     assert "hndl" not in components
-    assert "0.17.0" in components["particlegan"] and "0.18.0" in components["particlegan"] and "0.19.0" in components["particlegan"]
+    assert (
+        "0.17.0" in components["particlegan"]
+        and "0.18.0" in components["particlegan"]
+        and "0.19.0" in components["particlegan"]
+        and "0.20.0" in components["particlegan"]
+    )
     for group in ("train", "all"):
         assert "0.17.0" not in requirements(group)["particlegan"]
 

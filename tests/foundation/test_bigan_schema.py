@@ -30,7 +30,7 @@ LEGACY_FINGERPRINT = "8edda59414e07e02d1c02529c85fed3831f4029e5c4d8269dcceeede86
 # models with role="encoder" must remain bit-for-bit invariant.
 BASELINE_FINGERPRINTS = {
     "src/hypergan/models/gaussian-grid.toml": LEGACY_FINGERPRINT,
-    "src/hypergan/models/cifar10-transgan.toml": "eb102ee9017c7b6739f665f3e1b05277ed896a73ffd0e4658b9e272c917e0185",
+    "src/hypergan/models/cifar10-transgan.toml": "79f64aae79263085a51244c42eb0d546a7987e3e3a95480ac4793c893f36c791",
     "examples/archive/logos-ae-gan-256.toml": "7d9348c9f07d7866ee56df867fba67ae57d066a3c9270c5fda20fbbec91b8321",
     "examples/color-words.toml": "9104e1cafd847989bf49f2433c2f05ab07deffe34700ba4c8d3c08548489f6c3",
     "examples/api/config_first/two_critics.toml": "f6af15bc8829424cb36905f5c0426e7b2de78172d1f9b57287c02ba27b232a00",

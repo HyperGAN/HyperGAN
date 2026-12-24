@@ -50,7 +50,32 @@ __all__ = ["MirrorFollower"]
 _TERMINAL_STATUSES = frozenset({"complete", "completed", "stopped", "failed", "interrupted", "cancelled", "canceled"})
 _CHECKPOINT_ROOTS = frozenset({"checkpoints", "distributed-checkpoints"})
 _BUNDLE_FILES = frozenset({"model.pt", "model.sha256"})
+_MUTABLE_ROOT_STATE_FILES = frozenset(
+    {
+        "manifest.json",
+        "summary.json",
+        "federated.json",
+        "console.json",
+        "samples.json",
+        "train.log",
+        "previews/index.json",
+        "artifacts/index.json",
+    }
+)
 _COMMAND_RETRY_SECONDS = 15.0
+
+
+def _is_mutable_state_file(relpath: str) -> bool:
+    """Return True for metadata/index files that legitimately update concurrently on a live run."""
+    if relpath in _MUTABLE_ROOT_STATE_FILES:
+        return True
+    if relpath.startswith("attempts/") and relpath.endswith("/manifest.json"):
+        return True
+    if relpath.startswith("metrics/evaluations/") and (
+        relpath.endswith("/progress.json") or relpath.endswith("/events.jsonl")
+    ):
+        return True
+    return False
 
 
 def _utc_now_iso() -> str:
@@ -445,13 +470,23 @@ class MirrorFollower:
             return
         self._settled_signatures.pop(run_id, None)
 
+        source_run_dir = (
+            inventory.get("upstream_run_dir")
+            if isinstance(inventory.get("upstream_run_dir"), str) and inventory.get("upstream_run_dir")
+            else None
+        ) or (
+            upstream_manifest.get("run_dir")
+            if isinstance(upstream_manifest.get("run_dir"), str) and upstream_manifest.get("run_dir")
+            else None
+        ) or upstream_mirror.get("remote_run_dir")
+
         session_id = self._sessions.get(run_id)
         if session_id is None:
             reg = self._recorder.register_run(
                 run_id,
                 remote_host=upstream_mirror.get("remote_host") or urlsplit(self.source_url).hostname,
                 remote_pid=upstream_mirror.get("remote_pid"),
-                remote_run_dir=upstream_mirror.get("remote_run_dir"),
+                remote_run_dir=source_run_dir,
                 checkpoints_policy=self._checkpoints,
             )
             session_id = reg["session_id"]
@@ -470,7 +505,7 @@ class MirrorFollower:
                     run_id,
                     remote_host=upstream_mirror.get("remote_host") or urlsplit(self.source_url).hostname,
                     remote_pid=upstream_mirror.get("remote_pid"),
-                    remote_run_dir=upstream_mirror.get("remote_run_dir"),
+                    remote_run_dir=source_run_dir,
                     checkpoints_policy=self._checkpoints,
                 )
                 session_id = reg["session_id"]
@@ -478,10 +513,16 @@ class MirrorFollower:
 
         known_local = self._synced_files.setdefault(run_id, {})
 
+        # 0. Forward any locally queued control requests immediately so stop/checkpoint
+        #    commands are never starved behind file syncs or large checkpoint downloads.
+        self._forward_pending_commands(run_id)
+
         # 1. Sync metric catalogs BEFORE pulling events.jsonl (catalog-before-events invariant).
+        deferred_any = False
         catalog_paths = sorted(p for p in files_map if p.startswith("metrics/catalog-"))
         for relpath in catalog_paths:
-            self._sync_single_file(run_id, relpath, files_map[relpath], known_local, session_id)
+            if not self._sync_single_file(run_id, relpath, files_map[relpath], known_local, session_id):
+                deferred_any = True
 
         # 2. Pull byte-exact events.jsonl slices.
         self._sync_events(run_id, inventory, session_id)
@@ -501,17 +542,18 @@ class MirrorFollower:
         for relpath in non_ckpt_paths:
             if self._stop_event.is_set():
                 return
-            self._sync_single_file(run_id, relpath, files_map[relpath], known_local, session_id)
+            if not self._sync_single_file(run_id, relpath, files_map[relpath], known_local, session_id):
+                deferred_any = True
 
         # 4. Sync committed checkpoints according to policy (`latest` / `all` / `bundle` / `none`).
         if self._checkpoints in ("latest", "all"):
             self._sync_checkpoints(run_id, inventory, known_local, session_id)
 
-        # 5. Forward any locally queued control requests upstream.
+        # 5. Forward any locally queued control requests that arrived during this sync pass.
         self._forward_pending_commands(run_id)
 
         # 6. If upstream is finished or disconnected and fully caught up, release local lock cleanly.
-        if is_finished and session_id is not None:
+        if is_finished and not deferred_any and session_id is not None:
             self._recorder.finish_run(
                 run_id,
                 session_id=session_id,
@@ -520,7 +562,7 @@ class MirrorFollower:
             )
             self._sessions.pop(run_id, None)
             self._settled_signatures[run_id] = settled_key
-        elif is_disconnected and session_id is not None:
+        elif is_disconnected and not deferred_any and session_id is not None:
             self._recorder.disconnect_run(
                 run_id,
                 session_id=session_id,
@@ -581,42 +623,55 @@ class MirrorFollower:
         meta: Any,
         known_local: dict[str, str],
         session_id: str | None,
-    ) -> None:
+    ) -> bool:
         try:
             canonical = validate_relative_path(relpath)
         except MirrorProtocolError:
-            return
+            return True
         if not isinstance(meta, dict):
-            return
+            return True
         expected_sha = meta.get("sha256")
         expected_size = meta.get("bytes")
         if not isinstance(expected_sha, str) or type(expected_size) is not int:
-            return
+            return True
         if known_local.get(canonical) == expected_sha:
-            return
+            return True
 
-        if _is_binary_artifact(canonical, expected_size):
-            self._download_artifact_resumable(
-                run_id,
-                canonical,
-                size=expected_size,
-                sha256=expected_sha,
-                session_id=session_id,
-            )
-        else:
-            raw = self._download_small_file(run_id, canonical, expected_sha=expected_sha)
-            self._recorder.put_state_files(
-                run_id,
-                [{"path": canonical, "data": raw, "sha256": expected_sha}],
-                session_id=session_id,
-            )
-        known_local[canonical] = expected_sha
+        try:
+            if _is_binary_artifact(canonical, expected_size):
+                self._download_artifact_resumable(
+                    run_id,
+                    canonical,
+                    size=expected_size,
+                    sha256=expected_sha,
+                    session_id=session_id,
+                )
+                synced_sha = expected_sha
+            else:
+                raw, synced_sha = self._download_small_file(run_id, canonical, expected_sha=expected_sha)
+                self._recorder.put_state_files(
+                    run_id,
+                    [{"path": canonical, "data": raw, "sha256": synced_sha}],
+                    session_id=session_id,
+                )
+        except MirrorNotFoundError:
+            # File was pruned or rotated on upstream between /manifest and /files (e.g. old preview).
+            return False
+        except MirrorConflictError as exc:
+            if exc.code == "missing_artifacts" and _is_mutable_state_file(canonical):
+                # Mutable index/manifest advanced concurrently to reference a newer artifact not yet
+                # in our /manifest snapshot; defer cleanly to the next poll pass.
+                return False
+            raise
 
-    def _download_small_file(self, run_id: str, relpath: str, *, expected_sha: str) -> bytes:
+        known_local[canonical] = synced_sha
+        return True
+
+    def _download_small_file(self, run_id: str, relpath: str, *, expected_sha: str) -> tuple[bytes, str]:
         enc_run = quote(run_id, safe="")
         enc_file = quote(relpath, safe="/")
         path = f"{MIRROR_API_PREFIX}/runs/{enc_run}/files/{enc_file}"
-        status, _, data = self._client.request("GET", path, headers={"Accept-Encoding": "gzip"})
+        status, resp_headers, data = self._client.request("GET", path, headers={"Accept-Encoding": "gzip"})
         if status in (401, 403):
             raise MirrorAuthError(f"Upstream mirror rejected authentication ({status})")
         if status == 404:
@@ -624,14 +679,28 @@ class MirrorFollower:
         if status != 200:
             raise MirrorProtocolError(f"Upstream GET {path} returned HTTP {status}", status_code=status)
         actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != expected_sha.lower():
+        resp_sha = resp_headers.get(HEADER_SHA256.lower())
+        if isinstance(resp_sha, str) and resp_sha.strip():
+            norm_resp_sha = resp_sha.strip().lower()
+            if actual_sha != norm_resp_sha:
+                raise MirrorProtocolError(
+                    f"Downloaded file {relpath!r} transport SHA-256 mismatch: "
+                    f"header {norm_resp_sha}, got {actual_sha}",
+                    code="checksum_mismatch",
+                )
+            if actual_sha != expected_sha.lower() and not _is_mutable_state_file(relpath):
+                raise MirrorProtocolError(
+                    f"Downloaded file {relpath!r} SHA-256 mismatch: expected {expected_sha}, got {actual_sha}",
+                    code="checksum_mismatch",
+                )
+        elif actual_sha != expected_sha.lower():
             raise MirrorProtocolError(
                 f"Downloaded file {relpath!r} SHA-256 mismatch: expected {expected_sha}, got {actual_sha}",
                 code="checksum_mismatch",
             )
         with self._lock:
             self._bytes_downloaded += len(data)
-        return data
+        return data, actual_sha
 
     def _download_artifact_resumable(
         self,

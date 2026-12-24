@@ -482,6 +482,8 @@ class MirrorPublisher:
         )
         self._local_pid: int = os.getpid() if local_pid is None else int(local_pid)
         self._lease_seconds: float = float(lease_seconds)
+        self._explicit_lease_seconds: bool = float(lease_seconds) != float(DEFAULT_LEASE_SECONDS)
+        self._negotiated_lease_seconds: float = self._lease_seconds
         self._telemetry_min_interval: float = float(telemetry_min_interval)
         self._chunk_size: int = int(chunk_size)
         self._connect_timeout: float = float(connect_timeout)
@@ -1008,7 +1010,8 @@ class MirrorPublisher:
             remote_run_dir=str(self.run_dir),
             checkpoints_policy=self._config.checkpoints,
         )
-        req["lease_seconds"] = self._lease_seconds
+        if self._explicit_lease_seconds:
+            req["lease_seconds"] = self._lease_seconds
 
         status, _, payload = self._lane1_client.request_json(
             "POST",
@@ -1041,13 +1044,25 @@ class MirrorPublisher:
         raw_ckpts = payload.get("committed_checkpoints")
         committed_ckpts = {c for c in raw_ckpts if isinstance(c, str)} if isinstance(raw_ckpts, list) else set()
 
+        server_lease_raw = payload.get("lease_seconds")
+        server_lease = (
+            float(server_lease_raw)
+            if isinstance(server_lease_raw, (int, float))
+            and not isinstance(server_lease_raw, bool)
+            and math.isfinite(server_lease_raw)
+            and server_lease_raw > 0.0
+            else self._lease_seconds
+        )
         hb_raw = payload.get("heartbeat_interval_seconds")
         hb_interval = (
             float(hb_raw)
-            if isinstance(hb_raw, (int, float)) and not isinstance(hb_raw, bool) and math.isfinite(hb_raw) and hb_raw > 0.0
-            else min(DEFAULT_HEARTBEAT_INTERVAL, max(0.5, self._lease_seconds / 3.0))
+            if isinstance(hb_raw, (int, float))
+            and not isinstance(hb_raw, bool)
+            and math.isfinite(hb_raw)
+            and hb_raw > 0.0
+            else min(DEFAULT_HEARTBEAT_INTERVAL, max(0.05, server_lease / 3.0))
         )
-        hb_interval = min(hb_interval, max(0.05, self._lease_seconds * 0.5))
+        hb_interval = min(hb_interval, max(0.05, server_lease * 0.5))
 
         with self._state_lock:
             self._session_id = session_id
@@ -1060,6 +1075,7 @@ class MirrorPublisher:
             self._remote_files = known_hashes
             self._remote_staged_files = {}
             self._remote_checkpoints = committed_ckpts
+            self._negotiated_lease_seconds = server_lease
             self._heartbeat_interval = hb_interval
             self._last_sync_at = _utc_now_iso()
             self._registered_event.set()
@@ -1095,10 +1111,13 @@ class MirrorPublisher:
 
     def _send_heartbeat(self, session_id: str) -> None:
         timeout = self._effective_timeout(self._telemetry_timeout)
+        body: dict[str, Any] = {"protocol_version": MIRROR_PROTOCOL_VERSION}
+        if self._explicit_lease_seconds:
+            body["lease_seconds"] = self._lease_seconds
         status, _, payload = self._lane1_client.request_json(
             "POST",
             f"{MIRROR_API_PREFIX}/runs/{self._enc_run_id}/heartbeat",
-            {"protocol_version": MIRROR_PROTOCOL_VERSION, "lease_seconds": self._lease_seconds},
+            body,
             session_id=session_id,
             timeout=timeout,
         )

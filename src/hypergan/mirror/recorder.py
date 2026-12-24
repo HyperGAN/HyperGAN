@@ -87,6 +87,17 @@ _PREVIEW_GRID_FIELDS = (
 )
 
 
+def _parse_positive_float(value: Any, *, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise MirrorProtocolError(f"{label} must be a finite positive number, got {value!r}")
+    return float(value)
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -233,13 +244,7 @@ class RunRecorder:
         max_upload_bytes: int | None = None,
         on_update: Callable[[str], None] | None = None,
     ) -> None:
-        if (
-            isinstance(lease_seconds, bool)
-            or not isinstance(lease_seconds, (int, float))
-            or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0.0
-        ):
-            raise MirrorProtocolError(f"lease_seconds must be a finite positive number, got {lease_seconds!r}")
+        self.lease_seconds: float = _parse_positive_float(lease_seconds, label="lease_seconds")
         if max_upload_bytes is not None:
             if type(max_upload_bytes) is not int or max_upload_bytes <= 0:
                 raise MirrorProtocolError("max_upload_bytes must be a positive integer or None")
@@ -249,7 +254,6 @@ class RunRecorder:
             raise MirrorProtocolError(f"Mirror runs_root must not be a symlink: {root}")
         root.mkdir(parents=True, exist_ok=True)
         self.runs_root: Path = root.resolve()
-        self.lease_seconds: float = float(lease_seconds)
         self.max_upload_bytes: int | None = max_upload_bytes
         self._on_update = on_update
 
@@ -379,11 +383,36 @@ class RunRecorder:
         return handle
 
     @staticmethod
-    def _release_os_lock(handle: BinaryIO | None) -> None:
+    def _release_os_lock(handle: BinaryIO | None, *, clear_mirrored: bool = True) -> None:
         if handle is None:
             return
         try:
             if not handle.closed:
+                if clear_mirrored:
+                    try:
+                        cleared = (
+                            json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "mirrored": False,
+                                    "released_at": _utc_now_iso(),
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                        handle.seek(0)
+                        handle.truncate(0)
+                        handle.write(cleared)
+                        handle.flush()
+                        try:
+                            os.fsync(handle.fileno())
+                        except OSError:
+                            pass
+                    except OSError:
+                        pass
                 try:
                     unlock_file(handle.fileno())
                 except OSError:
@@ -600,9 +629,13 @@ class RunRecorder:
         validated_id = validate_run_id(run_id)
         if checkpoints_policy not in CHECKPOINT_POLICIES:
             raise MirrorProtocolError(f"Invalid checkpoints_policy: {checkpoints_policy!r}")
-        eff_lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        if not math.isfinite(eff_lease) or eff_lease <= 0.0:
-            raise MirrorProtocolError(f"lease_seconds must be positive and finite, got {eff_lease!r}")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+            raise MirrorProtocolError("session_id must be a non-empty string")
+        eff_lease = (
+            self.lease_seconds
+            if lease_seconds is None
+            else _parse_positive_float(lease_seconds, label="lease_seconds")
+        )
 
         with self._run_lock(validated_id):
             if self._closed:
@@ -610,7 +643,7 @@ class RunRecorder:
             run_dir = self._run_dir(validated_id, create=True)
             prev = self._sessions.get(validated_id)
             existing_handle = prev.lock_handle if (prev is not None and prev.state == "live") else None
-            new_session_id = session_id or uuid.uuid4().hex
+            new_session_id = session_id.strip() if isinstance(session_id, str) else uuid.uuid4().hex
             lock_handle = self._acquire_os_lock(
                 run_dir,
                 existing_handle=existing_handle,
@@ -656,7 +689,7 @@ class RunRecorder:
             commands = self.pending_commands(validated_id)
             self._notify_update(validated_id)
 
-            hb_interval = min(DEFAULT_HEARTBEAT_INTERVAL, max(1.0, eff_lease / 3.0))
+            hb_interval = min(DEFAULT_HEARTBEAT_INTERVAL, max(0.05, eff_lease / 3.0))
             return build_register_response(
                 session_id=new_session_id,
                 run_id=validated_id,
@@ -1753,10 +1786,7 @@ class RunRecorder:
             session = self._validate_session(validated_id, session_id)
             assert session is not None
             if lease_seconds is not None:
-                eff = float(lease_seconds)
-                if not math.isfinite(eff) or eff <= 0.0:
-                    raise MirrorProtocolError("lease_seconds must be positive and finite")
-                session.lease_seconds = eff
+                session.lease_seconds = _parse_positive_float(lease_seconds, label="lease_seconds")
             now_dt = datetime.now(timezone.utc)
             session.last_heartbeat_mono = time.monotonic()
             session.last_heartbeat_at = now_dt.isoformat()
@@ -2081,6 +2111,7 @@ class RunRecorder:
             return {
                 "protocol_version": MIRROR_PROTOCOL_VERSION,
                 "run_id": validated_id,
+                "upstream_run_dir": str(run_dir),
                 "events_offset": ev.offset,
                 "events_sha256": ev.digest(),
                 "manifest": manifest,

@@ -87,6 +87,32 @@ def public_mirror_summary(mirror_state: Optional[Dict[str, Any]]) -> Optional[Di
     return subset or None
 
 
+def _lock_is_mirrored(lock_file: Path) -> bool:
+    """Return True iff .run.lock JSON explicitly marks the current lock holder as a Mirror session."""
+    if not lock_file.is_file() or lock_file.is_symlink():
+        return False
+    try:
+        raw_lock = lock_file.read_bytes()[:4096].decode("utf-8", errors="ignore").strip()
+        if raw_lock.startswith("{"):
+            lock_data = json.loads(raw_lock)
+            return isinstance(lock_data, dict) and lock_data.get("mirrored") is True
+    except Exception:
+        pass
+    return False
+
+
+def _is_active_mirrored_run(run_dir: Path, mirror_state: Optional[Dict[str, Any]]) -> bool:
+    """Return True iff the run is currently being actively mirrored (not resumed locally)."""
+    if mirror_state is None:
+        return False
+    if _lock_is_mirrored(run_dir / ".run.lock"):
+        return True
+    return (
+        mirror_state.get("connected") is True
+        and str(mirror_state.get("state") or "").strip().lower() == "live"
+    )
+
+
 def inspect_run_host(run_dir: Union[Path, str]) -> Dict[str, Any]:
     """Extract recorded hostname, PID, and whether the run belongs to a remote/cluster host."""
     import socket
@@ -212,19 +238,22 @@ def check_run_active(run_dir: Union[Path, str]) -> Tuple[bool, Optional[int]]:
     if mirror_state is not None:
         if not is_active:
             return False, None
-        mirror_live = (
-            mirror_state.get("connected") is True
-            and str(mirror_state.get("state") or "").strip().lower() == "live"
-        )
-        if not mirror_live:
-            return False, None
-        remote_pid = mirror_state.get("remote_pid")
-        pid_val = (
-            remote_pid
-            if isinstance(remote_pid, int) and not isinstance(remote_pid, bool) and remote_pid > 0
-            else None
-        )
-        return True, pid_val
+        if _lock_is_mirrored(lock_file):
+            mirror_live = (
+                mirror_state.get("connected") is True
+                and str(mirror_state.get("state") or "").strip().lower() == "live"
+            )
+            if not mirror_live:
+                return False, None
+            remote_pid = mirror_state.get("remote_pid")
+            pid_val = (
+                remote_pid
+                if isinstance(remote_pid, int) and not isinstance(remote_pid, bool) and remote_pid > 0
+                else None
+            )
+            return True, pid_val
+        # A local trainer (e.g., `hypergan resume` on a previously mirrored run) holds
+        # `.run.lock` with `mirrored != True`; fall through to local active-lock PID resolution.
 
     if not is_active:
         host_info = inspect_run_host(run_dir)
@@ -2153,7 +2182,8 @@ def stop_run(
     manifest = _read_manifest_safe(run_dir)
     host_info = inspect_run_host(run_dir)
     mirror_state = inspect_mirror_state(run_dir)
-    is_remote_or_mirrored = bool(host_info["remote"] or mirror_state is not None)
+    is_mirrored_live = _is_active_mirrored_run(run_dir, mirror_state)
+    is_remote_or_mirrored = bool((host_info["remote"] and (mirror_state is None or is_mirrored_live)) or is_mirrored_live)
     is_active, pid = check_run_active(run_dir)
 
     if not is_active and not force:
@@ -2427,8 +2457,9 @@ def remove_run(
     if active and force:
         host_info = inspect_run_host(run_dir)
         mirror_state = inspect_mirror_state(run_dir)
-        if host_info["remote"] or mirror_state is not None:
-            target_host = (mirror_state.get("remote_host") if mirror_state else None) or host_info["hostname"] or "remote master"
+        is_mirrored_live = _is_active_mirrored_run(run_dir, mirror_state)
+        if is_mirrored_live or (host_info["remote"] and mirror_state is None):
+            target_host = (mirror_state.get("remote_host") if is_mirrored_live and mirror_state else None) or host_info["hostname"] or "remote master"
             raise RuntimeError(
                 f"Run '{run_dir.name}' is active on {target_host}. Stop it there "
                 "(`hypergan stop`), wait for it to exit, then remove it."

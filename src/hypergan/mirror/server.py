@@ -12,8 +12,10 @@ import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 import gzip
+import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -177,6 +179,22 @@ async def _read_json_object(
             code="unsupported_protocol_version",
         )
     return loaded
+
+
+def _parse_optional_lease_seconds(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0.0
+    ):
+        raise MirrorProtocolError(
+            f"lease_seconds must be a positive finite number, got {raw!r}",
+            code="invalid_parameter",
+        )
+    return float(raw)
 
 
 def _parse_nonneg_int(raw: str | None, *, label: str, required: bool = True, default: int = 0) -> int:
@@ -534,8 +552,11 @@ def create_mirror_app(
         body_run_id = body.get("run_id")
         if body_run_id is not None and body_run_id != run_id:
             raise MirrorProtocolError("Body run_id does not match URL run_id")
-        req_lease = body.get("lease_seconds")
-        eff_lease = float(req_lease) if req_lease is not None else effective_lease
+        raw_session_id = body.get("session_id")
+        if raw_session_id is not None and (not isinstance(raw_session_id, str) or not raw_session_id.strip()):
+            raise MirrorProtocolError("session_id must be a non-empty string", code="invalid_parameter")
+        req_lease = _parse_optional_lease_seconds(body.get("lease_seconds"))
+        eff_lease = effective_lease if req_lease is None else min(effective_lease, req_lease)
         result = await asyncio.to_thread(
             recorder.register_run,
             run_id,
@@ -543,7 +564,7 @@ def create_mirror_app(
             remote_pid=body.get("remote_pid"),
             remote_run_dir=body.get("remote_run_dir"),
             lease_seconds=eff_lease,
-            session_id=body.get("session_id"),
+            session_id=raw_session_id.strip() if isinstance(raw_session_id, str) else None,
             checkpoints_policy=body.get("checkpoints_policy") or "latest",
         )
         return JSONResponse(result)
@@ -671,11 +692,13 @@ def create_mirror_app(
         session_id = request.headers.get(HEADER_SESSION) or body.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
             raise MirrorProtocolError(f"Missing required {HEADER_SESSION} header", code="missing_session")
+        req_lease = _parse_optional_lease_seconds(body.get("lease_seconds"))
+        eff_lease = None if req_lease is None else min(effective_lease, req_lease)
         result = await asyncio.to_thread(
             recorder.heartbeat,
             run_id,
             session_id=session_id.strip(),
-            lease_seconds=body.get("lease_seconds"),
+            lease_seconds=eff_lease,
         )
         return JSONResponse(result)
 
@@ -738,8 +761,8 @@ def create_mirror_app(
                 parsed_wait = float(raw_wait)
             except ValueError as exc:
                 raise MirrorProtocolError("timeout must be a finite number", code="invalid_parameter") from exc
-            if parsed_wait < 0.0:
-                raise MirrorProtocolError("timeout must be >= 0", code="invalid_parameter")
+            if not math.isfinite(parsed_wait) or parsed_wait < 0.0:
+                raise MirrorProtocolError("timeout must be a finite nonnegative number", code="invalid_parameter")
             wait_seconds = min(follow_timeout, parsed_wait)
 
         if follow and wait_seconds > 0.0:
@@ -840,20 +863,33 @@ def create_mirror_app(
                 },
             )
 
-        if _accepts_gzip(request) and media_type in _TEXT_GZIP_MEDIA_TYPES and file_size <= _MAX_GZIP_FILE_BYTES:
+        if file_size <= _MAX_GZIP_FILE_BYTES:
             try:
                 raw_bytes = await asyncio.to_thread(handle.read)
             finally:
                 handle.close()
-            compressed = await asyncio.to_thread(gzip.compress, raw_bytes, 1)
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if _accepts_gzip(request) and media_type in _TEXT_GZIP_MEDIA_TYPES:
+                compressed = await asyncio.to_thread(gzip.compress, raw_bytes, 1)
+                return Response(
+                    compressed,
+                    status_code=200,
+                    media_type=media_type,
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Encoding": "gzip",
+                        "Vary": "Accept-Encoding",
+                        HEADER_SHA256: actual_sha,
+                    },
+                )
             return Response(
-                compressed,
+                raw_bytes,
                 status_code=200,
                 media_type=media_type,
                 headers={
                     "Accept-Ranges": "bytes",
-                    "Content-Encoding": "gzip",
-                    "Vary": "Accept-Encoding",
+                    "Content-Length": str(len(raw_bytes)),
+                    HEADER_SHA256: actual_sha,
                 },
             )
 

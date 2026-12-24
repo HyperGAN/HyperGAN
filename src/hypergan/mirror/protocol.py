@@ -112,7 +112,7 @@ DEFAULT_CHUNK_SIZE: int = 2 * 1024 * 1024  # 2 MiB
 MAX_EVENT_BATCH_BYTES: int = 256 * 1024  # 256 KiB target publisher batch size
 MAX_EVENT_REQUEST_BYTES: int = 8 * 1024 * 1024  # 8 MiB hard per-request cap (allows oversized single rows)
 MAX_STATE_FILE_BYTES: int = 16 * 1024 * 1024  # 16 MiB (matches PREVIEW_INDEX_BYTES / MAX_METADATA_BYTES)
-DEFAULT_DRAIN_TIMEOUT: float = 5.0
+DEFAULT_DRAIN_TIMEOUT: float = 30.0
 
 HEADER_SESSION: str = "X-HyperGAN-Session"
 HEADER_OFFSET: str = "X-HyperGAN-Offset"
@@ -187,6 +187,7 @@ _ARTIFACT_ALLOWED_EXTENSIONS = frozenset(
         ".pt",
         ".sha256",
         ".txt",
+        ".md",
         ".csv",
         ".npy",
         ".npz",

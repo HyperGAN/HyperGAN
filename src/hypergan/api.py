@@ -30,7 +30,10 @@ from pathlib import Path
 import re
 import sys
 import threading
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+
+if TYPE_CHECKING:
+    from .mirror.protocol import MirrorConfig, MirrorServerConfig
 
 from .model_file import FORMAT, ConfigError, ModelFileError, is_model_file, lower as _lower, model_warnings, upstream, producer
 from .toml_writer import dumps as _dumps
@@ -59,7 +62,7 @@ __all__ = ['Model', 'Run', 'Sample', 'Image', 'Audio', 'ModelFileError', 'Config
            'lift', 'load_recipe', 'describe', 'data_check',
            'download_dataset', 'dataset_info', 'list_datasets',
            'get_cache_dir', 'ensure_cached_url', 'resolve_or_cache', 'OfflineError',
-           'preflight', 'serve', 'viewer_status',
+           'preflight', 'serve', 'mirror', 'viewer_status',
            'stop_viewer', 'contributions', 'project', 'request_checkpoint',
            'request_status', 'request_sample', 'request_stop',
            'build', 'interpolate', 'LoadedGenerator', 'prune_checkpoints', 'resolve_checkpoint', 'extract_ema_bundle',
@@ -1161,9 +1164,58 @@ def _default_run_dir(model_obj, name=None):
     return default_run_dir(_run_stem(model_obj), name=name or None, start=start)
 
 
+def _resolve_api_mirror_config(
+    mirror: str | MirrorConfig | None = None,
+    *,
+    mirror_checkpoints: str = "latest",
+    mirror_token: str | None = None,
+    mirror_token_file: str | Path | None = None,
+    mirror_ca_cert: str | Path | None = None,
+    mirror_cert_pin: str | None = None,
+    mirror_drain_timeout: float = 5.0,
+) -> MirrorConfig | None:
+    """Resolve and validate optional remote Mirror uplink configuration (Torch-free)."""
+    import os
+    from .mirror.protocol import MIRROR_URL_ENV, MirrorConfig
+
+    if isinstance(mirror, MirrorConfig):
+        return mirror.validate(require_url=True, resolve_env=True)
+    if mirror is not None and not isinstance(mirror, str):
+        raise TypeError(
+            f"mirror must be a URL string, MirrorConfig, or None, got {type(mirror).__name__}"
+        )
+
+    raw_url = mirror
+    if raw_url is None:
+        env_url = os.environ.get(MIRROR_URL_ENV)
+        if env_url and env_url.strip():
+            raw_url = env_url.strip()
+
+    if raw_url is None:
+        if any(
+            val is not None
+            for val in (mirror_token, mirror_token_file, mirror_ca_cert, mirror_cert_pin)
+        ):
+            raise ValueError(
+                "mirror_token / mirror_token_file / mirror_ca_cert / mirror_cert_pin "
+                "require mirror=<URL> or HYPERGAN_MIRROR_URL"
+            )
+        return None
+
+    return MirrorConfig(
+        url=raw_url,
+        checkpoints=mirror_checkpoints,
+        token=mirror_token,
+        token_file=str(mirror_token_file) if mirror_token_file is not None else None,
+        ca_cert=str(mirror_ca_cert) if mirror_ca_cert is not None else None,
+        cert_pin=mirror_cert_pin,
+        drain_timeout=mirror_drain_timeout,
+    ).validate(require_url=True, resolve_env=True)
+
+
 def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service_policy=None,
             devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-            federated=None,
+            federated=None, mirror=None,
             init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint',
             init_strict_ambiguous=False,
             checkpoint_every=None, max_seconds=None, stop_after_steps=None,
@@ -1192,11 +1244,14 @@ def prepare(model, run_dir=None, steps=None, *, name=None, profile=None, service
         elif isinstance(lowered, dict):
             lowered.setdefault("training", {})["device"] = device
 
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
+
     def attempt(target):
         return _prepare_train(lowered, target, steps=steps, profile=profile,
                               service_policy=service_policy, devices=devices, device=device,
                               nodes=nodes, node_rank=node_rank, rendezvous=rendezvous,
                               strategy=strategy, sync_every=sync_every, federated=federated,
+                              **mirror_kw,
                               init_from=init_from, init_checkpoint=init_checkpoint,
                               init_optimizers=init_optimizers, init_ema=init_ema,
                               init_strict_ambiguous=init_strict_ambiguous,
@@ -1336,7 +1391,7 @@ def _load_stored_run_model(run_path: Path):
 def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
                    profile=None, service_policy=None, devices=None, device=None,
                    nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-                   federated=None, checkpoint_every=None, max_seconds=None, stop_after_steps=None,
+                   federated=None, mirror=None, checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                    preview_every=None, previews=None, preview_keep=None, preview_keep_source=None,
                    preview_name=None, sets=None, overrides=None, **extra):
     """Validate and prepare a run resumption, returning a PreparedExecution."""
@@ -1382,6 +1437,7 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
         elif isinstance(config_path, dict):
             config_path.setdefault("training", {})["device"] = device
     pe = preview_every if preview_every is not None else previews
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
     return _prepare_resume(run_path, checkpoint=checkpoint, config_path=config_path, steps=steps,
                            _allow_device_change=allow_device_change,
                            _allow_batch_size_change=allow_batch_size_change,
@@ -1389,6 +1445,7 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
                            profile=profile, service_policy=service_policy, devices=devices, device=device,
                            nodes=nodes, node_rank=node_rank, rendezvous=rendezvous,
                            strategy=strategy, sync_every=sync_every, federated=federated,
+                           **mirror_kw,
                            checkpoint_every=checkpoint_every, max_seconds=max_seconds,
                            stop_after_steps=stop_after_steps, preview_every=pe,
                            preview_keep=preview_keep, preview_keep_source=preview_keep_source,
@@ -1398,18 +1455,37 @@ def prepare_resume(run_dir, checkpoint=None, model=None, *, steps=None,
 def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
           profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
           federated=None,
+          mirror: str | MirrorConfig | None = None,
+          mirror_checkpoints: str = "latest",
+          mirror_token: str | None = None,
+          mirror_token_file: str | None = None,
+          mirror_ca_cert: str | None = None,
+          mirror_cert_pin: str | None = None,
+          mirror_drain_timeout: float = 5.0,
           init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
           on_event=None, **controls) -> Run:
     """Train (or continue, if ``run_dir`` exists) and return the ``Run``.
 
     If ``run_dir`` is omitted or None, each call starts a fresh run directory
     the way ``hypergan train`` does: ``<runs_root>/<stem>-<adj>-<noun>``, or
-    ``<runs_root>/<name>`` when ``name`` is given.
+    ``<runs_root>/<name>`` when ``name`` is given. Pass ``mirror`` (a Mirror
+    URL or ``MirrorConfig``) or set ``HYPERGAN_MIRROR_URL`` to stream live
+    telemetry, previews, evaluations, and checkpoints to a detached Mirror.
     """
     pe = preview_every if preview_every is not None else previews
+    mirror_cfg = _resolve_api_mirror_config(
+        mirror,
+        mirror_checkpoints=mirror_checkpoints,
+        mirror_token=mirror_token,
+        mirror_token_file=mirror_token_file,
+        mirror_ca_cert=mirror_ca_cert,
+        mirror_cert_pin=mirror_cert_pin,
+        mirror_drain_timeout=mirror_drain_timeout,
+    )
+    mirror_kw = {'mirror': mirror_cfg} if mirror_cfg is not None else {}
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
-                   federated=federated,
+                   federated=federated, **mirror_kw,
                    init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
                    init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
                    checkpoint_every=checkpoint_every, preview_every=pe, **controls)
@@ -1426,13 +1502,30 @@ def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_
 def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview_every=None, checkpoint_every=None,
            profile=None, devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
            federated=None,
+           mirror: str | MirrorConfig | None = None,
+           mirror_checkpoints: str = "latest",
+           mirror_token: str | None = None,
+           mirror_token_file: str | None = None,
+           mirror_ca_cert: str | None = None,
+           mirror_cert_pin: str | None = None,
+           mirror_drain_timeout: float = 5.0,
            init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
            on_event=None, **controls) -> RunHandle:
     """Launch a training run asynchronously in a background thread and return a RunHandle."""
     pe = preview_every if preview_every is not None else previews
+    mirror_cfg = _resolve_api_mirror_config(
+        mirror,
+        mirror_checkpoints=mirror_checkpoints,
+        mirror_token=mirror_token,
+        mirror_token_file=mirror_token_file,
+        mirror_ca_cert=mirror_ca_cert,
+        mirror_cert_pin=mirror_cert_pin,
+        mirror_drain_timeout=mirror_drain_timeout,
+    )
+    mirror_kw = {'mirror': mirror_cfg} if mirror_cfg is not None else {}
     prep = prepare(model, run_dir, steps=steps, name=name, profile=profile, devices=devices, device=device,
                    nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
-                   federated=federated,
+                   federated=federated, **mirror_kw,
                    init_from=init_from, init_checkpoint=init_checkpoint, init_optimizers=init_optimizers,
                    init_ema=init_ema, init_strict_ambiguous=init_strict_ambiguous,
                    checkpoint_every=checkpoint_every, preview_every=pe, **controls)
@@ -1451,11 +1544,29 @@ def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview
     return handle
 
 
-def resume(run, model=None, *, steps=None, devices=None, device=None, federated=None, on_event=None, **controls) -> Run:
-    """Continue a run from its latest checkpoint (optionally with changed observation settings)."""
+def resume(run, model=None, *, steps=None, devices=None, device=None, federated=None,
+           mirror: str | MirrorConfig | None = None,
+           mirror_checkpoints: str = "latest",
+           mirror_token: str | None = None,
+           mirror_token_file: str | None = None,
+           mirror_ca_cert: str | None = None,
+           mirror_cert_pin: str | None = None,
+           mirror_drain_timeout: float = 5.0,
+           on_event=None, **controls) -> Run:
+    """Continue a run from its latest checkpoint (optionally with changed observation or mirror settings)."""
     run = _run(run)
+    mirror_cfg = _resolve_api_mirror_config(
+        mirror,
+        mirror_checkpoints=mirror_checkpoints,
+        mirror_token=mirror_token,
+        mirror_token_file=mirror_token_file,
+        mirror_ca_cert=mirror_ca_cert,
+        mirror_cert_pin=mirror_cert_pin,
+        mirror_drain_timeout=mirror_drain_timeout,
+    )
+    mirror_kw = {'mirror': mirror_cfg} if mirror_cfg is not None else {}
     prep = prepare_resume(run.path, model=model, steps=steps, devices=devices, device=device,
-                          federated=federated, **controls)
+                          federated=federated, **mirror_kw, **controls)
     result = prep.run(on_event=on_event)
     if (
         getattr(prep, "federated", None) is not None
@@ -2650,6 +2761,92 @@ def serve(run_dir=None, port=None, host="127.0.0.1", auth="none", session_file=N
     launch_serve(target, port=port, host=host, auth=auth,
                  session_file=session_file, open_browser=open_browser,
                  public_origin=public_origin)
+
+
+def mirror(
+    root: str | Path | MirrorServerConfig = "runs",
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    auth: str = "token",
+    token: str | None = None,
+    token_file: str | Path | None = None,
+    view: bool = False,
+    view_host: str = "127.0.0.1",
+    view_port: int = 8765,
+    view_auth: str | None = None,
+    public_origin: str | None = None,
+    open_browser: bool = False,
+    source_url: str | None = None,
+    runs: tuple[str, ...] | list[str] = (),
+    checkpoints: str = "latest",
+    lease_seconds: float = 30.0,
+    max_upload_gb: float | None = None,
+    project: bool = True,
+    json_output: bool = False,
+    ca_cert: str | Path | None = None,
+    cert_pin: str | None = None,
+    config: MirrorServerConfig | None = None,
+) -> int:
+    """Launch a live HyperGAN Mirror server (or follow an upstream mirror via ``source_url``).
+
+    Materializes byte-exact local run directories from detached remote Masters
+    (e.g. Colab GPUs) so ``hypergan view``, ``hypergan ps``, ``hypergan compare``,
+    ``hypergan build``, and ``hypergan resume`` operate directly on local files.
+    Requires the optional ``hypergan[web]`` extra (Starlette and Uvicorn).
+    """
+    from . import mirror as _mirror_pkg
+    from .mirror.protocol import MirrorServerConfig
+
+    if config is not None and isinstance(root, MirrorServerConfig):
+        raise ValueError("Pass either a positional MirrorServerConfig or config=..., not both")
+    if isinstance(root, MirrorServerConfig):
+        server_cfg = root.validate()
+    elif config is not None:
+        server_cfg = config.validate()
+    else:
+        server_cfg = MirrorServerConfig(
+            root=str(root),
+            host=host,
+            port=port,
+            auth=auth,
+            token=token,
+            token_file=str(token_file) if token_file is not None else None,
+            view=view,
+            view_host=view_host,
+            view_port=view_port,
+            view_auth=view_auth,
+            public_origin=public_origin,
+            open_browser=open_browser,
+            source_url=source_url,
+            runs=tuple(runs),
+            checkpoints=checkpoints,
+            lease_seconds=lease_seconds,
+            max_upload_gb=max_upload_gb,
+            project=project,
+            json_output=json_output,
+            ca_cert=str(ca_cert) if ca_cert is not None else None,
+            cert_pin=cert_pin,
+        ).validate()
+    try:
+        serve_fn = _mirror_pkg.serve_mirror
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.split(".")[0] in {"starlette", "uvicorn"}:
+            raise RuntimeError(
+                f"HyperGAN mirror server requires 'hypergan[web]' (missing {exc.name}); "
+                "install with: pip install 'hypergan[web]'"
+            ) from exc
+        raise
+    try:
+        result = serve_fn(server_cfg)
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.split(".")[0] in {"starlette", "uvicorn"}:
+            raise RuntimeError(
+                f"HyperGAN mirror server requires 'hypergan[web]' (missing {exc.name}); "
+                "install with: pip install 'hypergan[web]'"
+            ) from exc
+        raise
+    return 0 if result is None else int(result)
 
 
 def viewer_status(run_dir=None):

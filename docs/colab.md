@@ -1,6 +1,6 @@
 # Google Colab benchmark orchestrator
 
-`scripts/colab_bench.py` runs HyperGAN training benchmarks and standalone EMA bundle evaluations across up to three warm Google Colab GPU VMs (`T4`, `L4`, `G4`, `A100`, `H100`) and pulls complete run directories back into `runs/<run_name>/` so every Colab run appears immediately in the local [Web Observatory](local-web.md).
+`scripts/colab_bench.py` runs HyperGAN training benchmarks and standalone EMA bundle evaluations across up to three warm Google Colab GPU VMs (`T4`, `L4`, `G4`, `A100`, `H100`) and pulls complete run directories back into `runs/<run_name>/` so every Colab run appears immediately in the local [Web Observatory](local-web.md). For live real-time streaming of metrics, previews, checkpoints, and remote controls from any Colab notebook or GPU session without SSH polling, pass `--mirror <URL>` to `hypergan train` against a local or VPS `hypergan mirror` instance—see [Detached remote mirror](remote-mirror.md).
 
 ## Safety guarantees
 

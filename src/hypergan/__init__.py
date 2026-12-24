@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         load_workspace as load_workspace,
         logs as logs,
         lower as lower,
+        mirror as mirror,
         model as model,
         module as module,
         new as new,
@@ -153,8 +154,8 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import importlib
 
-    # The metrics and build modules are callable as hg.metrics(run) / hg.build(run)
-    if name in ("metrics", "build"):
+    # The metrics, build, and mirror modules are callable as hg.metrics(run) / hg.build(run) / hg.mirror(...)
+    if name in ("metrics", "build", "mirror"):
         return importlib.import_module(f".{name}", __name__)
 
     # Guard: only allow public symbols declared in __all__ (or their aliases)

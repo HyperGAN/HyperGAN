@@ -6,6 +6,8 @@ Torch-free + Starlette-free. Wave 2 components (`MirrorPublisher`, `MirrorServer
 """
 from __future__ import annotations
 
+import sys
+import types
 from typing import TYPE_CHECKING, Any
 
 from .follower import MirrorFollower
@@ -167,3 +169,20 @@ def __getattr__(name: str) -> Any:
         module = importlib.import_module(module_name, __name__)
         return getattr(module, attr_name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+class _MirrorModule(types.ModuleType):
+    """Callable subpackage wrapper allowing both ``hg.mirror(...)`` and ``hypergan.mirror.*`` imports."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> int:
+        from ..api import mirror as api_mirror
+
+        return api_mirror(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"<module '{self.__name__}' (callable mirror)>"
+
+
+_self = sys.modules[__name__]
+_self.__class__ = _MirrorModule
+sys.modules[__name__] = _self

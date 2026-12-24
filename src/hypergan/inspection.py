@@ -87,12 +87,27 @@ def public_mirror_summary(mirror_state: Optional[Dict[str, Any]]) -> Optional[Di
     return subset or None
 
 
+def _read_lock_bytes(lock_file: Path, limit: int = 4096) -> bytes:
+    """Read up to `limit` bytes from `.run.lock`, skipping byte 0 under Windows mandatory locks."""
+    try:
+        with lock_file.open("rb") as f:
+            return f.read(limit)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        # On Windows, msvcrt.locking holds a mandatory lock on byte 0 ([0, 1)).
+        # Mirror metadata starts at byte 1 after a single leading space.
+        with lock_file.open("rb") as f:
+            f.seek(1)
+            return f.read(limit)
+
+
 def _lock_is_mirrored(lock_file: Path) -> bool:
     """Return True iff .run.lock JSON explicitly marks the current lock holder as a Mirror session."""
     if not lock_file.is_file() or lock_file.is_symlink():
         return False
     try:
-        raw_lock = lock_file.read_bytes()[:4096].decode("utf-8", errors="ignore").strip()
+        raw_lock = _read_lock_bytes(lock_file).decode("utf-8", errors="ignore").strip()
         if raw_lock.startswith("{"):
             lock_data = json.loads(raw_lock)
             return isinstance(lock_data, dict) and lock_data.get("mirrored") is True
@@ -134,7 +149,7 @@ def inspect_run_host(run_dir: Union[Path, str]) -> Dict[str, Any]:
     lock_file = run_dir / ".run.lock"
     if lock_file.is_file():
         try:
-            raw_lock = lock_file.read_bytes()[:4096].decode("utf-8", errors="ignore").strip()
+            raw_lock = _read_lock_bytes(lock_file).decode("utf-8", errors="ignore").strip()
             if raw_lock.startswith("{"):
                 lock_data = json.loads(raw_lock)
                 if isinstance(lock_data, dict):

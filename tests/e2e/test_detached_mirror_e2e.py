@@ -475,7 +475,12 @@ def test_e2e_two_tier_train_live_observatory_and_local_resume(tmp_path: Path, is
         for fname in (MIRROR_STATE_FILE, "manifest.json", ".run.lock"):
             fpath = mirrored_dir / fname
             if fpath.is_file():
-                assert token not in fpath.read_text(encoding="utf-8")
+                content = (
+                    inspection._read_lock_bytes(fpath).decode("utf-8")
+                    if fname == ".run.lock"
+                    else fpath.read_text(encoding="utf-8")
+                )
+                assert token not in content
     finally:
         release_master.set()
         if train_thread is not None and train_thread.is_alive():

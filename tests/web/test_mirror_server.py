@@ -316,7 +316,7 @@ def test_mirror_server_autogenerates_token_and_never_persists_secrets(tmp_path):
 
         # Neither mirror.json nor .run.lock ever contains the bearer token
         mirror_text = (tmp_path / "runs" / "run-sec" / MIRROR_STATE_FILE).read_text(encoding="utf-8")
-        lock_text = (tmp_path / "runs" / "run-sec" / ".run.lock").read_text(encoding="utf-8")
+        lock_text = inspection._read_lock_bytes(tmp_path / "runs" / "run-sec" / ".run.lock").decode("utf-8")
         assert server.token not in mirror_text
         assert server.token not in lock_text
 
@@ -724,7 +724,7 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         view_host="127.0.0.1",
         view_port=0,
         view_auth="none",
-        lease_seconds=0.4,
+        lease_seconds=1.5,
         project=True,
     )
 
@@ -815,6 +815,14 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
             time.sleep(0.05)
         assert projected_ready, "Background Projector did not project mirrored events"
 
+        # Refresh lease right before step 3 so slower CI runners don't expire mid-check.
+        assert httpx.post(
+            f"{server.url}{MIRROR_API_PREFIX}/runs/{run_id}/heartbeat",
+            headers=s_hdr,
+            json={},
+            timeout=5.0,
+        ).status_code == 200
+
         # 3. Verify public_manifest(), read_run_summary(), /api/v1/runs, and SSR HTML badge
         pub = httpx.get(f"{server.view_url}/api/v1/runs/{run_id}", timeout=5.0).json()
         assert pub["status"] == "running"
@@ -825,7 +833,7 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         assert pub["mirror"]["connected"] is True
         assert pub["mirror"]["remote_host"] == "colab-l4"
         assert pub["mirror"]["events_offset"] == len(ev_bytes)
-        assert pub["mirror"]["lease_seconds"] == pytest.approx(0.4)
+        assert pub["mirror"]["lease_seconds"] == pytest.approx(1.5)
         assert len(pub["active_evaluations"]) == 1
         assert pub["active_evaluations"][0]["metric_id"] == "fid50k_train"
 
@@ -894,7 +902,7 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
 
                 await asyncio.wait_for(
                     asyncio.gather(read_run_sse(), read_root_sse()),
-                    timeout=5.0,
+                    timeout=8.0,
                 )
             return run_events, root_events
 

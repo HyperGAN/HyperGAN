@@ -796,7 +796,7 @@ def test_lease_lifecycle_and_run_lock_behavior(tmp_path):
         run_dir = root / "run-lease"
 
         # Active OS lock held on .run.lock with mirrored metadata
-        lock_doc = json.loads((run_dir / ".run.lock").read_text(encoding="utf-8"))
+        lock_doc = json.loads(inspection._read_lock_bytes(run_dir / ".run.lock").decode("utf-8").strip())
         assert lock_doc["mirrored"] is True
         assert lock_doc["hostname"] == "colab-a100"
         assert lock_doc["pid"] == 9876

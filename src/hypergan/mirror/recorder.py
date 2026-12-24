@@ -334,7 +334,12 @@ class RunRecorder:
         handle = existing_handle
         acquired_new = False
         if handle is None:
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
             fd = os.open(str(lock_path), flags, 0o644)
             try:
                 st = os.fstat(fd)
@@ -365,7 +370,9 @@ class RunRecorder:
             payload["hostname"] = remote_host.strip()
         if type(remote_pid) is int and remote_pid > 0:
             payload["pid"] = remote_pid
-        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        # Prefix with a single ASCII space so byte 0 (locked via msvcrt.locking on Windows)
+        # sits outside the JSON payload while remaining valid JSON on all platforms.
+        encoded = b" " + (json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
         try:
             handle.seek(0)
@@ -391,18 +398,21 @@ class RunRecorder:
                 if clear_mirrored:
                     try:
                         cleared = (
-                            json.dumps(
-                                {
-                                    "schema_version": 1,
-                                    "mirrored": False,
-                                    "released_at": _utc_now_iso(),
-                                },
-                                sort_keys=True,
-                                separators=(",", ":"),
-                                allow_nan=False,
-                            )
-                            + "\n"
-                        ).encode("utf-8")
+                            b" "
+                            + (
+                                json.dumps(
+                                    {
+                                        "schema_version": 1,
+                                        "mirrored": False,
+                                        "released_at": _utc_now_iso(),
+                                    },
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                    allow_nan=False,
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
                         handle.seek(0)
                         handle.truncate(0)
                         handle.write(cleared)
@@ -1548,7 +1558,8 @@ class RunRecorder:
                     code="checksum_mismatch",
                 )
 
-            with part_path.open("rb") as handle:
+            # Open with write access ("r+b") so os.fsync() works on Windows as well as POSIX.
+            with part_path.open("r+b") as handle:
                 os.fsync(handle.fileno())
 
             ckpt_root = meta.get("checkpoint_root")

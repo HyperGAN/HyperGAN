@@ -10,6 +10,7 @@ import {
   formatEvalHeaderPill,
   formatEvalModeLabel,
   formatHostPill,
+  formatMirrorPill,
   formatTopologyPill,
   groupCatalogMetrics,
   parseViewQuery,
@@ -342,6 +343,64 @@ test("header pill and health alert helpers deduplicate topology and filter noisy
     formatHostPill({ hostname: "dgx-01", remote: true }),
     "Remote · dgx-01",
   );
+  assert.deepEqual(formatMirrorPill({ hostname: "dgx-01", remote: true }), {
+    text: "",
+    title: "",
+    state: "",
+  });
+
+  const liveMirrorRun = {
+    hostname: "colab-t4",
+    remote: true,
+    mirror: {
+      state: "live",
+      connected: true,
+      remote_host: "colab-t4",
+      last_sync_at: "2026-12-24T12:00:00+00:00",
+      checkpoints_mirrored: 3,
+    },
+  };
+  assert.deepEqual(formatMirrorPill(liveMirrorRun), {
+    text: "Mirror · colab-t4 · Live",
+    title: "Mirrored from colab-t4 · Live · Last sync: 2026-12-24T12:00:00+00:00 · 3 checkpoints mirrored",
+    state: "live",
+  });
+  assert.equal(formatHostPill(liveMirrorRun), "Mirror · colab-t4 · Live");
+
+  const disconnectedMirrorRun = {
+    mirror: {
+      state: "disconnected",
+      connected: false,
+      remote_host: "colab-a100",
+      last_sync_at: "2026-12-24T12:05:00+00:00",
+      checkpoints_mirrored: 1,
+    },
+  };
+  assert.deepEqual(formatMirrorPill(disconnectedMirrorRun), {
+    text: "Mirror · colab-a100 · Disconnected",
+    title: "Mirrored from colab-a100 · Disconnected · Last sync: 2026-12-24T12:05:00+00:00 · 1 checkpoint mirrored",
+    state: "disconnected",
+  });
+  assert.equal(formatHostPill(disconnectedMirrorRun), "Mirror · colab-a100 · Disconnected");
+
+  const finishedMirrorRun = {
+    mirror: {
+      state: "finished",
+      connected: false,
+      remote_host: "colab-l4",
+      checkpoints_mirrored: 0,
+    },
+  };
+  assert.deepEqual(formatMirrorPill(finishedMirrorRun), {
+    text: "Mirror · colab-l4 · Finished",
+    title: "Mirrored from colab-l4 · Finished · 0 checkpoints mirrored",
+    state: "finished",
+  });
+  assert.deepEqual(formatMirrorPill({ mirror: { state: "live", connected: true } }), {
+    text: "Mirror · Live",
+    title: "Mirrored run · Live",
+    state: "live",
+  });
 
   const noisyCompile =
     "torch.compile dynamo warning with memory reference: Traceback (most recent call last): " +

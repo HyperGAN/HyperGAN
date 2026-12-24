@@ -349,8 +349,49 @@ export function formatBatchPill(run) {
   return [label, detail].filter(Boolean).join(" · ");
 }
 
+function formatMirrorStateLabel(mirror) {
+  const raw = typeof mirror.state === "string" ? mirror.state.trim().toLowerCase() : "";
+  if (raw === "live" || (!raw && mirror.connected === true)) {
+    return { key: "live", label: "Live" };
+  }
+  if (raw === "disconnected" || (!raw && mirror.connected === false)) {
+    return { key: "disconnected", label: "Disconnected" };
+  }
+  if (raw === "finished") {
+    return { key: "finished", label: "Finished" };
+  }
+  if (raw) {
+    return { key: raw, label: raw.charAt(0).toUpperCase() + raw.slice(1) };
+  }
+  return { key: "disconnected", label: "Disconnected" };
+}
+
+export function formatMirrorPill(run) {
+  if (!run || typeof run !== "object" || !run.mirror || typeof run.mirror !== "object") {
+    return { text: "", title: "", state: "" };
+  }
+  const mirror = run.mirror;
+  const { key, label } = formatMirrorStateLabel(mirror);
+  const host =
+    (typeof mirror.remote_host === "string" && mirror.remote_host.trim()) ||
+    (typeof run.hostname === "string" && run.hostname.trim()) ||
+    "";
+  const text = host ? `Mirror · ${host} · ${label}` : `Mirror · ${label}`;
+  const tipParts = [host ? `Mirrored from ${host}` : "Mirrored run", label];
+  if (typeof mirror.last_sync_at === "string" && mirror.last_sync_at.trim()) {
+    tipParts.push(`Last sync: ${mirror.last_sync_at.trim()}`);
+  }
+  if (Number.isInteger(mirror.checkpoints_mirrored) && mirror.checkpoints_mirrored >= 0) {
+    const n = mirror.checkpoints_mirrored;
+    tipParts.push(`${n} checkpoint${n === 1 ? "" : "s"} mirrored`);
+  }
+  return { text, title: tipParts.join(" · "), state: key };
+}
+
 export function formatHostPill(run) {
   if (!run || typeof run !== "object") return "";
+  const mirrorPill = formatMirrorPill(run);
+  if (mirrorPill.text) return mirrorPill.text;
   const host = typeof run.hostname === "string" ? run.hostname.trim() : "";
   if (!host) return "";
   return `${run.remote ? "Remote · " : ""}${host}`;

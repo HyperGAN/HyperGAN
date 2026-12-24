@@ -896,7 +896,7 @@ class ReplicatedExecution:
 def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
               checkpoint_every=1000, max_seconds=None, stop_after_steps=None,
               on_event=None, preview_every='auto', preview_keep=None, preview_keep_source=None,
-              preview_name=None, init_spec=None):
+              preview_name=None, init_spec=None, mirror=None):
     """Internal shared-controller training; numerical imports remain in workers."""
     config = _normalize_runner_config(config_path)
     resolved_profile = _resolve_profile(profile, config)
@@ -906,13 +906,15 @@ def run_train(config_path, run_dir, steps=None, *, profile, service_policy=None,
     _warn_experimental(resolved_profile)
     from .run_controller import run_train as controller_train
     from .previews import sample_name
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
     return controller_train(config, run_dir, steps, checkpoint_every=checkpoint_every,
         max_seconds=max_seconds, stop_after_steps=stop_after_steps, on_event=on_event,
         preview_every=preview_every, preview_keep=preview_keep,
         preview_keep_source=preview_keep_source,
         preview_name=sample_name(preview_name),
         init_spec=init_spec,
-        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy, init_spec=init_spec))
+        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy, init_spec=init_spec),
+        **mirror_kw)
 
 
 def run_follower(config, run_dir, steps=None, *, profile, service_policy=None,
@@ -955,7 +957,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
                on_event=None, preview_every=None, preview_keep=None, preview_keep_source=None,
                preview_name=None, steps=None, require_same_config=False,
                allow_device_change=False, allow_batch_size_change=False,
-               allow_dependency_change=False):
+               allow_dependency_change=False, mirror=None):
     """Internal replicated resume supporting fixed-topology and elastic cross-topology migration."""
     manifest = json.loads((Path(run_dir) / 'manifest.json').read_text()) if (Path(run_dir) / 'manifest.json').exists() else {}
     if profile is None:
@@ -971,6 +973,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
     validate_checkpoint_cadence(resolved_profile, manifest.get('checkpoint_every', 1000) if checkpoint_every is None else checkpoint_every)
     _warn_experimental(resolved_profile)
     from .run_controller import run_resume as controller_resume
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
     return controller_resume(run_dir, checkpoint, config_path, checkpoint_every=checkpoint_every,
         max_seconds=max_seconds, stop_after_steps=stop_after_steps, on_event=on_event,
         preview_every=preview_every, preview_keep=preview_keep,
@@ -978,4 +981,5 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, profile=None, serv
         steps=steps, require_same_config=require_same_config,
         allow_device_change=allow_device_change, allow_batch_size_change=allow_batch_size_change,
         allow_dependency_change=allow_dependency_change,
-        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy))
+        execution_factory=ReplicatedExecutionFactory(resolved_profile, service_policy=service_policy),
+        **mirror_kw)

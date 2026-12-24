@@ -47,13 +47,13 @@ class IntrospectTests(unittest.TestCase):
         for k in ("api", "cli", "schema_sections", "schema_fields", "ops", "examples", "docs"):
             self.assertGreater(counts[k], 0, f"expected positive meta.counts[{k!r}]")
 
-    def test_api_introspects_all_131_public_symbols(self):
+    def test_api_introspects_all_132_public_symbols(self):
         import hypergan
 
         api = self.data["api"]
         expected_all = set(hypergan.__all__)
         self.assertEqual(api["total"], len(expected_all))
-        self.assertEqual(api["total"], 131)
+        self.assertEqual(api["total"], 132)
 
         seen = {}
         for grp in api["groups"]:
@@ -84,6 +84,11 @@ class IntrospectTests(unittest.TestCase):
         self.assertEqual(metrics_entry["kind"], "module")
         self.assertIn("run", metrics_entry["signature"])
 
+        # Callable mirror module handled cleanly
+        mirror_entry = seen["mirror"]
+        self.assertEqual(mirror_entry["kind"], "function")
+        self.assertIn("root", mirror_entry["signature"])
+
         # Dataclass fields extracted
         model_entry = seen["Model"]
         self.assertEqual(model_entry["kind"], "dataclass")
@@ -109,7 +114,7 @@ class IntrospectTests(unittest.TestCase):
 
     def test_cli_introspects_commands_subcommands_and_global_flags(self):
         cli = self.data["cli"]
-        self.assertEqual(cli["total"], 53)
+        self.assertEqual(cli["total"], 54)
         self.assertEqual(len(cli["groups"]), 6)
 
         global_flag_strs = " ".join(f["flags"] for f in cli["global_flags"])
@@ -128,8 +133,9 @@ class IntrospectTests(unittest.TestCase):
                     self.assertNotIn("--quiet", opt["flags"])
                     self.assertNotIn("--experimental", opt["flags"])
 
-        self.assertEqual(len(top_by_name), 43)
+        self.assertEqual(len(top_by_name), 44)
         self.assertIn("join", top_by_name)
+        self.assertIn("mirror", top_by_name)
         self.assertEqual(nested_count, 10)
 
         # Alias deduplication
@@ -228,8 +234,9 @@ class IntrospectTests(unittest.TestCase):
 
         # Verify all docs/*.md + GLOSSARY.md + CHANGELOG.md are indexed with zero omissions
         expected_docs = {f"docs/{p.name}" for p in (REPO_ROOT / "docs").glob("*.md")}
-        self.assertGreaterEqual(len(expected_docs), 50)
+        self.assertGreaterEqual(len(expected_docs), 51)
         self.assertIn("docs/colab.md", expected_docs)
+        self.assertIn("docs/remote-mirror.md", expected_docs)
         expected_all_docs = expected_docs | {"GLOSSARY.md", "CHANGELOG.md"}
 
         indexed_sources = {d["source_path"] for d in self.data["docs"]}

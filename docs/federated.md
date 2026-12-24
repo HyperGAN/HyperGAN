@@ -384,7 +384,7 @@ hypergan join "tls://<master-host>:29600?pin=sha256:<64hex>" \
 
 ## Observatory Swarm Dashboard
 
-When the Web Observatory viewer is enabled on Master, federated runs automatically expose a live **Swarm** section alongside Learning Curves and Evaluations:
+When the Web Observatory viewer is enabled on Master, federated runs automatically expose a live **Swarm** section alongside Learning Curves and Evaluations (for detached cloud Masters without local browser access, stream the Master's run directory—including live `federated.json` Swarm telemetry—to a local Observatory via `--mirror`; see [Detached remote mirror](remote-mirror.md)):
 
 - **Live Swarm endpoint & SSE**: Master updates `<run_dir>/federated.json` (served at `GET /api/v1/runs/{run_id}/federated` and pushed via coalescable SSE `'federated'` events) with coordinator phase, `summary`, `master` stats, `guard` MAD thresholds, `recent_events`, and the live `workers` roster.
 - **Swarm topology & KPIs**: Tracks total active GPUs (`federated/total_gpus`), active islands, effective steps vs Master steps, trailing effective throughput (`federated/effective_steps_per_second`) and speedup vs Master (`federated/speedup_ratio`, smoothed over a trailing window of at least two `sync_every_steps` cycles, bounded to `[25, 1000]` samples), pending queue depth (`federated/queue_depth`), dropped/quarantined worker counts (`federated/workers_dropped`, `federated/workers_quarantined`), and mean worker RTT (`federated/mean_worker_rtt_ms`).

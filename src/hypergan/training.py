@@ -1192,29 +1192,32 @@ def _recovery_contract(trainer):
 
 def train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
           stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
-          preview_keep_source=None, preview_name=None, init_spec=None):
+          preview_keep_source=None, preview_name=None, init_spec=None, mirror=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     from .run_controller import run_train
     from .single_execution import SingleProcessExecution
     from .previews import sample_name
     factory = SingleProcessExecution if init_spec is None else (lambda cfg: SingleProcessExecution(cfg, init_spec=init_spec))
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
     return run_train(config_path, run_dir, steps, checkpoint_every=checkpoint_every,
                      max_seconds=max_seconds, stop_after_steps=stop_after_steps, on_event=on_event,
                      preview_every=preview_every, preview_keep=preview_keep,
                      preview_keep_source=preview_keep_source,
                      preview_name=sample_name(preview_name),
                      init_spec=init_spec,
-                     execution_factory=factory)
+                     execution_factory=factory,
+                     **mirror_kw)
 
 
 def resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=None,
            max_seconds=None, stop_after_steps=None, on_event=None, preview_every=None, preview_keep=None,
            preview_keep_source=None, preview_name=None, steps=None, require_same_config=False,
            allow_device_change=False, allow_batch_size_change=False,
-           allow_dependency_change=False):
+           allow_dependency_change=False, mirror=None):
     """Resume full state, allowing a longer target for constant-rate training."""
     from .run_controller import run_resume
     from .single_execution import SingleProcessExecution
+    mirror_kw = {'mirror': mirror} if mirror is not None else {}
     return run_resume(run_dir, checkpoint, config_path, checkpoint_every=checkpoint_every,
                       max_seconds=max_seconds, stop_after_steps=stop_after_steps, on_event=on_event,
                       preview_every=preview_every, preview_keep=preview_keep,
@@ -1222,4 +1225,5 @@ def resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=None,
                       steps=steps, require_same_config=require_same_config,
                       allow_device_change=allow_device_change, allow_batch_size_change=allow_batch_size_change,
                       allow_dependency_change=allow_dependency_change,
-                      execution_factory=SingleProcessExecution)
+                      execution_factory=SingleProcessExecution,
+                      **mirror_kw)

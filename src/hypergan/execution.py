@@ -796,6 +796,23 @@ def _normalize_local_launch_options(local_launch_options, raw_profile, profile_h
     return opts or None
 
 
+def _normalize_mirror(mirror):
+    """Validate and normalize an optional Master mirror configuration (Torch-free)."""
+    if mirror is None:
+        return None
+    from .mirror.protocol import MirrorConfig
+
+    if isinstance(mirror, str):
+        cfg = MirrorConfig(url=mirror)
+    elif isinstance(mirror, MirrorConfig):
+        cfg = mirror
+    else:
+        raise ValueError(
+            f'mirror configuration must be a MirrorConfig, URL string, or None, got {type(mirror).__name__}'
+        )
+    return cfg.validate(require_url=True, resolve_env=True)
+
+
 @dataclass(frozen=True)
 class PreparedExecution:
     """Validated routing; running rechecks config and checkpoint under controller ownership."""
@@ -827,6 +844,7 @@ class PreparedExecution:
     init_ema: str = 'checkpoint'
     init_strict_ambiguous: bool = False
     init_spec: object = None
+    mirror: object = None
 
     def run(self, *, on_event=None):
         exec_cfg = _execution(self.profile)
@@ -837,6 +855,7 @@ class PreparedExecution:
 
         # Revalidate files/options before dispatch: preparation is not a lock and
         # caller code may have changed the config while starting the viewer.
+        mirror_kw = {'mirror': self.mirror} if self.mirror is not None else {}
         if self.operation == 'train':
             current = prepare_train(self.config_path, self.run_dir, self.steps,
                 profile=self.profile, service_policy=self.service_policy, devices=self.devices,
@@ -847,6 +866,7 @@ class PreparedExecution:
                 init_from=self.init_from, init_checkpoint=self.init_checkpoint,
                 init_optimizers=self.init_optimizers, init_ema=self.init_ema,
                 init_strict_ambiguous=self.init_strict_ambiguous,
+                **mirror_kw,
                 **self.controls)
         else:
             current = prepare_resume(self.run_dir, self.checkpoint, self.config_path,
@@ -860,6 +880,7 @@ class PreparedExecution:
                 nodes=self.nodes, node_rank=self.node_rank, rendezvous=self.rendezvous,
                 strategy=self.strategy, sync_every=self.sync_every,
                 federated=self.federated, local_launch_options=self.local_launch_options,
+                **mirror_kw,
                 **self.controls)
         if current.operation != self.operation:
             raise FileExistsError(f'Run directory appeared after training was prepared: {self.run_dir}')
@@ -867,6 +888,8 @@ class PreparedExecution:
             raise ValueError('Prepared numerical configuration or execution identity changed')
         if self.federated is not None and current.federated != self.federated:
             raise ValueError('Prepared federated configuration changed')
+        if self.mirror is not None and current.mirror != self.mirror:
+            raise ValueError('Prepared mirror configuration changed')
         if self.operation == 'train' and not _same(current.init_spec, self.init_spec):
             raise ValueError('Prepared --init-from weight-transfer source changed')
         if self.repeat_train and not _same(config_values(current.config), config_values(self.config)):
@@ -897,6 +920,7 @@ class PreparedExecution:
                     profile=local_profile,
                     service_policy=self.service_policy,
                     allow_dependency_change=self.allow_dependency_change,
+                    **mirror_kw,
                     **self.controls,
                     **local_opts,
                 )
@@ -938,6 +962,7 @@ class PreparedExecution:
                     inner_profile=inner_profile,
                     service_policy=self.service_policy,
                     on_event=on_event,
+                    **mirror_kw,
                     **self.controls,
                 )
             return resume_federated_master(
@@ -951,6 +976,7 @@ class PreparedExecution:
                 allow_batch_size_change=self.allow_batch_size_change,
                 allow_dependency_change=self.allow_dependency_change,
                 on_event=on_event,
+                **mirror_kw,
                 **self.controls,
             )
 
@@ -979,13 +1005,13 @@ class PreparedExecution:
             if self.init_spec is not None:
                 options = dict(options, init_spec=self.init_spec)
             return run_train(config, self.run_dir, steps,
-                             on_event=on_event, **options, **self.controls)
+                             on_event=on_event, **options, **mirror_kw, **self.controls)
         return run_resume(self.run_dir, self.checkpoint, config,
                           steps=steps, require_same_config=self.repeat_train,
                           allow_device_change=self.allow_device_change,
                           allow_batch_size_change=self.allow_batch_size_change,
                           allow_dependency_change=self.allow_dependency_change,
-                          on_event=on_event, **options, **self.controls)
+                          on_event=on_event, **options, **mirror_kw, **self.controls)
 
 
 def _launch_config(config, config_path):
@@ -1032,7 +1058,7 @@ def _is_follower_launch(profile, devices, config_path, steps, run_dir):
 
 def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_policy=None,
                   devices=None, device=None, nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-                  federated=None, local_launch_options=None,
+                  federated=None, local_launch_options=None, mirror=None,
                   init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint',
                   init_strict_ambiguous=False,
                   checkpoint_every=None, max_seconds=None, stop_after_steps=None,
@@ -1042,6 +1068,7 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
     from .run_controller import _controls, resolve_preview_keep
     from .weight_transfer import resolve_init_provenance, validate_init_options
 
+    mirror_cfg = _normalize_mirror(mirror)
     opt_mode, ema_mode, strict_amb, _ = validate_init_options(
         optimizer_mode=init_optimizers,
         ema_mode=init_ema,
@@ -1060,6 +1087,8 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
         raise ValueError('Cannot combine --init-from with --federated training')
     is_fed_local = fed_cfg is not None and fed_cfg.role == 'local'
     is_fed_worker = fed_cfg is not None and fed_cfg.role == 'worker'
+    if mirror_cfg is not None and is_fed_worker:
+        raise ValueError('--mirror cannot be used with --federated worker; only the federated Master owns canonical run state')
     eff_local_opts = None
 
     if is_fed_local:
@@ -1101,7 +1130,7 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
             _init_spec=init_spec,
             profile=raw_profile, service_policy=service_policy, devices=raw_devices, device=device,
             nodes=nodes, node_rank=node_rank, rendezvous=rendezvous, strategy=strategy, sync_every=sync_every,
-            federated=federated, local_launch_options=local_launch_options,
+            federated=federated, local_launch_options=local_launch_options, mirror=mirror_cfg,
             checkpoint_every=checkpoint_every, max_seconds=max_seconds,
             stop_after_steps=stop_after_steps, preview_every=preview_every,
             preview_keep=preview_keep, preview_keep_source=preview_keep_source,
@@ -1133,7 +1162,8 @@ def prepare_train(config_path, run_dir, steps=None, *, profile=None, service_pol
                              federated=fed_cfg, local_launch_options=eff_local_opts,
                              init_from=init_from, init_checkpoint=init_checkpoint,
                              init_optimizers=opt_mode, init_ema=ema_mode,
-                             init_strict_ambiguous=strict_amb, init_spec=init_spec)
+                             init_strict_ambiguous=strict_amb, init_spec=init_spec,
+                             mirror=mirror_cfg)
 
 
 def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _repeat_train=False,
@@ -1141,12 +1171,13 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
                    allow_dependency_change=False, _init_spec=None,
                    profile=None, service_policy=None, devices=None, device=None,
                    nodes=None, node_rank=None, rendezvous=None, strategy=None, sync_every=None,
-                   federated=None, local_launch_options=None,
+                   federated=None, local_launch_options=None, mirror=None,
                    checkpoint_every=None, max_seconds=None, stop_after_steps=None,
                    preview_every=None, preview_keep=None, preview_keep_source=None,
                    preview_name=None):
     """Infer persisted numerical routing or validate an elastic cross-topology migration."""
     from .run_controller import _controls, resolve_preview_keep
+    mirror_cfg = _normalize_mirror(mirror)
     raw_profile = profile
     explicit_device_requested = bool(devices is not None or device is not None or _allow_device_change)
     single_device_requested = _requests_single_device(
@@ -1228,6 +1259,8 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
     fed_cfg = _resolve_federated_options(config, raw_profile, federated, saved_federated=saved_fed)
     is_fed_local = fed_cfg is not None and fed_cfg.role == 'local'
     is_fed_worker = fed_cfg is not None and fed_cfg.role == 'worker'
+    if mirror_cfg is not None and is_fed_worker:
+        raise ValueError('--mirror cannot be used with --federated worker; only the federated Master owns canonical run state')
     eff_local_opts = None
 
     if is_fed_local:
@@ -1340,7 +1373,7 @@ def prepare_resume(run_dir, checkpoint=None, config_path=None, *, steps=None, _r
                              device, allow_device_change, allow_batch_size_change,
                              bool(allow_dependency_change),
                              federated=fed_cfg, local_launch_options=eff_local_opts,
-                             init_spec=_init_spec)
+                             init_spec=_init_spec, mirror=mirror_cfg)
 
 
 def train(config_path, run_dir, steps=None, *, federated=None, on_event=None, **options):

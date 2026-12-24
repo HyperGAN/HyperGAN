@@ -70,7 +70,7 @@ is the comparable real batch actually used at that boundary, not regenerated or
 rescaled data, and it is skipped when the batch is not a finite RGB/grayscale
 image tensor.
 
-A run retains at most **128** published previews by default, and the history it
+A run retains at most **64** published previews by default, and the history it
 keeps still spans the run: the browser slider always scrubs from the first sample
 to the latest. When a run outgrows the bound, the older samples are *thinned*
 rather than dropped from the beginning. Every other one goes, so a run publishing

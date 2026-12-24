@@ -89,7 +89,7 @@ matches several runs is an error listing the candidates, and workspace roots,
 runs roots, `$HOME`, `/` and symbolic links are refused. `hypergan gc --all` needs a
 workspace or an explicit root (`hypergan gc --all <runs-root>`). Tags live in the
 run's `tag.json`, which the trainer never rewrites, so tagging an active run is
-allowed. The [README](https://github.com/HyperGAN/HyperGAN/blob/55a7cd59b45a1181ff63d47a6f713e858acd66f2/README.md#which-run-rm-gc-stop-and-tag-act-on) has the
+allowed. The [README](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/README.md#which-run-rm-gc-stop-and-tag-act-on) has the
 full rules.
 
 ### Headless cluster attachment and file-backed control requests
@@ -523,4 +523,4 @@ existing server-wide `no-store` policy applies.
 `app.js` is bundled from `frontend/src`; `index.html`, `style.css` and
 `view-worker.js` are served as they are. Rebuild the bundle on every edit with
 `npm run --prefix frontend watch`, described in the
-[viewer source README](https://github.com/HyperGAN/HyperGAN/blob/55a7cd59b45a1181ff63d47a6f713e858acd66f2/frontend/README.md).
+[viewer source README](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/frontend/README.md).

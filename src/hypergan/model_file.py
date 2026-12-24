@@ -51,6 +51,7 @@ Bindings name a value: ``latent``, ``batch.<field>``, ``generated``,
 from copy import deepcopy
 from pathlib import Path
 import difflib
+import math
 import re
 
 try:
@@ -65,7 +66,7 @@ FORMAT = 'hypergan-model/1'
 TOP_LEVEL = {'format', 'name', 'description', 'defaults', 'recipe', 'engine', 'data', 'dataset', 'prior', 'networks', 'losses', 'penalty', 'train',
              'sampling', 'samplers', 'metrics', 'evaluations', 'checkpoints', 'build', 'run', 'aggregation', 'federated', 'extends'}
 
-CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'export_bundle'}
+CHECKPOINT_FIELDS = {'latest_only', 'keep_last', 'keep_best', 'keep_every', 'max_gb', 'export_bundle'}
 ENGINE_FIELDS = {'name', 'factory', 'args'}
 ROLES = ('generator', 'critic', 'encoder', 'auxiliary')
 RESERVED = {'latent', 'batch', 'generated', 'candidate', 'prior', 'components', 'update', 'evaluation',
@@ -101,6 +102,7 @@ DEFAULT_CHECKPOINT_POLICY = {
     'keep_last': 3,
     'keep_best': {'metric': 'fid50k_train', 'mode': 'min', 'count': 2},
     'keep_every': 50000,
+    'max_gb': 4.0,
     'export_bundle': 'on_eval',
 }
 
@@ -120,7 +122,14 @@ def normalize_checkpoint_policy(policy=None):
     if type(latest_only) is not bool:
         raise ValueError("latest_only must be boolean")
     if latest_only:
-        return {'latest_only': True, 'keep_last': 1, 'keep_best': None, 'keep_every': 0, 'export_bundle': 'never'}
+        return {
+            'latest_only': True,
+            'keep_last': 1,
+            'keep_best': None,
+            'keep_every': 0,
+            'max_gb': None,
+            'export_bundle': 'never',
+        }
 
     defaults = DEFAULT_CHECKPOINT_POLICY
     keep_last = policy.get('keep_last', defaults['keep_last'])
@@ -130,6 +139,19 @@ def normalize_checkpoint_policy(policy=None):
     keep_every = policy.get('keep_every', defaults['keep_every'])
     if keep_every is not None and (not isinstance(keep_every, int) or isinstance(keep_every, bool) or keep_every < 0):
         raise ValueError("keep_every must be a non-negative integer or None")
+
+    raw_max_gb = policy.get('max_gb', defaults['max_gb'])
+    if raw_max_gb is None or raw_max_gb is False or (
+        isinstance(raw_max_gb, (int, float)) and not isinstance(raw_max_gb, bool) and raw_max_gb == 0
+    ):
+        max_gb = None
+    elif isinstance(raw_max_gb, (int, float)) and not isinstance(raw_max_gb, bool):
+        max_gb_f = float(raw_max_gb)
+        if not math.isfinite(max_gb_f) or max_gb_f < 0:
+            raise ValueError("max_gb must be a positive finite number, 0, false, or null")
+        max_gb = max_gb_f
+    else:
+        raise ValueError("max_gb must be a positive finite number, 0, false, or null")
 
     export_bundle = policy.get('export_bundle', defaults['export_bundle'])
     if export_bundle is not None and export_bundle not in ('on_eval', 'never', 'on_checkpoint'):
@@ -165,6 +187,7 @@ def normalize_checkpoint_policy(policy=None):
         'keep_last': keep_last,
         'keep_best': keep_best,
         'keep_every': keep_every,
+        'max_gb': max_gb,
         'export_bundle': export_bundle,
     }
 
@@ -223,6 +246,12 @@ def producer(path):
 def upstream(path, components, *, seen=None):
     """Networks a binding's value depends on (reuse follows the shared parameters)."""
     seen = set() if seen is None else seen
+    if isinstance(path, dict):
+        for sub_path in path.values():
+            upstream(sub_path, components, seen=seen)
+        return seen
+    if not isinstance(path, str):
+        return seen
     source = producer(path)
     if source is None or source in seen or source not in components:
         return seen
@@ -233,6 +262,35 @@ def upstream(path, components, *, seen=None):
     for value in spec.get('inputs', {}).values():
         upstream(value, components, seen=seen)
     return seen
+
+
+def _trainable_upstream(path, components, critics, *, _seen=None, _trainable=None):
+    """Trainable non-critic networks whose parameters affect ``path``."""
+    _seen = set() if _seen is None else _seen
+    _trainable = set() if _trainable is None else _trainable
+    if isinstance(path, dict):
+        for sub_path in path.values():
+            _trainable_upstream(sub_path, components, critics, _seen=_seen, _trainable=_trainable)
+        return _trainable
+    if not isinstance(path, str):
+        return _trainable
+    source = producer(path)
+    if source is None or source in _seen or source not in components:
+        return _trainable
+    _seen.add(source)
+    spec = components[source]
+    if 'reuse' in spec:
+        target = spec['reuse']
+        if (not spec.get('freeze_parameters', False)
+                and target in components
+                and components[target].get('trainable', True)
+                and target not in critics):
+            _trainable.add(target)
+    elif spec.get('trainable', True) and source not in critics:
+        _trainable.add(source)
+    for value in spec.get('inputs', {}).values():
+        _trainable_upstream(value, components, critics, _seen=_seen, _trainable=_trainable)
+    return _trainable
 
 
 def _table(value, location, allowed=None):
@@ -415,6 +473,8 @@ class _Lowering:
         result = {'factory': factory, 'args': args, 'inputs': self.bind_all(raw_inputs, f'{location}.inputs')}
         if 'trainable' in spec:
             result['trainable'] = spec['trainable']
+        if spec.get('role') == 'encoder':
+            result['role'] = 'encoder'
         return result
 
     def data(self, spec, location):
@@ -462,6 +522,20 @@ class _Lowering:
         result['args'] = args
         return result
 
+    def _bind_sample(self, value, location):
+        if isinstance(value, str):
+            return self.bind(value, location)
+        if isinstance(value, dict):
+            if not value:
+                raise ModelFileError(f'{location} binding table must not be empty')
+            bound = {}
+            for key, sub_path in value.items():
+                if not isinstance(key, str) or not key or '.' in key:
+                    raise ModelFileError(f'{location}: binding key {key!r} must be a non-empty string without dots')
+                bound[key] = self.bind(sub_path, f'{location}.{key}')
+            return bound
+        raise ModelFileError(f'{location} must be a binding string or a table of named bindings')
+
     def losses(self, losses, recipe):
         from .engine import has_engine_defaults
         pg_defaults = has_engine_defaults(self.raw.get('defaults'))
@@ -476,7 +550,10 @@ class _Lowering:
             _table(loss, location)
             kind = loss.get('type')
             if kind == 'adversarial':
-                _table(loss, location, {'type', 'id', 'critic', 'weight', 'critic_weight', 'generator_weight', 'penalty', 'real', 'fake', 'inputs'} | PENALTY_FIELDS)
+                _table(loss, location, {'type', 'id', 'critic', 'weight', 'critic_weight', 'generator_weight', 'penalty', 'real', 'fake', 'inputs', 'joint'} | PENALTY_FIELDS)
+                joint = loss.get('joint', False)
+                if type(joint) is not bool:
+                    raise ModelFileError(f'{location}.joint must be boolean')
                 penalty_explicit = 'penalty' in loss
                 raw_penalty = loss.get('penalty', 1.0)
                 penalty_extra = {k: deepcopy(loss[k]) for k in PENALTY_FIELDS if k in loss}
@@ -495,8 +572,17 @@ class _Lowering:
                     recipe.setdefault('gradient_penalty', {}).update(penalty_extra)
                 weights = {'weight': loss.get('weight', 1.0)}
                 weights.update({key: loss[key] for key in ('critic_weight', 'generator_weight') if key in loss})
+                real_raw, fake_raw = loss.get('real', 'batch.real'), loss.get('fake', 'generated')
+                real_bound = self._bind_sample(real_raw, f'{location}.real')
+                fake_bound = self._bind_sample(fake_raw, f'{location}.fake')
+                if isinstance(real_bound, dict) != isinstance(fake_bound, dict):
+                    raise ModelFileError(f'{location}: real and fake must both be binding strings or both be tables with matching keys')
+                if isinstance(real_bound, dict) and set(real_bound) != set(fake_bound):
+                    raise ModelFileError(
+                        f'{location}: real and fake binding tables must have identical keys '
+                        f'(got {sorted(real_bound)} vs {sorted(fake_bound)})'
+                    )
                 if loss['critic'] == self.primary and 'adversarial' not in recipe:
-                    real_raw, fake_raw = loss.get('real', 'batch.real'), loss.get('fake', 'generated')
                     adv = weights
                     if 'id' in loss:
                         if not isinstance(loss['id'], str) or _ID.fullmatch(loss['id']) is None:
@@ -506,9 +592,11 @@ class _Lowering:
                         seen_ids.add(loss['id'])
                         adv['id'] = loss['id']
                     if real_raw != 'batch.real':
-                        adv['real'] = self.bind(real_raw, f'{location}.real')
+                        adv['real'] = real_bound
                     if fake_raw != 'generated':
-                        adv['fake'] = self.bind(fake_raw, f'{location}.fake')
+                        adv['fake'] = fake_bound
+                    if joint:
+                        adv['joint'] = True
                     if 'inputs' in loss:
                         bound_inputs = self.bind_all(loss['inputs'], f'{location}.inputs')
                         non_cand = {k: v for k, v in bound_inputs.items() if v != 'candidate' and not v.startswith('candidate.')}
@@ -521,8 +609,10 @@ class _Lowering:
                     continue
                 term = {'id': loss.get('id', loss['critic']), 'component': self.names[loss['critic']],
                         **weights, 'penalty': True if (not penalty_explicit and pg_defaults) else (penalty > 0),
-                        'real': self.bind(loss.get('real', 'batch.real'), f'{location}.real'),
-                        'fake': self.bind(loss.get('fake', 'generated'), f'{location}.fake')}
+                        'real': real_bound,
+                        'fake': fake_bound}
+                if joint:
+                    term['joint'] = True
                 if (penalty_explicit or not pg_defaults) and penalty > 0:
                     term['penalty_coeff'] = penalty
                 if 'inputs' in loss:
@@ -609,8 +699,8 @@ class _Lowering:
             recipe.setdefault('run', {}).update(run_cadence)
 
     def sampling(self, spec):
-        _table(spec, 'sampling', {'count', 'seed', 'output', 'particle_ids', 'views', 'comparison'})
-        result = {key: spec[key] for key in ('count', 'seed') if key in spec}
+        _table(spec, 'sampling', {'count', 'seed', 'mode', 'output', 'particle_ids', 'views', 'comparison'})
+        result = {key: spec[key] for key in ('count', 'seed', 'mode') if key in spec}
         if 'output' in spec:
             result['generated'] = self.bind(spec['output'], 'sampling.output')
         if 'particle_ids' in spec:
@@ -653,9 +743,9 @@ class _Lowering:
         for name, metric in _table(spec.pop('custom', {}), 'metrics.custom').items():
             raw_custom.append((name, metric, f'metrics.custom.{name}'))
         for name in list(spec.keys()):
-            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps') and isinstance(spec[name], dict):
+            if name not in ('preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps', 'max_points') and isinstance(spec[name], dict):
                 raw_custom.append((name, spec.pop(name), f'metrics.{name}'))
-        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps'})
+        _table(spec, 'metrics', {'preset', 'disable', 'every_steps', 'every', 'overrides', 'cadence', 'target_fps', 'max_points'})
         custom = {}
         for name, metric, location in raw_custom:
             metric = deepcopy(_table(metric, location, {'fn', 'factory', 'args', 'inputs', 'every_steps', 'every', 'timeout', 'on_error',
@@ -811,14 +901,50 @@ class _Lowering:
             for name in seen:
                 reach[name].add(f"loss {term['id']}")
 
+        non_joint_real_reach = set()
         for term in recipe.get('adversarial_terms', []):
             fake = term['fake']
+            real = term['real']
+            if term.get('joint') is True:
+                if not _trainable_upstream(real, components, critics):
+                    raise ModelFileError(
+                        f"Adversarial loss {term['id']!r} has joint = true, which requires 'real' to depend on "
+                        f"at least one trainable non-critic network (e.g. a role = 'encoder' network)"
+                    )
+                if not _trainable_upstream(fake, components, critics):
+                    raise ModelFileError(
+                        f"Adversarial loss {term['id']!r} has joint = true, which requires 'fake' to depend on "
+                        f"at least one trainable non-critic network (e.g. the generator)"
+                    )
+                for name in upstream(real, components):
+                    reach[name].add(f"fooling {term['component']} (joint)")
+            else:
+                non_joint_real_reach.update(upstream(real, components))
             for name in upstream(fake, components):
                 reach[name].add(f"fooling {term['component']}")
         if 'adversarial' in recipe:
+            adv = recipe['adversarial']
             disc_inputs = components.get('discriminator', {}).get('inputs', {})
-            fake_path = recipe['adversarial'].get('fake', 'generated')
-            if any(p == 'candidate' or p.startswith('candidate.') or producer(p) == 'generator' for p in disc_inputs.values()):
+            fake_path = adv.get('fake', 'generated')
+            real_path = adv.get('real', 'batch.real')
+            has_cand = any(p == 'candidate' or p.startswith('candidate.') or producer(p) == 'generator' for p in disc_inputs.values())
+            if adv.get('joint') is True:
+                if not _trainable_upstream(real_path, components, critics):
+                    raise ModelFileError(
+                        f"Adversarial loss {adv.get('id', 'adversarial')!r} has joint = true, which requires 'real' "
+                        f"to depend on at least one trainable non-critic network (e.g. a role = 'encoder' network)"
+                    )
+                if not _trainable_upstream(fake_path, components, critics):
+                    raise ModelFileError(
+                        f"Adversarial loss {adv.get('id', 'adversarial')!r} has joint = true, which requires 'fake' "
+                        f"to depend on at least one trainable non-critic network (e.g. the generator)"
+                    )
+                if has_cand:
+                    for name in upstream(real_path, components):
+                        reach[name].add('fooling discriminator (joint)')
+            else:
+                non_joint_real_reach.update(upstream(real_path, components))
+            if has_cand:
                 for name in upstream(fake_path, components):
                     reach[name].add('fooling discriminator')
 
@@ -827,6 +953,16 @@ class _Lowering:
             if role == 'generator' and 'reuse' not in self.networks[orig_name] and not reach.get(lowered_name):
                 raise ModelFileError(
                     f"Network {orig_name!r} has role = 'generator' but no adversarial or objective loss trains it"
+                )
+            if (role == 'encoder'
+                    and 'reuse' not in self.networks[orig_name]
+                    and components[lowered_name].get('trainable', True)
+                    and lowered_name in non_joint_real_reach
+                    and not reach.get(lowered_name)):
+                raise ModelFileError(
+                    f"Network {orig_name!r} has role = 'encoder' and only feeds the 'real' side of a non-joint "
+                    f"adversarial loss, which is detached during generator updates; set joint = true on that "
+                    f"adversarial loss for BiGAN training (or add an objective loss)"
                 )
 
     def checkpoints(self, table):

@@ -6,6 +6,7 @@ not arbitrary allocations, hidden external state or subprocesses they create.
 """
 import copy
 from collections import OrderedDict
+from collections.abc import Mapping
 import hashlib
 import os
 from pathlib import Path
@@ -18,7 +19,15 @@ import torch.distributed as dist
 
 from .artifacts import _restore_buffers
 from .checkpoints import _portable, capture_rng, restore_rng
-from .previews import MAX_RENDER_BYTES, _inputs, _write_bounded, preview_budget, render_preview
+from .previews import (
+    MAX_RENDER_BYTES,
+    _cycle_batch_value,
+    _inputs,
+    _slice_batch_value,
+    _write_bounded,
+    preview_budget,
+    render_preview,
+)
 from .recipes import ComponentGraph, make_prior
 
 # The full 128px TransGAN has ~578 MiB of FP32 parameters alone, plus
@@ -54,16 +63,21 @@ def _snapshot_batch(trainer, batch):
     if batch is None and trainer.step == 0:
         # The CPU renderer supplies conditioning before the first training batch exists.
         return None
+    if not isinstance(batch, Mapping):
+        raise ValueError('Preview capture requires a nonempty completed real batch')
     inputs = _inputs(trainer, batch)
-    real = batch['real']
-    if not isinstance(real, torch.Tensor) or real.ndim < 1 or not len(real):
+    real = batch.get('real')
+    if isinstance(real, torch.Tensor) and (real.ndim < 1 or not len(real)):
         raise ValueError('Preview capture requires a nonempty completed real batch')
     count, _, _, _ = preview_budget(trainer, batch, inputs)
-    normalized = {name: value[torch.arange(count) % len(value)].detach().clone() for name, value in inputs.items()}
-    # Real rows supply output-shape budgeting and the comparable 'x' grid.
-    # Retain the true reference sample count for diversity diagnostics.
-    # Rendering cycles conditioning/display rows separately when necessary.
-    normalized['real'] = real[:count].detach().clone()
+    normalized = {name: _cycle_batch_value(value, count) for name, value in inputs.items()}
+    # Real rows supply output-shape budgeting and the comparable 'x' grid when
+    # batch["real"] is a tensor. Retain the true reference sample count for
+    # diversity diagnostics; rendering cycles conditioning/display rows separately.
+    if isinstance(real, torch.Tensor):
+        normalized['real'] = real[:count].detach().clone()
+    elif 'real' in inputs:
+        normalized['real'] = _slice_batch_value(real, count)
     return normalized
 
 

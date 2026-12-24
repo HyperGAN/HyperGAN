@@ -1,4 +1,5 @@
 """Small torch component registry and explicit forward bindings."""
+from collections.abc import Mapping
 import contextlib
 import importlib
 import random
@@ -110,8 +111,10 @@ def move_tensors(value, device):
         if target.type == 'cuda' and value.device.type == 'cpu' and not value.requires_grad and value.numel() >= 4096:
             return value.pin_memory().to(target, non_blocking=True)
         return value.to(target)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {key: move_tensors(item, device) for key, item in value.items()}
+    if isinstance(value, tuple) and hasattr(value, '_fields'):
+        return type(value)(*(move_tensors(item, device) for item in value))
     if isinstance(value, (tuple, list)):
         return type(value)(move_tensors(item, device) for item in value)
     return value
@@ -175,8 +178,10 @@ def construct(spec):
 def detach(value):
     if isinstance(value, torch.Tensor):
         return value.detach()
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {k: detach(v) for k, v in value.items()}
+    if isinstance(value, tuple) and hasattr(value, '_fields'):
+        return type(value)(*(detach(v) for v in value))
     if isinstance(value, (list, tuple)):
         return type(value)(detach(v) for v in value)
     return value

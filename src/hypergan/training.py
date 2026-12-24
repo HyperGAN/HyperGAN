@@ -343,7 +343,18 @@ def with_noise(value, std, generator):
     """``value + std * eps`` from ``generator``; no draw when ``std`` is zero."""
     if std == 0:
         return value
-    return value + std * torch.randn(value.shape, generator=generator, device=value.device, dtype=value.dtype)
+    if isinstance(value, torch.Tensor):
+        if not value.is_floating_point():
+            return value
+        return value + std * torch.randn(value.shape, generator=generator, device=value.device, dtype=value.dtype)
+    if isinstance(value, dict):
+        return {key: with_noise(value[key], std, generator) for key in sorted(value)}
+    if isinstance(value, tuple):
+        items = tuple(with_noise(item, std, generator) for item in value)
+        return type(value)(*items) if hasattr(value, '_fields') else items
+    if isinstance(value, list):
+        return [with_noise(item, std, generator) for item in value]
+    return value
 
 
 def schedule_learning_rates(trainer, completed_steps):
@@ -495,11 +506,13 @@ class ReferenceTrainer:
         self.program = compile_objective_program(
             self.graph, self.prior, config, self.objectives, self.gan, self.penalty, self.spread, extra_term)
         groups = [{"params": list(self.program.generator_parameters), "lr": opt["lr"]}]
-        if config.get('recipe'):
+        if config.get('recipe') or self.program.encoder_parameters:
             groups[0]['role'] = 'generator'
+        if self.program.encoder_parameters:
+            groups.append({"params": list(self.program.encoder_parameters), "lr": opt["lr"], "role": "encoder"})
         if self.program.prior_parameters:
             groups.append({"params": list(self.program.prior_parameters), "lr": opt["lr"] * opt["prior_lr_mult"], "betas": tuple(opt["prior_betas"])})
-            if config.get('recipe'):
+            if config.get('recipe') or self.program.encoder_parameters:
                 groups[-1]['role'] = 'prior'
             if self.recipe.prior_eps is not None:
                 groups[-1]['eps'] = self.recipe.prior_eps
@@ -600,10 +613,23 @@ class ReferenceTrainer:
         if formulation == 'bispf':
             from particlegan.bispf import bind_thermal_source
             bind_thermal_source(record, loss, self.spread if primary else None)
-        elif formulation in ('unified_v21', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
+        elif formulation in ('unified_v22', 'unified_v21', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic', 'unified', 'empf'):
             record_probe = None
             collect_scalar_geometries = None
-            if formulation == 'unified_v21':
+            if formulation == 'unified_v22':
+                import particlegan._unified_v22 as v22
+                bind = v22.bind_unified_v22_record
+                collect_conv_layouts = v22.collect_conv_layouts
+                collect_scalar_geometries = getattr(v22, 'collect_scalar_geometries', None)
+                record_probe = getattr(v22, 'record_unified_v22_generator_probe', None)
+                attrs = ('_unified_v22_record', '_unified_v11_record', '_unified_record', '_t1c_record', '_t2_record')
+                critic_mod = getattr(optimizer, 'critic', None)
+                v22._attach_unified_v22_critic_hook(critic_mod, record)
+                if critic_mod is not None and hasattr(optimizer, '_conv_layouts'):
+                    optimizer._conv_layouts.update(collect_conv_layouts((critic_mod,)))
+                if collect_scalar_geometries is not None and critic_mod is not None and hasattr(optimizer, '_scalar_geometries'):
+                    optimizer._scalar_geometries.update(collect_scalar_geometries((critic_mod,)))
+            elif formulation == 'unified_v21':
                 import particlegan._unified_v21 as v21
                 bind = v21.bind_unified_v21_record
                 collect_conv_layouts = v21.collect_conv_layouts
@@ -697,7 +723,7 @@ class ReferenceTrainer:
                     setattr(self.opt_g, attr, record)
                     if attr != '_t2_record':
                         setattr(self.prior, attr, record)
-            if primary and formulation in ('unified_v21', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
+            if primary and formulation in ('unified_v22', 'unified_v21', 'unified_v20', 'unified_v19', 'unified_v18', 'unified_v17', 'unified_v16', 'unified_v15', 'unified_v11', 'unified_v4', 'r4_autograd_critic'):
                 if hasattr(self.opt_g, '_conv_layouts'):
                     self.opt_g._conv_layouts.update(collect_conv_layouts(self._generator_layout_modules))
                 if collect_scalar_geometries is not None and hasattr(self.opt_g, '_scalar_geometries'):
@@ -782,15 +808,27 @@ class ReferenceTrainer:
         generator parameters.
         """
         terms = getattr(self.program, 'adversarial_terms', ()) or ()
+        has_joint = any(getattr(term, 'joint', False) for term in terms)
+
+        def _iter_probe_paths(path):
+            if isinstance(path, str):
+                yield path
+            elif isinstance(path, tuple):
+                for _, target in path:
+                    if isinstance(target, str):
+                        yield target
+
         active_fake_paths = [
-            term.generator_phase.fake.path
+            target
             for term in terms
             if getattr(term, 'generator_weight', 0.0) != 0.0
+            for target in _iter_probe_paths(term.generator_phase.fake.path)
         ]
         inactive_fake_paths = [
-            term.generator_phase.fake.path
+            target
             for term in terms
             if getattr(term, 'generator_weight', 0.0) == 0.0
+            for target in _iter_probe_paths(term.generator_phase.fake.path)
         ]
         sampling_path = self.config.get('sampling', {}).get('generated')
 
@@ -802,15 +840,28 @@ class ReferenceTrainer:
                 seen.add(path)
                 candidates.append(path)
 
-        for path in active_fake_paths:
-            add_candidate(path)
-        for path in inactive_fake_paths:
-            add_candidate(path)
-        if sampling_path and self._is_trainable_root_path(sampling_path):
-            add_candidate(sampling_path)
-        add_candidate('generated')
-        if sampling_path:
-            add_candidate(sampling_path)
+        if has_joint:
+            # Joint BiGAN fake paths may wrap [G(z), z] or dict ports; probe the
+            # direct generator output first so constant z does not dilute secant norms.
+            add_candidate('generated')
+            if sampling_path and self._is_trainable_root_path(sampling_path):
+                add_candidate(sampling_path)
+            for path in active_fake_paths:
+                add_candidate(path)
+            for path in inactive_fake_paths:
+                add_candidate(path)
+            if sampling_path:
+                add_candidate(sampling_path)
+        else:
+            for path in active_fake_paths:
+                add_candidate(path)
+            for path in inactive_fake_paths:
+                add_candidate(path)
+            if sampling_path and self._is_trainable_root_path(sampling_path):
+                add_candidate(sampling_path)
+            add_candidate('generated')
+            if sampling_path:
+                add_candidate(sampling_path)
 
         fallback = None
         for path in candidates:
@@ -843,6 +894,8 @@ class ReferenceTrainer:
             isinstance(m, (torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.dropout._DropoutNd))
             for m in probe_module.modules()
         )
+        probe_module._unified_v22_record = record
+        probe_module._unified_v22_gen_has_bn = has_bn
         probe_module._unified_v21_record = record
         probe_module._unified_v21_gen_has_bn = has_bn
         probe_module._unified_v20_record = record

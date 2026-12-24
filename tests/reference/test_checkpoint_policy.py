@@ -622,7 +622,14 @@ keep_best = 2
 
 def test_latest_only_supersedes_other_retention_rules(tmp_path):
     policy = normalize_checkpoint_policy({'latest_only': True, 'keep_every': 1, 'keep_best': 5, 'keep_last': 3})
-    assert policy == {'latest_only': True, 'keep_last': 1, 'keep_best': None, 'keep_every': 0, 'export_bundle': 'never'}
+    assert policy == {
+        'latest_only': True,
+        'keep_last': 1,
+        'keep_best': None,
+        'keep_every': 0,
+        'max_gb': None,
+        'export_bundle': 'never',
+    }
     assert normalize_checkpoint_policy(policy) == policy
     with pytest.raises(ValueError, match='latest_only'):
         normalize_checkpoint_policy({'latest_only': 'true'})

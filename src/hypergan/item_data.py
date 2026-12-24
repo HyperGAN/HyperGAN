@@ -43,7 +43,7 @@ def import_object(reference):
 
 
 def collate(items):
-    """Stack a list of items (tensors, numbers, arrays, or nested dicts/lists of them)."""
+    """Stack a list of items (tensors, numbers, arrays, strings/metadata, or nested dicts/lists)."""
     import torch
     first = items[0]
     if isinstance(first, dict):
@@ -54,6 +54,8 @@ def collate(items):
         if any(not isinstance(item, (list, tuple)) or len(item) != len(first) for item in items):
             raise ValueError('Every dataset item list must have the same length')
         return [collate([item[i] for item in items]) for i in range(len(first))]
+    if any(isinstance(item, (str, bytes)) or item is None for item in items):
+        return list(items)
     tensors = [torch.as_tensor(item) for item in items]
     if any(t.shape != tensors[0].shape for t in tensors):
         raise ValueError('Dataset items must have one shape per field to form a batch')

@@ -49,7 +49,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
         "defaults": {
             "type": "string",
             "description": "Numerical formulation preset ('particlegan', 'particlegan:<preset>', '<engine>', '<engine>:<preset>', or 'hypergan'; defaults to 'hypergan' when omitted, while starter templates write 'particlegan').",
-            "choices": ["particlegan", "particlegan:unified_v21", "particlegan:unified_v20", "particlegan:unified_v19", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
+            "choices": ["particlegan", "particlegan:unified_v22", "particlegan:unified_v21", "particlegan:unified_v20", "particlegan:unified_v19", "particlegan:unified_v18", "particlegan:unified_v17", "particlegan:unified_v16", "particlegan:axiom", "particlegan:unified_v15", "particlegan:unified_v12", "particlegan:unified_v11", "particlegan:empf", "particlegan:bispf_optimized", "particlegan:rhbi_optimized", "hypergan"],
             "default": "hypergan",
         },
         "extends": {
@@ -288,6 +288,21 @@ MODEL_SCHEMA: Dict[str, Any] = {
                         "type": "string",
                         "description": "Name of the critic network scoring real and fake samples (for type='adversarial').",
                     },
+                    "real": {
+                        "type": ["string", "object"],
+                        "description": "Real-sample binding path or named binding table (e.g. 'real_pair' or { x = 'batch.real', z = 'encoder' }) for type='adversarial'.",
+                        "default": "batch.real",
+                    },
+                    "fake": {
+                        "type": ["string", "object"],
+                        "description": "Generated-sample binding path or named binding table (e.g. 'fake_pair' or { x = 'generated', z = 'latent' }) for type='adversarial'.",
+                        "default": "generated",
+                    },
+                    "joint": {
+                        "type": "boolean",
+                        "description": "Enable bidirectional BiGAN training via ParticleGAN joint_g_loss (keeps real-branch encoder gradients live in the generator/encoder phase and assigns role='encoder' networks a separate optimizer group).",
+                        "default": False,
+                    },
                     "penalty": {
                         "type": "number",
                         "description": "Critic gradient penalty coefficient (for type='adversarial'; 0 disables).",
@@ -486,6 +501,12 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "description": "Deterministic RNG seed for preview sampling.",
                     "default": 123,
                 },
+                "mode": {
+                    "type": "string",
+                    "description": "Preview representation mode: 'auto' detects image previews automatically (including image-shaped sampling outputs or comparisons on non-image domains), 'image' forces PNG-only image previews without requiring image-shaped batch.real, and 'tensor' forces raw JSON tensor previews.",
+                    "choices": ["auto", "image", "tensor"],
+                    "default": "auto",
+                },
                 "output": {
                     "type": "string",
                     "description": "Primary generator output binding to sample.",
@@ -528,6 +549,11 @@ MODEL_SCHEMA: Dict[str, Any] = {
                     "type": "integer",
                     "description": "Step interval to retain perpetual milestone checkpoints.",
                     "default": 50000,
+                },
+                "max_gb": {
+                    "type": ["number", "boolean", "null"],
+                    "description": "Per-run checkpoint disk budget in GiB (0/false/null disables). When exceeded, evicts lowest-priority checkpoints (step 0, power-of-2 thinned milestones, abandoned tips, older keep_last, lower-ranked keep_best) while always preserving latest and active evaluations.",
+                    "default": 4.0,
                 },
                 "export_bundle": {
                     "type": "string",
@@ -790,7 +816,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "sync_optimizer_state": {
                     "type": "string",
-                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v21/unified_v20/unified_v19/unified_v18 feedback controllers strictly Master-owned.",
+                    "description": "How inner Adam/prior optimizer moments are synchronized across islands ('merge', 'moments_only', 'master', or 'local'). 'moments_only' blends Adam moments and masked prior rows while keeping ParticleGAN unified_v22/unified_v21/unified_v20/unified_v19/unified_v18 feedback controllers strictly Master-owned.",
                     "choices": list(OPT_SYNC_MODES),
                     "default": _FED_DEFAULTS.sync_optimizer_state,
                 },
@@ -1082,7 +1108,7 @@ MODEL_SCHEMA: Dict[str, Any] = {
                 },
                 "inputs": {
                     "type": "object",
-                    "description": "Bind plugin inputs to generated, reference or named EMA network outputs.",
+                    "description": "Bind plugin inputs to generated, reference, batch.<field> (tensor or typed reference fields), or named EMA network outputs.",
                 },
                 "device": {
                     "type": "string",

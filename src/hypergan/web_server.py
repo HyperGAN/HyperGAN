@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import time
@@ -106,15 +107,30 @@ def format_disk_bytes(n: int) -> str:
     return f"{n / (1024 * 1024 * 1024):.2f} GB"
 
 
-def _stat_watermark(path: Path) -> tuple[int, int, int]:
+_StatWatermark = tuple[int, int, int, int, int] | None
+
+
+def _stat_watermark(path: Path) -> _StatWatermark:
     try:
         st = path.stat()
-        return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+        if os.name == "nt":
+            change_ns = getattr(st, "st_birthtime_ns", None)
+            if change_ns is None:
+                change_ns = getattr(st, "st_ctime_ns", 0)
+        else:
+            change_ns = getattr(st, "st_ctime_ns", 0)
+        return (
+            st.st_mtime_ns,
+            st.st_size,
+            getattr(st, "st_ino", 0),
+            change_ns,
+            getattr(st, "st_dev", 0),
+        )
     except OSError:
-        return (0, 0, 0)
+        return None
 
 
-def _summary_watermark(run_dir: Path) -> tuple[tuple[int, int, int], ...]:
+def _summary_watermark(run_dir: Path) -> tuple[_StatWatermark, ...]:
     return (
         _stat_watermark(run_dir / "summary.json"),
         _stat_watermark(run_dir / "manifest.json"),
@@ -748,7 +764,7 @@ class ServiceRegistry:
         self.services = self._services
         self._summary_cache: dict[Path, tuple[tuple, dict]] = {}
         self._run_id_cache: dict[Path, tuple[tuple, str | None]] = {}
-        self._registered_dirs_cache: tuple[tuple[int, int, int], list[Path]] | None = None
+        self._registered_dirs_cache: tuple[tuple[Path, _StatWatermark], list[Path]] | None = None
         self._lock = asyncio.Lock()
 
     def is_single(self) -> bool:
@@ -789,17 +805,20 @@ class ServiceRegistry:
         if self.is_single():
             return []
         try:
-            reg_file = _reg_mod.get_registry_dir(self.root) / "registry.json"
-            wm = _stat_watermark(reg_file)
+            reg_file = _reg_mod.get_registry_file(self.root)
+            wm: tuple[Path, _StatWatermark] | None = (reg_file, _stat_watermark(reg_file))
         except (OSError, RuntimeError):
-            wm = (0, 0, 0)
+            wm = None
         cached = self._registered_dirs_cache
-        if cached is not None and cached[0] == wm:
-            return cached[1]
+        if wm is not None and cached is not None and cached[0] == wm:
+            return list(cached[1])
         from .web_autostart import registered_run_dirs
         dirs = registered_run_dirs(self.root)
-        self._registered_dirs_cache = (wm, dirs)
-        return dirs
+        if wm is not None:
+            self._registered_dirs_cache = (wm, dirs)
+        else:
+            self._registered_dirs_cache = None
+        return list(dirs)
 
     def _read_cached_summary(self, run_dir: Path) -> dict:
         run_dir = Path(run_dir).resolve()

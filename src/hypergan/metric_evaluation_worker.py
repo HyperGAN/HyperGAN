@@ -1,9 +1,11 @@
 """Numerical snapshot evaluator, imported only inside its bounded worker."""
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -17,9 +19,12 @@ from .artifacts import _restore_buffers
 from .config import resolve_inference_config
 from .data import EvaluationDataExhausted
 from .metric_plugins import _factory, check_evaluation_data, finite_json, scalar_values
-from .recipes import ComponentGraph, construct, execution_device, make_prior, move_tensors
+from .recipes import ComponentGraph, construct, detach, execution_device, make_prior, move_tensors
 
 MAX_BATCH_ELEMENTS = 16 * 1024 * 1024
+# Non-tensor metadata (strings, bytes, per-sample dicts) stays bounded per batch.
+MAX_BATCH_METADATA_BYTES = 64 * 1024 * 1024
+MAX_BATCH_DEPTH = 32
 # The protocol, and so the whole result, must fit the 64 KiB plugin budget.
 MAX_DATA_IDENTITY_BYTES = 16 * 1024
 MAX_IDENTITY_FIELD_BYTES = 1024
@@ -59,6 +64,174 @@ def _draw(data, size, generator, count, sample_count):
         raise EvaluationDataExhausted(
             f'Evaluation data ran out after {count} of {sample_count} samples; lower the '
             f'evaluation sample count or use evaluation data with at least {sample_count} items') from None
+
+
+def _inspect_batch_value(value, size, path, stats, *, inside_sample=False, depth=0):
+    """Validate batch alignment and accumulate tensor-element / metadata budgets."""
+    if depth > MAX_BATCH_DEPTH:
+        raise ValueError(f'Evaluation batch field {path!r} exceeds maximum nesting depth ({MAX_BATCH_DEPTH})')
+    if isinstance(value, torch.Tensor):
+        if not inside_sample and (value.ndim < 1 or len(value) != size):
+            raise ValueError(
+                f'Evaluation batch field {path!r} tensor must have batch length {size}, '
+                f'got shape {tuple(value.shape)}'
+            )
+        stats['elements'] += value.numel()
+        return
+    if isinstance(value, np.ndarray):
+        if not inside_sample and (value.ndim < 1 or len(value) != size):
+            raise ValueError(
+                f'Evaluation batch field {path!r} array must have batch length {size}, '
+                f'got shape {value.shape}'
+            )
+        stats['elements'] += int(value.size)
+        return
+    if isinstance(value, Mapping):
+        if inside_sample:
+            stats['items'] += 1
+            for subkey, subval in value.items():
+                if isinstance(subkey, str):
+                    stats['bytes'] += len(subkey.encode('utf-8'))
+                _inspect_batch_value(subval, size, f'{path}.{subkey}', stats, inside_sample=True, depth=depth + 1)
+        else:
+            if not value:
+                raise ValueError(f'Evaluation batch field {path!r} mapping must be non-empty')
+            for subkey, subval in value.items():
+                _inspect_batch_value(subval, size, f'{path}.{subkey}', stats, inside_sample=False, depth=depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        if inside_sample:
+            stats['items'] += 1
+            for idx, item in enumerate(value):
+                _inspect_batch_value(item, size, f'{path}.{idx}', stats, inside_sample=True, depth=depth + 1)
+            return
+        # Outside a sample, a list/tuple is either a collated struct-of-arrays
+        # (every child is itself a batched field of length ``size``) or a
+        # per-sample sequence of length ``size`` (strings, ints, metadata dicts,
+        # ragged per-sample tensors, etc.).
+        if value and all(isinstance(item, (torch.Tensor, np.ndarray, Mapping, list, tuple)) for item in value):
+            probe = {'elements': 0, 'items': 0, 'bytes': 0}
+            try:
+                for idx, item in enumerate(value):
+                    _inspect_batch_value(item, size, f'{path}.{idx}', probe, inside_sample=False, depth=depth + 1)
+            except ValueError:
+                pass
+            else:
+                stats['elements'] += probe['elements']
+                stats['items'] += probe['items']
+                stats['bytes'] += probe['bytes']
+                return
+        if len(value) != size:
+            raise ValueError(
+                f'Evaluation batch field {path!r} sequence must have batch length {size}, '
+                f'got length {len(value)}'
+            )
+        for idx, item in enumerate(value):
+            _inspect_batch_value(item, size, f'{path}.{idx}', stats, inside_sample=True, depth=depth + 1)
+        return
+    if not inside_sample:
+        raise ValueError(
+            f'Evaluation batch field {path!r} must be a batched tensor, array, mapping, or sequence '
+            f'of length {size}, got {type(value).__name__}'
+        )
+    stats['items'] += 1
+    if isinstance(value, str):
+        stats['bytes'] += len(value.encode('utf-8'))
+    elif isinstance(value, (bytes, bytearray)):
+        stats['bytes'] += len(value)
+
+
+def _validate_batch(batch, size, *, needs_real):
+    if not isinstance(batch, dict):
+        raise ValueError('Evaluation data must return a batched real tensor' if needs_real
+                         else 'Evaluation data must return a batch dictionary')
+    if 'real' in batch:
+        real = batch['real']
+        if not isinstance(real, torch.Tensor) or real.ndim < 1 or len(real) != size:
+            raise ValueError('Evaluation data must return a batched real tensor')
+    elif needs_real:
+        raise ValueError('Evaluation data must return a batched real tensor')
+    elif not batch:
+        raise ValueError('Evaluation data must return a non-empty batch dictionary')
+    stats = {'elements': 0, 'items': 0, 'bytes': 0}
+    for key, value in batch.items():
+        _inspect_batch_value(value, size, f'batch.{key}', stats, inside_sample=False)
+    if stats['elements'] > MAX_BATCH_ELEMENTS or stats['items'] > MAX_BATCH_ELEMENTS:
+        raise ValueError('Evaluation input batch exceeds element budget')
+    if stats['bytes'] > MAX_BATCH_METADATA_BYTES:
+        raise ValueError('Evaluation input batch exceeds metadata byte budget')
+
+
+def _resolve_batch_binding(batch, path, size, *, input_name):
+    parts = path.split('.')
+    if parts[0] != 'batch' or len(parts) < 2 or any(not part or any(ch.isspace() for ch in part) for part in parts):
+        raise ValueError(
+            f'Evaluation input {input_name!r} has malformed batch binding {path!r}; '
+            'expected "batch.<field>" with non-empty dot-separated path segments'
+        )
+    cur = batch
+    traversed = 'batch'
+    for part in parts[1:]:
+        if isinstance(cur, Mapping):
+            if part not in cur:
+                available = sorted(str(k) for k in cur.keys())
+                if traversed == 'batch':
+                    raise ValueError(
+                        f'Evaluation input {input_name!r} bound to {path!r} not found in evaluation batch '
+                        f'(missing key {part!r}; available batch keys: {available})'
+                    )
+                raise ValueError(
+                    f'Evaluation input {input_name!r} bound to {path!r} failed at segment {part!r} '
+                    f'of {traversed!r} (available keys: {available})'
+                )
+            cur = cur[part]
+        elif isinstance(cur, (list, tuple)):
+            if isinstance(cur, tuple) and hasattr(cur, '_fields') and part in cur._fields:
+                cur = getattr(cur, part)
+            else:
+                try:
+                    idx = int(part)
+                except ValueError:
+                    raise ValueError(
+                        f'Evaluation input {input_name!r} bound to {path!r} cannot index '
+                        f'{type(cur).__name__} {traversed!r} with non-integer segment {part!r}'
+                    ) from None
+                if not -len(cur) <= idx < len(cur):
+                    raise ValueError(
+                        f'Evaluation input {input_name!r} bound to {path!r} index {idx} out of range '
+                        f'for {traversed!r} (length {len(cur)})'
+                    )
+                cur = cur[idx]
+        else:
+            raise ValueError(
+                f'Evaluation input {input_name!r} bound to {path!r} cannot traverse into '
+                f'{type(cur).__name__} at segment {part!r} of {traversed!r}'
+            )
+        traversed = f'{traversed}.{part}'
+    _inspect_batch_value(cur, size, path, {'elements': 0, 'items': 0, 'bytes': 0}, inside_sample=False)
+    return cur
+
+
+def _is_finite_value(value, *, depth=0):
+    if depth > MAX_BATCH_DEPTH:
+        return False
+    if isinstance(value, torch.Tensor):
+        if value.is_floating_point() or value.is_complex():
+            return bool(torch.isfinite(value).all())
+        return True
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.floating) or np.issubdtype(value.dtype, np.complexfloating):
+            return bool(np.isfinite(value).all())
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(math.isfinite(float(value)))
+    if isinstance(value, (complex, np.complexfloating)):
+        return bool(math.isfinite(float(value.real)) and math.isfinite(float(value.imag)))
+    if isinstance(value, Mapping):
+        return all(_is_finite_value(v, depth=depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_is_finite_value(v, depth=depth + 1) for v in value)
+    return True
 
 
 def _sources(objects):
@@ -230,6 +403,14 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity, progr
     observed_backend = None
     runtime = {'torch': torch.__version__, 'numpy': np.__version__, 'device': str(device),
                'backend': backend_info(), 'configured_training_backend': config['training']['backend']}
+    needs_real = (
+        any(path == 'batch.real' or path.startswith('batch.real.') for path in bindings.values())
+        or any(
+            path == 'batch' or path == 'batch.real' or path.startswith('batch.real.')
+            for comp_spec in saved['components'].values()
+            for path in comp_spec.get('inputs', {}).values()
+        )
+    )
     def batches():
         nonlocal count, observed_backend
         progress.mark_eval_start()
@@ -237,13 +418,8 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity, progr
         while count < evaluation['sample_count']:
             size = min(evaluation['batch_size'], evaluation['sample_count'] - count)
             batch = _draw(data, size, data_rng, count, evaluation['sample_count'])
-            if not isinstance(batch, dict) or not isinstance(batch.get('real'), torch.Tensor) or len(batch['real']) != size:
-                raise ValueError('Evaluation data must return a batched real tensor')
-            if any(not isinstance(value, torch.Tensor) or value.ndim < 1 or len(value) != size for value in batch.values()):
-                raise ValueError('Evaluation data must return only batched tensors')
-            if sum(value.numel() for value in batch.values()) > MAX_BATCH_ELEMENTS:
-                raise ValueError('Evaluation input batch exceeds element budget')
-            batch = move_tensors(batch, device)
+            _validate_batch(batch, size, needs_real=needs_real)
+            batch = move_tensors(detach(batch), device)
             z, _ = prior.sample(size, generator=prior_rng)
             effective_backend = backend_info()
             if observed_backend is not None and observed_backend != effective_backend:
@@ -251,15 +427,23 @@ def evaluate_snapshot(spec, expected, snapshot, snapshot_sha256, identity, progr
             observed_backend = effective_backend
             runtime['backend'] = effective_backend
             graph_context = graph.generate(z, batch, prior=prior)
-            tensors = {path: graph.resolve(path, graph_context) for path in dict.fromkeys(bindings.values())}
-            generated = [tensor for path, tensor in tensors.items() if path != 'batch.real']
+            resolved = {}
+            for name, path in bindings.items():
+                if path in resolved:
+                    continue
+                if path == 'batch' or path.startswith('batch.'):
+                    resolved[path] = _resolve_batch_binding(batch, path, size, input_name=name)
+                else:
+                    resolved[path] = detach(graph.resolve(path, graph_context))
+            generated = [value for path, value in resolved.items() if not (path == 'batch' or path.startswith('batch.'))]
             if (any(not isinstance(t, torch.Tensor) or t.ndim < 1 or len(t) != size for t in generated)
                     or sum(t.numel() for t in generated) > MAX_BATCH_ELEMENTS
-                    or any(not torch.isfinite(t).all() for t in generated)
-                    or not torch.isfinite(batch['real']).all()):
+                    or any(not _is_finite_value(t) for t in generated)
+                    or ('real' in batch and not _is_finite_value(batch['real']))
+                    or any(not _is_finite_value(resolved[path]) for path in resolved if path.startswith('batch.'))):
                 raise ValueError('Evaluation generated/reference tensors must be finite and bounded')
             count += size
-            yield {name: tensors[path] for name, path in bindings.items()}
+            yield {name: resolved[path] for name, path in bindings.items()}
             progress.write('evaluating', count, force=(count >= evaluation['sample_count']))
         progress.write('finalizing', count, force=True)
     protocol = {'schema_version': 1, 'metric_factory': spec['factory'], 'factory_sources': description['factory_sources'],

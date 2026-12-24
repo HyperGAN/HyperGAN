@@ -33,6 +33,7 @@ VALID_EMA_MODES = ("checkpoint", "live")
 DEFAULT_MIN_SIMILARITY = 0.45
 
 _UNIFIED_RECORD_PACKET_KEYS = (
+    "unified_v22",
     "unified_v21",
     "unified_v20",
     "unified_v19",
@@ -1157,24 +1158,87 @@ def _saved_optimizer_group_names(
     critic_comp_set = set(critic_comp_names)
 
     if role_name == "generator":
-        # Group 0: generator + non-critic trainable auxiliaries in ComponentGraph.models order
-        gen_names = [
-            f"graph.{k}"
-            for k, req in trainable_graph.items()
-            if req and k.startswith("models.") and k.split(".", 2)[1] not in critic_comp_set
-        ]
-        groups_expected_names: list[list[str]] = [gen_names]
-        if len(saved_groups) > 1:
+        has_encoder_group = any(
+            isinstance(g, dict) and g.get("role") == "encoder" for g in saved_groups
+        )
+        if has_encoder_group:
+            source_cfg = source.get("source_config") if isinstance(source.get("source_config"), dict) else {}
+            comps_cfg = source_cfg.get("components") if isinstance(source_cfg.get("components"), dict) else {}
+            encoder_comp_set = {
+                comp_name
+                for comp_name, spec in comps_cfg.items()
+                if isinstance(spec, dict)
+                and spec.get("role") == "encoder"
+                and comp_name not in critic_comp_set
+            }
+            if not encoder_comp_set:
+                encoder_comp_set = {
+                    k.split(".", 2)[1]
+                    for k, req in trainable_graph.items()
+                    if req
+                    and k.startswith("models.")
+                    and len(k.split(".", 2)) >= 3
+                    and k.split(".", 2)[1] not in critic_comp_set
+                    and (
+                        k.split(".", 2)[1] == "encoder"
+                        or k.split(".", 2)[1].startswith("encoder_")
+                        or k.split(".", 2)[1].endswith("_encoder")
+                    )
+                }
+            gen_names = [
+                f"graph.{k}"
+                for k, req in trainable_graph.items()
+                if req
+                and k.startswith("models.")
+                and k.split(".", 2)[1] not in critic_comp_set
+                and k.split(".", 2)[1] not in encoder_comp_set
+            ]
+            enc_names = [
+                f"graph.{k}"
+                for k, req in trainable_graph.items()
+                if req
+                and k.startswith("models.")
+                and k.split(".", 2)[1] in encoder_comp_set
+            ]
             trainable_prior = source.get("trainable_prior")
             if isinstance(trainable_prior, dict):
                 prior_names = [f"prior.{k}" for k, req in trainable_prior.items() if req]
             elif isinstance(source.get("prior"), dict):
                 prior_names = [f"prior.{k}" for k in source["prior"]]
             else:
+                prior_names = None
+            groups_expected_names: list[list[str]] = []
+            for grp in saved_groups:
+                g_role = grp.get("role") if isinstance(grp, dict) else None
+                if g_role == "generator":
+                    groups_expected_names.append(gen_names)
+                elif g_role == "encoder":
+                    groups_expected_names.append(enc_names)
+                elif g_role == "prior":
+                    if prior_names is None:
+                        return None
+                    groups_expected_names.append(prior_names)
+                else:
+                    return None
+        else:
+            # Group 0: generator + non-critic trainable auxiliaries in ComponentGraph.models order
+            gen_names = [
+                f"graph.{k}"
+                for k, req in trainable_graph.items()
+                if req and k.startswith("models.") and k.split(".", 2)[1] not in critic_comp_set
+            ]
+            groups_expected_names = [gen_names]
+            if len(saved_groups) > 1:
+                trainable_prior = source.get("trainable_prior")
+                if isinstance(trainable_prior, dict):
+                    prior_names = [f"prior.{k}" for k, req in trainable_prior.items() if req]
+                elif isinstance(source.get("prior"), dict):
+                    prior_names = [f"prior.{k}" for k in source["prior"]]
+                else:
+                    return None
+                groups_expected_names.append(prior_names)
+            if len(groups_expected_names) != len(saved_groups):
                 return None
-            groups_expected_names.append(prior_names)
-        if len(groups_expected_names) != len(saved_groups):
-            return None
     else:
         source_cfg = source.get("source_config") if isinstance(source.get("source_config"), dict) else {}
         is_legacy_shared_critic = (
@@ -1601,7 +1665,10 @@ def _transfer_optimizers(
                 opt_g = getattr(trainer, "opt_g", None)
                 if live_record is not None and opt_g is not None and hasattr(opt_g, "_g_peak_ref"):
                     rec_mod = getattr(type(live_record), "__module__", "")
-                    if hasattr(live_record, "_v21_g_peak_ref") or rec_mod.startswith("particlegan._unified_v21"):
+                    if hasattr(live_record, "_v22_g_peak_ref") or rec_mod.startswith("particlegan._unified_v22"):
+                        live_record._v22_g_peak_ref = float(opt_g._g_peak_ref)
+                        live_record._v22_g_peak_ref_t = None
+                    elif hasattr(live_record, "_v21_g_peak_ref") or rec_mod.startswith("particlegan._unified_v21"):
                         live_record._v21_g_peak_ref = float(opt_g._g_peak_ref)
                         live_record._v21_g_peak_ref_t = None
                     elif hasattr(live_record, "_v20_g_peak_ref") or rec_mod.startswith("particlegan._unified_v20"):

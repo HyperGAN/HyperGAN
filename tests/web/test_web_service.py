@@ -832,7 +832,7 @@ def test_default_retention_publishes_a_whole_run_history_to_the_viewer(tmp_path)
         publish_preview_payload(tmp_path, payload, identity, step)
     index = json.loads((tmp_path / 'previews/index.json').read_text())
     # Sixty publications sit inside the default bound, so nothing is thinned yet.
-    assert index['keep'] == DEFAULT_KEEP == 128 and index['retention'] == 'thinned'
+    assert index['keep'] == DEFAULT_KEEP == 64 and index['retention'] == 'thinned'
     assert len(index['previews']) == 60
     assert (index['previews'][0]['step'], index['previews'][-1]['step']) == (500, 30000)
     generations = [entry for entry in (tmp_path / 'previews').iterdir() if entry.is_dir()]

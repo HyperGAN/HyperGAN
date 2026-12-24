@@ -293,7 +293,7 @@ raise SystemExit(main(["sample", {str(tmp_path / 'viewed')!r}, "--count", "3", "
 def test_named_samples_publish_real_grid_and_bounded_retention(tmp_path):
     """Samples carry a short stable name; the real batch publishes beside them."""
     from hypergan.previews import DEFAULT_KEEP, KEEP_ALL, drain_pruning, sample_name
-    assert DEFAULT_KEEP == 128 and KEEP_ALL == 0
+    assert DEFAULT_KEEP == 64 and KEEP_ALL == 0
     trainer = ReferenceTrainer(recipe())
     _, batch = trainer.update()
     identity = {'run_id': 'run', 'attempt_id': '0001-' + 'a' * 32, 'sample_sequence': 1, 'name': 'g'}
@@ -396,7 +396,7 @@ def test_retention_thins_the_history_instead_of_dropping_its_beginning(tmp_path)
     record, index, errors = publish(bounded, 25, keep=0)
     assert not errors and index['retention'] == 'all'
     assert [item['identity']['sample_sequence'] for item in index['previews']] == [*sequences, 25]
-    assert DEFAULT_KEEP == 128
+    assert DEFAULT_KEEP == 64
 
 
 def test_thinning_halves_spacing_and_holds_any_bound(tmp_path):

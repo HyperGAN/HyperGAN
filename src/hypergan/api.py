@@ -794,18 +794,28 @@ def explain(model):
         for name in seen:
             reach[name].append(f'loss {label}')
     terms = []
+    has_joint = False
     if 'adversarial' in recipe:
+        adv = recipe['adversarial']
         disc_inputs = components.get('discriminator', {}).get('inputs', {})
-        fake_path = recipe['adversarial'].get('fake', 'generated')
+        fake_path = adv.get('fake', 'generated')
+        real_path = adv.get('real', 'batch.real')
+        is_joint = bool(adv.get('joint'))
+        has_joint = has_joint or is_joint
         if any(p == 'candidate' or p.startswith('candidate.') or producer(p) == 'generator' for p in disc_inputs.values()):
-            terms.append(('discriminator', fake_path))
+            terms.append(('discriminator', fake_path, real_path if is_joint else None))
     for t in recipe.get('adversarial_terms', ()):
-        terms.append((t['component'], t['fake']))
-    for critic_name, fake in terms:
+        is_joint = bool(t.get('joint'))
+        has_joint = has_joint or is_joint
+        terms.append((t['component'], t['fake'], t['real'] if is_joint else None))
+    for critic_name, fake, joint_real in terms:
         orig_critic = inv_name_map.get(critic_name, critic_name)
         critic_label = f'{critic_name} ({orig_critic})' if orig_critic != critic_name else critic_name
         for name in upstream(fake, components):
             reach[name].append(f'fooling {critic_label}')
+        if joint_real is not None:
+            for name in upstream(joint_real, components):
+                reach[name].append(f'fooling {critic_label} (joint)')
 
     lines = []
     networks = model.spec.get('networks') if is_model_file(model.spec) else None
@@ -822,6 +832,8 @@ def explain(model):
                 group = f'parameters of {reuse_target}'
             elif net_spec.get('trainable') is False or spec.get('trainable') is False or net_spec.get('freeze_parameters') or spec.get('freeze_parameters'):
                 group = 'none (frozen)'
+            elif has_joint and role == 'encoder':
+                group = f'encoder optimizer group, lr = {g_lr_str}'
             else:
                 group = f'generator-side Adam, lr = {g_lr_str}'
             lines.append(f'{orig_name} [{role}] {factory}')
@@ -841,6 +853,8 @@ def explain(model):
             role = inferred[name]
             if role == 'critic':
                 group = f'{critic_group}, lr = {d_lr_str}'
+            elif has_joint and role == 'encoder' and spec.get('trainable', True) and 'reuse' not in spec:
+                group = f'encoder optimizer group, lr = {g_lr_str}'
             else:
                 group = f'generator-side Adam, lr = {g_lr_str}'
             lines.append(f'{orig_name} [{role}] {factory}')
@@ -943,13 +957,17 @@ def sampler(fn, *, inputs=None, count=None, seed=None, **args):
     return entry
 
 
-def adversarial(critic, *, weight=1.0, critic_weight=None, generator_weight=None, penalty=1.0, real=None, fake=None, inputs=None, id=None):
+def adversarial(critic, *, weight=1.0, critic_weight=None, generator_weight=None, penalty=1.0, real=None, fake=None, inputs=None, id=None, joint=False):
     """Define an adversarial loss term binding a critic network to real and generated inputs."""
+    if type(joint) is not bool:
+        raise ValueError('adversarial.joint must be boolean')
     loss = {'type': 'adversarial', 'critic': critic, 'weight': weight, 'penalty': penalty}
     for key, value in (('critic_weight', critic_weight), ('generator_weight', generator_weight),
                        ('real', real), ('fake', fake), ('inputs', inputs), ('id', id)):
         if value is not None:
             loss[key] = value
+    if joint:
+        loss['joint'] = True
     return loss
 
 
@@ -1844,15 +1862,22 @@ def interpolate(v0, v1, steps=10, *, mode="slerp", t=None):
     return _interpolate(v0, v1, steps=steps, mode=mode, t=t)
 
 
-def prune_checkpoints(run=None, policy=None, dry_run=False):
-    """Prune obsolete checkpoints in run under the retention policy.
+def prune_checkpoints(run=None, policy=None, dry_run=False, *, all_runs=False, max_gb=None):
+    """Prune obsolete checkpoints in run (or across all idle workspace runs when ``all_runs=True``).
 
-    It deletes files, so ``run`` is resolved strictly, like ``rm`` and ``gc``:
+    For a single run, ``run`` is resolved strictly, like ``rm`` and ``gc``:
     an exact run ID, short ID, slug, tag, run directory name, or run path.
+    Pass ``max_gb`` (positive float GiB, or ``0``/``False`` to disable) to override
+    the run's configured ``[checkpoints].max_gb`` budget for this prune pass.
     """
-    from .checkpoints import prune_checkpoints as _prune
+    from .checkpoints import _UNSET, prune_checkpoints as _prune, prune_checkpoints_all as _prune_all
+    max_gb_arg = _UNSET if max_gb is None else max_gb
+    if all_runs:
+        root = run.path if isinstance(run, Run) else run
+        return _prune_all(root=root, policy=policy, dry_run=dry_run, max_gb=max_gb_arg)
     from .registry import resolve_destructive_target
-    return _prune(resolve_destructive_target(run), policy=policy, dry_run=dry_run)
+    target = run.path if isinstance(run, Run) else run
+    return _prune(resolve_destructive_target(target), policy=policy, dry_run=dry_run, max_gb=max_gb_arg)
 
 
 def resolve_checkpoint(run=None, target="latest"):
@@ -2121,27 +2146,27 @@ def runs_compare(runs, metric="loss/g_total", at_steps=None):
     return _compare_runs(runs, metric=metric, at_steps=at_steps)
 
 
-def gc(run=None, dry_run=False, stride=10, *, all_runs=False):
+def gc(run=None, dry_run=False, stride=None, *, all_runs=False, max_events=None):
     """Clean rebuildable views and compact events on a finished run (or all runs if all_runs=True)."""
     if all_runs:
-        return gc_all(root=run, dry_run=dry_run, stride=stride)
+        return gc_all(root=run, dry_run=dry_run, stride=stride, max_events=max_events)
     from .inspection import gc_run as _gc_run
-    return _gc_run(run.path if isinstance(run, Run) else run, dry_run=dry_run, stride=stride)
+    return _gc_run(run.path if isinstance(run, Run) else run, dry_run=dry_run, stride=stride, max_events=max_events)
 
 
 prune = gc
 
 
-def gc_all(root=None, dry_run=False, stride=10):
+def gc_all(root=None, dry_run=False, stride=None, *, max_events=None):
     """Clean all finished runs under root."""
     from .inspection import gc_all as _gc_all
-    return _gc_all(root, dry_run=dry_run, stride=stride)
+    return _gc_all(root, dry_run=dry_run, stride=stride, max_events=max_events)
 
 
-def compact_events(run, stride=10):
-    """Compact redundant train events in events.jsonl, returning reclaimed bytes."""
+def compact_events(run, stride=None, *, max_events=None):
+    """Compact redundant train and orphaned preview events in events.jsonl, returning reclaimed bytes."""
     from .inspection import compact_events as _compact
-    return _compact(run.path if isinstance(run, Run) else run, stride=stride)
+    return _compact(run.path if isinstance(run, Run) else run, stride=stride, max_events=max_events)
 
 
 # --------------------------------------------------------------------------- viewables
@@ -2231,6 +2256,8 @@ def lift(raw, *, base=None):
     def _lift_binding(b):
         if isinstance(b, str) and b.startswith('components.'):
             return b[len('components.'):]
+        if isinstance(b, dict):
+            return {k: _lift_binding(v) for k, v in b.items()}
         return b
 
     for name, spec in components.items():
@@ -2267,6 +2294,8 @@ def lift(raw, *, base=None):
         for key in ('critic_weight', 'generator_weight', 'id', 'real', 'fake'):
             if key in term:
                 entry[key] = _lift_binding(term[key]) if key in ('real', 'fake') else term[key]
+        if term.get('joint') is True:
+            entry['joint'] = True
         if 'inputs' in term and isinstance(term['inputs'], dict):
             entry['inputs'] = {ik: _lift_binding(iv) for ik, iv in term['inputs'].items()}
         losses.append(entry)
@@ -2282,6 +2311,8 @@ def lift(raw, *, base=None):
         for k in ('real', 'fake', 'id', 'critic_weight', 'generator_weight'):
             if k in term:
                 entry[k] = _lift_binding(term[k]) if k in ('real', 'fake') else term[k]
+        if term.get('joint') is True:
+            entry['joint'] = True
         if 'inputs' in term and isinstance(term['inputs'], dict):
             entry['inputs'] = {ik: _lift_binding(iv) for ik, iv in term['inputs'].items()}
         if term.get('penalty') is False:

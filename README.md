@@ -7,7 +7,7 @@
 
 **Train generative models. Follow their progress. Export the result.**
 
-[![PyPI v2.8.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
+[![PyPI v2.9.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
 [![Python 3.11–3.14](https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776ab)](https://pypi.org/project/hypergan/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a)](https://github.com/HyperGAN/HyperGAN/blob/master/LICENSE)
 [![CI](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml/badge.svg)](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-HyperGAN 2.8.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v21`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 131 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
+HyperGAN 2.9.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v22`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 131 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
 
 ![HyperGAN logo colorization: grayscale HG to a 4×4 colorized grid](https://raw.githubusercontent.com/HyperGAN/HyperGAN/master/docs/assets/hypergan-colorizer-banner.png)
 
@@ -48,7 +48,7 @@ Use Python 3.12+ for the tested training runtime. Lightweight package checks cov
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan[all]==2.8.0"
+python -m pip install "hypergan[all]==2.9.0"
 hypergan --help
 python -m hypergan --version
 ```
@@ -57,7 +57,7 @@ python -m hypergan --version
 
 ```sh
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
-python -m pip install "hypergan[all]==2.8.0"
+python -m pip install "hypergan[all]==2.9.0"
 ```
 
 ### From a Source Checkout
@@ -210,11 +210,12 @@ hypergan queue stop --all
 ### Garbage Collection & Run Removal
 
 ```sh
-# Reclaim disk space by pruning rebuildable views and compacting routine train events
+# Reclaim disk space by pruning rebuildable views and smart-thinning routine train events
 hypergan gc baseline-dcgan32 --dry-run
 hypergan gc baseline-dcgan32
 hypergan gc --all            # every finished run in this workspace's runs root
 hypergan checkpoints prune baseline-dcgan32 --dry-run
+hypergan checkpoints prune --all --max-gb 2.0 --dry-run
 
 # Delete a run directory and unregister it from the global registry (-f stops if active)
 hypergan rm exp-lr2e4

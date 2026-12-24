@@ -40,7 +40,7 @@ WEB_ASSET_FILES = (
     "logo.png",
 )
 
-# Verified landing-page showcase snippets (valid HyperGAN 2.8.0 usage).
+# Verified landing-page showcase snippets (valid HyperGAN 2.9.0 usage).
 LANDING_SNIPPETS: dict[str, dict[str, str]] = {
     "cli": {
         "label": "CLI Workflow",
@@ -726,7 +726,7 @@ def build_site(
 
     data = introspect.collect_site_data(repo_root)
     meta = dict(data.get("meta") or {})
-    meta.setdefault("version", "2.8.0")
+    meta.setdefault("version", "2.9.0")
     meta.setdefault("commit", "master")
     meta.setdefault("site_url", "https://hypergan.github.io/HyperGAN/")
     meta.setdefault("repo_url", "https://github.com/HyperGAN/HyperGAN")
@@ -865,7 +865,7 @@ def build_site(
         page_title=f"HyperGAN v{meta['version']} — Train generative models. Follow their progress. Build for anywhere.",
         page_description=(
             "HyperGAN trains generative models from declarative hypergan-model/1 TOML files "
-            "using HNDL networks, ParticleGAN (unified_v21), a real-time Web Observatory, and verified edge-compute builds."
+            "using HNDL networks, ParticleGAN (unified_v22), a real-time Web Observatory, and verified edge-compute builds."
         ),
         active_nav="home",
         extra={

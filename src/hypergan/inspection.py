@@ -1317,8 +1317,94 @@ def _maintenance_lock(run_dir: Path, action: str):
         yield
 
 
-def _compact_events_locked(run_dir: Path, stride: int, *, dry_run: bool = False) -> int:
-    """Compact events.jsonl (caller holds the run lock), or with dry_run only measure the saving."""
+DEFAULT_GC_MAX_EVENTS = 2000
+DEFAULT_GC_DENSE_TAIL = 64
+
+
+def _thin_event_indices(
+    count: int,
+    max_events: int,
+    *,
+    dense_tail: int = DEFAULT_GC_DENSE_TAIL,
+) -> set[int]:
+    """Select up to ``max_events`` indices from ``range(count)`` via power-of-2 thinning.
+
+    Mirrors ``previews.thin()``: always keeps index 0 (start of run) and a dense
+    recent tail window, doubling the spacing across older events until the total
+    fits within ``max_events``.
+    """
+    if count <= 0:
+        return set()
+    if count <= max_events:
+        return set(range(count))
+    if max_events <= 1:
+        return {count - 1}
+    window = max(1, min(dense_tail, max_events - 1))
+    dense_start = max(0, count - window)
+    spacing = 1
+
+    def retained(step_spacing: int) -> set[int]:
+        return {i for i in range(count) if i >= dense_start or i % step_spacing == 0}
+
+    kept = retained(spacing)
+    while len(kept) > max_events and spacing < count:
+        spacing *= 2
+        kept = retained(spacing)
+    return kept
+
+
+def _retained_preview_sequences(run_dir: Path) -> Optional[set[int]]:
+    """Return sample_sequence IDs retained in previews/index.json, or None if unavailable."""
+    index_path = run_dir / "previews" / "index.json"
+    if index_path.is_symlink() or not index_path.is_file():
+        return None
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("previews"), list):
+        return None
+    seqs: set[int] = set()
+    for item in data["previews"]:
+        if not isinstance(item, dict):
+            continue
+        identity = item.get("identity")
+        seq = identity.get("sample_sequence") if isinstance(identity, dict) else None
+        if type(seq) is int:
+            seqs.add(seq)
+    return seqs
+
+
+def _validate_gc_compaction_args(stride: Optional[int], max_events: Optional[int]) -> tuple[Optional[int], Optional[int]]:
+    if stride is not None and max_events is not None:
+        raise ValueError("Specify either stride or max_events, not both")
+    if stride is not None:
+        if not isinstance(stride, int) or isinstance(stride, bool) or stride < 1:
+            raise ValueError("stride must be a positive integer")
+        return stride, None
+    budget = DEFAULT_GC_MAX_EVENTS if max_events is None else max_events
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+        raise ValueError("max_events must be a positive integer")
+    return None, budget
+
+
+def _compact_events_locked(
+    run_dir: Path,
+    stride: Optional[int] = None,
+    *,
+    max_events: Optional[int] = None,
+    dry_run: bool = False,
+) -> int:
+    """Compact events.jsonl (caller holds the run lock), or with dry_run only measure the saving.
+
+    With an explicit ``stride``, keeps routine ``train`` events matching ``step % stride == 0``
+    plus pinned boundaries. With ``stride=None`` (default), applies power-of-2 smart thinning
+    up to ``max_events`` (default ``DEFAULT_GC_MAX_EVENTS`` = 2000), keeping start, dense recent
+    tail, and all pinned checkpoint/evaluation/attempt boundaries. In both modes, orphaned
+    ``preview`` and preview-sourced ``metric`` events whose generations were already pruned from
+    ``previews/index.json`` are also removed.
+    """
+    stride, budget = _validate_gc_compaction_args(stride, max_events)
     events_path = run_dir / "events.jsonl"
     if not events_path.is_file():
         return 0
@@ -1368,8 +1454,14 @@ def _compact_events_locked(run_dir: Path, stride: int, *, dry_run: bool = False)
             except Exception:
                 pass
 
-    # Read events to find final step
+    retained_preview_seqs = _retained_preview_sequences(run_dir)
+
+    # First pass: find final train step (and per-attempt train indices for smart thinning)
     last_train_step = None
+    train_count = 0
+    pinned_train_indices: set[int] = set()
+    last_idx_by_attempt: Dict[Any, int] = {}
+    first_idx_by_attempt: Dict[Any, int] = {}
     try:
         with events_path.open("rb") as f:
             for line in f:
@@ -1377,14 +1469,32 @@ def _compact_events_locked(run_dir: Path, stride: int, *, dry_run: bool = False)
                     continue
                 try:
                     ev = json.loads(line)
-                    if ev.get("event") == "train" and "step" in ev:
-                        last_train_step = int(ev["step"])
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("event") == "train" and isinstance(ev.get("step"), int) and not isinstance(ev.get("step"), bool):
+                        step_val = int(ev["step"])
+                        last_train_step = step_val
+                        if stride is None:
+                            att = ev.get("attempt_id")
+                            if att not in first_idx_by_attempt:
+                                first_idx_by_attempt[att] = train_count
+                            last_idx_by_attempt[att] = train_count
+                            if step_val in pinned_steps:
+                                pinned_train_indices.add(train_count)
+                            train_count += 1
                 except Exception:
                     continue
     except Exception:
         pass
     if last_train_step is not None:
         pinned_steps.add(last_train_step)
+
+    kept_train_indices: Optional[set[int]] = None
+    if stride is None:
+        assert budget is not None
+        pinned_train_indices.update(first_idx_by_attempt.values())
+        pinned_train_indices.update(last_idx_by_attempt.values())
+        kept_train_indices = _thin_event_indices(train_count, budget) | pinned_train_indices
 
     temp_path = run_dir / f".events.jsonl.compact.{os.getpid()}.tmp"
     digest = hashlib.sha256()
@@ -1393,6 +1503,7 @@ def _compact_events_locked(run_dir: Path, stride: int, *, dry_run: bool = False)
 
     current_attempt_id = None
     current_sequence = 0
+    train_idx = 0
 
     try:
         with events_path.open("rb") as src, (open(os.devnull, "wb") if dry_run else temp_path.open("wb")) as dst:
@@ -1407,10 +1518,29 @@ def _compact_events_locked(run_dir: Path, stride: int, *, dry_run: bool = False)
                     # Incomplete trailing write or unparseable line: discard during compaction
                     continue
 
-                if ev.get("event") == "train":
+                ev_kind = ev.get("event")
+                if ev_kind == "train":
                     step = ev.get("step")
                     # A train event without an integer step is kept rather than crashing the pass.
-                    if isinstance(step, int) and step not in pinned_steps and step % stride != 0:
+                    if isinstance(step, int) and not isinstance(step, bool):
+                        if stride is not None:
+                            if step not in pinned_steps and step % stride != 0:
+                                continue
+                        else:
+                            idx = train_idx
+                            train_idx += 1
+                            if kept_train_indices is not None and idx not in kept_train_indices:
+                                continue
+                elif retained_preview_seqs is not None and ev_kind == "preview":
+                    preview_obj = ev.get("preview")
+                    identity = preview_obj.get("identity") if isinstance(preview_obj, dict) else None
+                    seq = identity.get("sample_sequence") if isinstance(identity, dict) else None
+                    if type(seq) is int and seq not in retained_preview_seqs:
+                        continue
+                elif retained_preview_seqs is not None and ev_kind == "metric" and ev.get("source") == "preview":
+                    identity = ev.get("preview_identity")
+                    seq = identity.get("sample_sequence") if isinstance(identity, dict) else None
+                    if type(seq) is int and seq not in retained_preview_seqs:
                         continue
 
                 # Renumber sequence contiguously per attempt_id
@@ -1493,25 +1623,26 @@ def _remove_views(run_dir: Path) -> None:
 
 def compact_events(
     run_dir: Union[Path, str],
-    stride: int = 10,
+    stride: Optional[int] = None,
     *,
+    max_events: Optional[int] = None,
     cwd: Optional[Union[Path, str]] = None,
 ) -> int:
-    """Compact redundant train events in events.jsonl, returning reclaimed bytes."""
+    """Compact redundant train and orphaned preview events in events.jsonl, returning reclaimed bytes."""
     from .registry import resolve_destructive_target
 
-    if not isinstance(stride, int) or stride < 1:
-        raise ValueError("stride must be a positive integer")
+    _validate_gc_compaction_args(stride, max_events)
     run_dir = resolve_destructive_target(run_dir, cwd=cwd)
     with _maintenance_lock(run_dir, "compact events"):
-        return _compact_events_locked(run_dir, stride)
+        return _compact_events_locked(run_dir, stride, max_events=max_events)
 
 
 def gc_run(
     run_dir: Optional[Union[Path, str]] = None,
     dry_run: bool = False,
-    stride: int = 10,
+    stride: Optional[int] = None,
     *,
+    max_events: Optional[int] = None,
     cwd: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     """Clean rebuildable views and compact events on a finished run.
@@ -1522,8 +1653,7 @@ def gc_run(
     """
     from .registry import resolve_destructive_target
 
-    if not isinstance(stride, int) or stride < 1:
-        raise ValueError("stride must be a positive integer")
+    _validate_gc_compaction_args(stride, max_events)
     run_dir = resolve_destructive_target(run_dir, cwd=cwd)
     views_dir = run_dir / "views"
     if dry_run:
@@ -1531,12 +1661,12 @@ def gc_run(
         if is_active:
             raise RuntimeError(f"Cannot perform GC on active training run: {run_dir}")
         views_reclaimed = _views_size(views_dir)
-        events_reclaimed = _compact_events_locked(run_dir, stride, dry_run=True)
+        events_reclaimed = _compact_events_locked(run_dir, stride, max_events=max_events, dry_run=True)
     else:
         with _maintenance_lock(run_dir, "perform GC"):
             views_reclaimed = _views_size(views_dir)
             _remove_views(run_dir)
-            events_reclaimed = _compact_events_locked(run_dir, stride)
+            events_reclaimed = _compact_events_locked(run_dir, stride, max_events=max_events)
 
     total_reclaimed = views_reclaimed + events_reclaimed
     return {
@@ -1555,8 +1685,9 @@ def gc_run(
 def gc_all(
     root: Optional[Union[Path, str]] = None,
     dry_run: bool = False,
-    stride: int = 10,
+    stride: Optional[int] = None,
     *,
+    max_events: Optional[int] = None,
     cwd: Optional[Union[Path, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Clean all finished runs under root, or under the current workspace when root is None.
@@ -1567,6 +1698,7 @@ def gc_all(
     """
     from .registry import _is_isolated_test_env, find_workspace_runs_root, list_registered_runs, run_identity
 
+    _validate_gc_compaction_args(stride, max_events)
     base_cwd = Path(cwd).resolve() if cwd is not None else (_is_isolated_test_env() or Path.cwd().resolve())
 
     def _children(parent: Path) -> List[Path]:
@@ -1615,7 +1747,7 @@ def gc_all(
             })
             continue
         try:
-            res = gc_run(cand, dry_run=dry_run, stride=stride, cwd=base_cwd)
+            res = gc_run(cand, dry_run=dry_run, stride=stride, max_events=max_events, cwd=base_cwd)
             results.append(res)
         except Exception as exc:
             results.append({

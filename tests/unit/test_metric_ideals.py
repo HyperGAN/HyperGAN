@@ -39,6 +39,14 @@ def test_format_target_value_compact_display():
 @pytest.mark.parametrize(
     "recipe,expected_d,expected_g,expected_total,expected_score",
     [
+        # ParticleGAN unified_v22 (blended non-saturating: blend=0.5 -> 1.5*ln2 for D, ln2 for G)
+        (
+            {"critic_formulation": "unified_v22", "loss": "non_saturating", "rhbi_fibre_rel_blend": 0.5, "t1c_weight": 1.0},
+            "→ 1.04",
+            "→ 0.69",
+            "→ 1.73",
+            "→ 0",
+        ),
         # ParticleGAN unified_v20 (blended non-saturating: blend=0.5 -> 1.5*ln2 for D, ln2 for G)
         (
             {"critic_formulation": "unified_v20", "loss": "non_saturating", "rhbi_fibre_rel_blend": 0.5, "t1c_weight": 1.0},

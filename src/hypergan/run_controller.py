@@ -373,10 +373,36 @@ def _record_launch(run_dir, attempt, config, config_path):
     os.environ.pop('_HYPERGAN_REEXEC_ATTEMPT', None)
 
 
+def _resolve_mirror_config(mirror, *, execution=None, node_rank=0):
+    """Validate and resolve optional Master mirror configuration (never active on followers/workers)."""
+    if mirror is None:
+        return None
+    if node_rank and int(node_rank) > 0:
+        return None
+    if execution is not None:
+        if getattr(execution, 'role', None) == 'worker':
+            return None
+        fed_cfg = getattr(execution, 'federated_config', None) or getattr(execution, '_federated_config', None)
+        if getattr(fed_cfg, 'role', None) == 'worker':
+            return None
+    from .mirror.protocol import MirrorConfig, resolve_mirror_token
+
+    if isinstance(mirror, str):
+        cfg = MirrorConfig(url=mirror)
+    elif isinstance(mirror, MirrorConfig):
+        cfg = mirror
+    else:
+        raise TypeError(f'mirror must be a MirrorConfig, URL string, or None, got {type(mirror).__name__}')
+    validated = cfg.validate(require_url=True, resolve_env=True)
+    # Fail fast on malformed token files/env before launching training; runtime network errors stay isolated.
+    resolve_mirror_token(token=validated.token, token_file=validated.token_file)
+    return validated
+
+
 def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_seconds=None,
           stop_after_steps=None, on_event=None, preview_every='auto', preview_keep=None,
           preview_keep_source=None, preview_name=DEFAULT_NAME, init_spec=None,
-          execution_factory=None):
+          execution_factory=None, mirror=None):
     """Create a run; budgets stop only at complete D/G/EMA update boundaries."""
     if execution_factory is None:
         raise TypeError('run_train requires an execution_factory')
@@ -386,6 +412,8 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
     config = _with_steps(load_config(config_path), steps)
     if src_p and '_source_path' not in config:
         config['_source_path'] = str(src_p)
+    factory_node_rank = execution_factory.profile['execution'].get('node_rank', 0) if hasattr(execution_factory, 'profile') else 0
+    mirror_cfg = _resolve_mirror_config(mirror, node_rank=factory_node_rank)
     run_dir = Path(run_dir).resolve()
     if (run_dir / 'manifest.json').exists():
         raise FileExistsError(f'Run directory already exists: {run_dir}')
@@ -446,7 +474,8 @@ def run_train(config_path, run_dir, steps=None, *, checkpoint_every=1000, max_se
                 manifest['init_from'] = canonical_init_provenance(init_spec)
             _apply_execution(manifest, descriptor)
             return execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps, on_event,
-                               execution=execution, context=context)
+                               execution=execution, context=context,
+                               mirror=mirror_cfg if node_rank == 0 else None)
     except BaseException:
         if not managed:
             _cleanup_validation_failure(execution)
@@ -458,7 +487,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
                preview_keep=None, preview_keep_source=None, preview_name=None,
                execution_factory=None, steps=None, require_same_config=False,
                allow_device_change=False, allow_batch_size_change=False,
-               allow_dependency_change=False):
+               allow_dependency_change=False, mirror=None):
     """Bind an in-memory candidate, then restore before publishing that attempt."""
     if execution_factory is None:
         raise TypeError('run_resume requires an execution_factory')
@@ -466,6 +495,7 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
     if not run_dir.is_dir():
         raise ValueError(f'Run directory does not exist: {run_dir}')
     node_rank = execution_factory.profile['execution'].get('node_rank', 0) if hasattr(execution_factory, 'profile') else 0
+    mirror_cfg = _resolve_mirror_config(mirror, node_rank=node_rank)
     lock_ctx = retry_lock(lambda: run_lock(run_dir)) if node_rank == 0 else nullcontext()
     with lock_ctx:
         manifest = json.loads((run_dir / 'manifest.json').read_text())
@@ -594,11 +624,12 @@ def run_resume(run_dir, checkpoint=None, config_path=None, *, checkpoint_every=N
             _cleanup_validation_failure(execution)
             raise
         return execute_run(config, run_dir, manifest, checkpoint_every, max_seconds,
-                           stop_after_steps, on_event, execution=execution, context=context)
+                           stop_after_steps, on_event, execution=execution, context=context,
+                           mirror=mirror_cfg if node_rank == 0 else None)
 
 
 def execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps,
-                on_event, *, execution, context=None):
+                on_event, *, execution, context=None, mirror=None):
     """Hold one adapter for an attempt; cleanup also covers early persistence errors."""
     shutdown_attempted = False
     primary_error = None
@@ -614,7 +645,7 @@ def execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_a
                 observe_stop(lambda: bool(stop.reason))
             return _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds,
                             stop_after_steps, on_event, execution=execution, shutdown=shutdown,
-                            context=context, stop=stop)
+                            context=context, stop=stop, mirror=mirror)
     except BaseException as error:
         primary_error = error
         try:
@@ -635,7 +666,7 @@ def execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_a
 
 
 def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps,
-             on_event, *, execution, shutdown, context=None, stop=None):
+             on_event, *, execution, shutdown, context=None, stop=None, mirror=None):
     started = time.monotonic()
     context = context or _candidate_attempt(run_dir, manifest['run_id'])
     from .provenance import hypergan_source
@@ -701,7 +732,52 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
     if 'exported_bundle_path' in manifest and not Path(manifest['exported_bundle_path']).is_file():
         manifest.pop('exported_bundle_path', None)
     atomic_json(run_dir / 'manifest.json', manifest)
-    journal = ObservationIO(run_dir, attempt_dir)
+    exec_node_rank = 0
+    if hasattr(execution, 'profile') and isinstance(execution.profile, dict):
+        exec_node_rank = execution.profile.get('execution', {}).get('node_rank', 0) or 0
+    elif isinstance(manifest.get('execution'), dict):
+        exec_node_rank = manifest['execution'].get('node_rank', 0) or 0
+    mirror_cfg = _resolve_mirror_config(mirror, execution=execution, node_rank=exec_node_rank)
+    publisher = None
+    if mirror_cfg is not None:
+        from .mirror.publisher import MirrorPublisher
+        publisher = MirrorPublisher(run_dir, mirror_cfg, run_id=manifest['run_id'])
+        publisher.start()
+    notify_mirror = publisher.notify if publisher is not None else (lambda: None)
+    try:
+        return _execute_run_with_publisher(
+            config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps,
+            on_event, execution=execution, shutdown=shutdown, context=context, stop=stop,
+            started=started, index=index, attempt_id=attempt_id, attempt_dir=attempt_dir,
+            custom_metrics=custom_metrics, catalog=catalog, catalog_revision=catalog_revision,
+            has_train_metrics=has_train_metrics, metric_cadence=metric_cadence,
+            preview_cadence=preview_cadence, throughput=throughput,
+            global_batch_size=global_batch_size, training_seconds=training_seconds,
+            publisher=publisher, notify_mirror=notify_mirror,
+        )
+    finally:
+        if publisher is not None:
+            try:
+                publisher.close(
+                    final_status=str(manifest.get('status') or 'complete'),
+                    reason=manifest.get('stop_reason') or manifest.get('error'),
+                )
+            except Exception:
+                pass
+
+
+def _execute_run_with_publisher(
+    config, run_dir, manifest, checkpoint_every, max_seconds, stop_after_steps,
+    on_event, *, execution, shutdown, context, stop, started, index, attempt_id,
+    attempt_dir, custom_metrics, catalog, catalog_revision, has_train_metrics,
+    metric_cadence, preview_cadence, throughput, global_batch_size,
+    training_seconds, publisher, notify_mirror,
+):
+    journal = (
+        ObservationIO(run_dir, attempt_dir, on_write=publisher.notify)
+        if publisher is not None
+        else ObservationIO(run_dir, attempt_dir)
+    )
     sequence = 0
     dropped = None
     last_published = 0.0
@@ -860,11 +936,13 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         manifest.setdefault('initial_source', _json_value(manifest.get('source', {})))
         manifest.setdefault('initial_source_origin', 'run-start')
         _record_model(run_dir, info.model)
+        notify_mirror()
         init_transfer_summary = None
         if getattr(info, 'init_transfer', None) is not None:
             from .weight_transfer import INIT_TRANSFER_FILENAME, compact_init_summary
             receipt_data = _json_value(info.init_transfer)
             atomic_json(run_dir / INIT_TRANSFER_FILENAME, receipt_data)
+            notify_mirror()
             init_transfer_summary = compact_init_summary(receipt_data)
             src_info = receipt_data.get('source') or {}
             opt_info = receipt_data.get('options') or {}
@@ -891,7 +969,9 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             custom_publications += 1
             if event == 'evaluation_complete':
                 publish(wait=False)
-            return emit(event, **values)
+            result = emit(event, **values)
+            notify_mirror()
+            return result
         manifest['steps'] = info.step
         evaluations = IntervalEvaluations(config, run_dir, manifest, execution, evaluation_event)
         evaluations.start()
@@ -942,6 +1022,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                             possible_lost_steps=0)
             publish()
             emit('checkpoint', checkpoint_path=str(path), request_ids=list(request_ids or []))
+            notify_mirror()
             retention_policy = config.get('checkpoints')
             if (isinstance(retention_policy, dict)
                     and retention_policy.get('export_bundle') == 'on_checkpoint'
@@ -968,12 +1049,16 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                         )
                     manifest['exported_bundle_path'] = str(run_dir / 'model.pt')
                     publish()
+                    notify_mirror()
                 except Exception as exc:
                     observer_error('export_bundle', exc)
             try:
                 # This attempt already holds the run lock.
                 from .checkpoints import _prune_run_checkpoints
-                pruned = _prune_run_checkpoints(run_dir, policy=retention_policy, dry_run=False, manifest=manifest)
+                prune_kwargs = {'policy': retention_policy, 'dry_run': False, 'manifest': manifest}
+                if publisher is not None:
+                    prune_kwargs['extra_pinned'] = publisher.pinned_checkpoints
+                pruned = _prune_run_checkpoints(run_dir, **prune_kwargs)
                 for item in pruned['failed']:
                     message = f"Automatic checkpoint pruning could not delete {item['name']}: {item['error']}"
                     if (retention_policy or {}).get('latest_only'):
@@ -984,6 +1069,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     raise
                 warnings.warn(f'Automatic checkpoint pruning failed: {exc}', RuntimeWarning)
             write_summary_json(run_dir, manifest)
+            notify_mirror()
             return path, None
 
         def commit_events():
@@ -1017,6 +1103,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
             preview_publications += 1
             publish(wait=False)
             emit('preview', _step=record['step'], preview=record)
+            notify_mirror()
             metrics, statuses = select_preview_metrics(catalog, record)
             if metrics or statuses:
                 emit('metric', _step=record['step'], metrics=metrics, measurement_status=statuses,
@@ -1160,6 +1247,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     observer_error('control_acknowledgement', exc)
                     return
                 emit(event_name, receipt=receipt)
+                notify_mirror()
 
             for request in pending:
                 action = request.get('action', 'checkpoint')
@@ -1270,6 +1358,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         poll_requests(force=True)
         custom_metrics.start()
         write_summary_json(run_dir, manifest)
+        notify_mirror()
         attempt_steps = 0
         last_summary_write = 0.0
         pending_summary_metrics = None
@@ -1398,6 +1487,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     or (now_summary - last_summary_write) >= DEFAULT_SUMMARY_MIN_INTERVAL
                 ):
                     write_summary_json(run_dir, manifest, metrics=metrics)
+                    notify_mirror()
                     last_summary_write = now_summary
                     pending_summary_metrics = None
                 else:
@@ -1416,6 +1506,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
                     if wait_for_observations(preview=preview_due, metrics=queued):
                         if pending_summary_metrics is not None:
                             write_summary_json(run_dir, manifest, metrics=pending_summary_metrics)
+                            notify_mirror()
                             pending_summary_metrics = None
                             last_summary_write = time.monotonic()
                         publish()
@@ -1471,6 +1562,7 @@ def _execute_run(config, run_dir, manifest, checkpoint_every, max_seconds, stop_
         write_summary_json(run_dir, manifest, metrics=pending_summary_metrics, status=manifest['status'])
         request_reader.close(wait=True)
         journal.close()
+        notify_mirror()
         return manifest
     except BaseException as exc:
         # Execution may contain a half update: NEVER checkpoint in this handler.

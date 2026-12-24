@@ -49,15 +49,18 @@ def _event_snapshot(value, *, max_bytes=1024 * 1024):
 
 
 class ObservationIO:
-    def __init__(self, run_dir, attempt_dir, *, capacity=256, max_bytes=8 * 1024 * 1024):
+    def __init__(self, run_dir, attempt_dir, *, capacity=256, max_bytes=8 * 1024 * 1024, on_write=None):
         if type(capacity) is not int or capacity < 1:
             raise ValueError('Observation queue capacity must be positive')
+        if on_write is not None and not callable(on_write):
+            raise TypeError('on_write must be callable or None')
         self.journal = EventJournal(run_dir)
         self.paths = (run_dir / 'manifest.json', attempt_dir / 'manifest.json')
         self.capacity = capacity
         if type(max_bytes) is not int or max_bytes < 1024 * 1024:
             raise ValueError('Observation byte capacity must be at least 1 MiB')
         self.max_bytes = max_bytes
+        self._on_write = on_write
         self.queued_bytes = 0
         self.condition = Condition()
         self.events = deque()
@@ -135,11 +138,19 @@ class ObservationIO:
                     status, self.status = self.status, None
                     self.active = True
                     self.condition.notify_all()
+                wrote = False
                 if event is not None:
                     self.journal.append(event[0])
+                    wrote = True
                 if status is not None:
                     for path in self.paths:
                         atomic_json(path, status)
+                    wrote = True
+                if wrote and self._on_write is not None:
+                    try:
+                        self._on_write()
+                    except Exception:
+                        pass
                 with self.condition:
                     self.active = False
                     self.condition.notify_all()

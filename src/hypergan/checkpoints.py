@@ -1419,12 +1419,33 @@ def _thin_milestone_eviction_order(milestones):
     return eviction_order
 
 
+def _resolve_extra_pinned(extra_pinned):
+    """Resolve an optional collection or zero-arg callable of temporarily pinned checkpoint names."""
+    if extra_pinned is None:
+        return frozenset()
+    raw = extra_pinned
+    if callable(raw):
+        try:
+            raw = raw()
+        except Exception:
+            return frozenset()
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        return frozenset((raw,)) if raw else frozenset()
+    try:
+        return frozenset(name for name in raw if isinstance(name, str) and name)
+    except TypeError:
+        return frozenset()
+
+
 def prune_checkpoints(
     run_dir: Path | str,
     policy: dict | None = None,
     dry_run: bool = False,
     *,
     max_gb: float | int | bool | None = _UNSET,
+    extra_pinned=None,
 ) -> dict:
     """Apply the retention policy to one run, or to each run directly inside a directory of runs.
 
@@ -1439,7 +1460,13 @@ def prune_checkpoints(
         return _prune_report(run_dir, dry_run)
     if _is_run_dir(run_dir):
         with retry_lock(lambda: run_lock(run_dir)):
-            return _prune_run_checkpoints(run_dir, policy=policy, dry_run=dry_run, max_gb=max_gb)
+            return _prune_run_checkpoints(
+                run_dir,
+                policy=policy,
+                dry_run=dry_run,
+                max_gb=max_gb,
+                extra_pinned=extra_pinned,
+            )
     # Symlinked children are not followed: they may point at another root.
     child_runs = sorted((d for d in run_dir.iterdir() if d.is_dir() and not d.is_symlink() and _is_run_dir(d)),
                         key=lambda p: p.name)
@@ -1454,7 +1481,13 @@ def prune_checkpoints(
                 skipped.append({'run_dir': str(child), 'reason': 'locked'})
                 continue
             try:
-                report = _prune_run_checkpoints(child, policy=policy, dry_run=dry_run, max_gb=max_gb)
+                report = _prune_run_checkpoints(
+                    child,
+                    policy=policy,
+                    dry_run=dry_run,
+                    max_gb=max_gb,
+                    extra_pinned=extra_pinned,
+                )
             except ValueError as exc:
                 skipped.append({'run_dir': str(child), 'reason': str(exc)})
                 continue
@@ -1471,6 +1504,7 @@ def prune_checkpoints_all(
     dry_run: bool = False,
     max_gb: float | int | bool | None = _UNSET,
     cwd: Path | str | None = None,
+    extra_pinned=None,
 ) -> dict:
     """Prune checkpoints across all idle runs under ``root`` or the current workspace."""
     from .registry import _is_isolated_test_env, find_workspace_runs_root, list_registered_runs
@@ -1479,7 +1513,7 @@ def prune_checkpoints_all(
     base_cwd = Path(cwd).resolve() if cwd is not None else (_is_isolated_test_env() or Path.cwd().resolve())
 
     if root is not None:
-        return prune_checkpoints(root, policy=policy, dry_run=dry_run, max_gb=max_gb)
+        return prune_checkpoints(root, policy=policy, dry_run=dry_run, max_gb=max_gb, extra_pinned=extra_pinned)
 
     ws_file = find_workspace(base_cwd)
     if ws_file is None:
@@ -1513,7 +1547,13 @@ def prune_checkpoints_all(
                 skipped.append({'run_dir': str(child), 'reason': 'locked'})
                 continue
             try:
-                report = _prune_run_checkpoints(child, policy=policy, dry_run=dry_run, max_gb=max_gb)
+                report = _prune_run_checkpoints(
+                    child,
+                    policy=policy,
+                    dry_run=dry_run,
+                    max_gb=max_gb,
+                    extra_pinned=extra_pinned,
+                )
             except ValueError as exc:
                 skipped.append({'run_dir': str(child), 'reason': str(exc)})
                 continue
@@ -1523,7 +1563,8 @@ def prune_checkpoints_all(
     return _prune_report(ws_root or ws_dir, dry_run, retained, deleted, failed, skipped)
 
 
-def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
+def _retention_candidates(run_dir, checkpoints, tip, m_data, policy, *, extra_pinned=None):
+    pinned_names = _resolve_extra_pinned(extra_pinned)
     retained_reasons = defaultdict(set)
     for c in checkpoints:
         if c['path'].is_symlink():
@@ -1535,6 +1576,10 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
         if tip is None or tip['path'].is_symlink() or not _read_json(tip['path'] / 'manifest.json'):
             raise ValueError('Latest-only pruning requires a published checkpoint')
         retained_reasons[tip['name']].add('latest')
+        if pinned_names:
+            for c in checkpoints:
+                if c['name'] in pinned_names:
+                    retained_reasons[c['name']].add('pinned_upload')
         return retained_reasons, [c for c in checkpoints if c['name'] not in retained_reasons]
 
     branch = _live_branch(run_dir, checkpoints, tip)
@@ -1564,6 +1609,8 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
     for c in checkpoints:
         if c['step'] in pinned_steps:
             retained_reasons[c['name']].add('active_evaluation')
+        if pinned_names and c['name'] in pinned_names:
+            retained_reasons[c['name']].add('pinned_upload')
 
     # S3: Retain step 0 (initial state)
     for c in checkpoints:
@@ -1645,7 +1692,7 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
         retained_list = [c for c in checkpoints if c['name'] in retained_reasons]
         total_bytes = sum(c.get('size', 0) for c in retained_list)
         if total_bytes > max_bytes:
-            hard_protected = {'latest', 'symlink', 'active_evaluation', 's3_no_newer_durable'}
+            hard_protected = {'latest', 'symlink', 'active_evaluation', 's3_no_newer_durable', 'pinned_upload'}
             tier_step_zero = []
             tier_milestone = []
             tier_abandoned = []
@@ -1691,7 +1738,7 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy):
     return retained_reasons, deleted_candidates
 
 
-def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *, max_gb=_UNSET):
+def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *, max_gb=_UNSET, extra_pinned=None):
     """Retention for one run whose lock the caller holds, adhering to Invariants S1-S5.
 
     ``keep_last`` counts checkpoints on the live branch, the lineage that ends
@@ -1762,7 +1809,10 @@ def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *
         else:
             tip_candidates.sort(key=lambda item: item[0], reverse=True)
         tip = tip_candidates[0][1] if tip_candidates else None
-        retained_reasons, deleted_candidates = _retention_candidates(run_dir, checkpoints, tip, m_data, policy)
+        pinned_names = _resolve_extra_pinned(extra_pinned)
+        retained_reasons, deleted_candidates = _retention_candidates(
+            run_dir, checkpoints, tip, m_data, policy, extra_pinned=pinned_names
+        )
 
         # Execute deletion if not dry_run. A checkpoint whose deletion raises is
         # reported as failed, not as deleted or reclaimed.

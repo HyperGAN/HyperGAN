@@ -105,6 +105,8 @@ _MASTER_ONLY_KEYS: frozenset[str] = frozenset({
 # strictly Master-owned in ``moments_only`` mode while Adam/preconditioner
 # moment tensors and masked prior rows still blend.
 _CONTROLLER_MASTER_ONLY_KEYS: frozenset[str] = frozenset({
+    "unified_v22_equil",
+    "unified_v22",
     "unified_v21_equil",
     "unified_v21",
     "unified_v20_equil",
@@ -257,6 +259,8 @@ _NONNEGATIVE_TENSOR_KEYS: frozenset[str] = frozenset({
     "row_n",
     "peak_rms",
     "fast_rms",
+    "peak_rms_e",
+    "fast_rms_e",
     "v_rms",
     "v_scale",
     "m_scale",

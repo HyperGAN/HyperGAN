@@ -70,7 +70,7 @@ For an HNDL generator, install CPU Torch, HyperGAN, NumPy and HNDL. HyperGAN reb
 
 ```sh
 python -m pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan==2.8.0" "hndl>=0.19.1,<1" "numpy>=1.26,<3"
+python -m pip install "hypergan==2.9.0" "hndl>=0.19.1,<1" "numpy>=1.26,<3"
 ```
 
 ```python

@@ -28,6 +28,7 @@ _BLENDED_NS_FORMULATIONS = frozenset({
     'unified_v19',
     'unified_v20',
     'unified_v21',
+    'unified_v22',
     'axiom',
     'axiom_v6',
     'axiom_v7',

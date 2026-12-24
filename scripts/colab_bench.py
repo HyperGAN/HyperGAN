@@ -68,7 +68,7 @@ COLAB_GPU_SPECS: dict[str, dict[str, Any]] = {
 HARD_MAX_WORKERS = 3
 DEFAULT_STAGGER_SECONDS = 20.0
 DEFAULT_REPO_URL = "https://github.com/HyperGAN/HyperGAN.git"
-DEFAULT_PARTICLEGAN_SPEC = "particlegan>=0.19.0,<0.20"
+DEFAULT_PARTICLEGAN_SPEC = "particlegan>=0.20.0,<0.21"
 DEFAULT_HNDL_SPEC = "hndl>=0.19.1,<1"
 DEFAULT_TORCH_FIDELITY_SPEC = "torch-fidelity==0.4.0"
 DEFAULT_FOLDLITEDB_SPEC = "foldlitedb>=0.6.0,<0.7"

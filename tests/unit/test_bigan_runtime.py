@@ -856,3 +856,83 @@ def test_distributed_bigan_helpers_and_two_rank_parity(tmp_path):
         torch.testing.assert_close(a0["graph"][k], a1["graph"][k], rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(a0["graph"][k], ref_acc.graph.state_dict()[k], rtol=5e-5, atol=5e-6)
     assert a0["row"]["g_loss"] == pytest.approx(ref_acc_row["g_loss"], rel=5e-5, abs=5e-6)
+
+
+def test_bigan_unified_v22_discrete_and_two_rank_parity(tmp_path):
+    """Verify native BiGAN under ParticleGAN 0.20.0 unified_v22 (schema-6, schema-4 bank, 2-rank parity, federated merge)."""
+    cfg = _make_concat_bigan_config(
+        joint=True, prior_kind="particles", num_particles=16, recipe="unified_v22", batch_size=8, seed=91
+    )
+    trainer = ReferenceTrainer(copy.deepcopy(cfg))
+    assert [(g.get("role"), g.get("algorithm")) for g in trainer.opt_g.param_groups] == [
+        ("generator", "unified_v22_equil"),
+        ("encoder", "unified_v22_equil"),
+        ("prior", "unified_prior"),
+    ]
+    assert trainer.recipe.rhbi_self_coupling == "feydy_atomic_v22"
+
+    g_rng = torch.Generator().manual_seed(901)
+    real_full = _Hypercube4Data()(8, generator=g_rng)["real"]
+    ids_full = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int64)
+    init_enc_w = trainer.graph.models["encoder"].fc1.weight.detach().clone()
+    ref_row, _ = trainer.update({"real": real_full}, (trainer.prior.z[ids_full], ids_full))
+    assert ref_row["grad_norm/encoder"] > 0.0
+    assert not torch.equal(trainer.graph.models["encoder"].fc1.weight, init_enc_w)
+
+    opt_d_sd = trainer.opt_d.state_dict()
+    assert opt_d_sd["unified_v22_equil"]["schema"] == 6
+    bank_pkt = opt_d_sd["regularizer"]["record"]["unified_v22"]["cond_fiber_bank"]
+    assert bank_pkt["schema"] == 4
+    assert isinstance(bank_pkt.get("bigan_state"), dict) and len(bank_pkt["bigan_state"]) > 0
+
+    # 2-rank Gloo coupled joint_g_loss parity under unified_v22.
+    out_dir = tmp_path / "bigan-v22"
+    out_dir.mkdir()
+    launch_cpu_workers(
+        _distributed_bigan_worker,
+        args=(cfg, {"real": real_full, "_ids": ids_full}, str(out_dir), 1),
+        world_size=2,
+        timeout=30,
+        collective_timeout=10,
+    )
+    r0 = torch.load(out_dir / "rank-0.pt", weights_only=False)
+    r1 = torch.load(out_dir / "rank-1.pt", weights_only=False)
+    assert r0["opt_g_roles"] == ["generator", "encoder", "prior"]
+    for k in r0["graph"]:
+        torch.testing.assert_close(r0["graph"][k], r1["graph"][k], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(r0["graph"][k], trainer.graph.state_dict()[k], rtol=2e-4, atol=5e-5)
+    torch.testing.assert_close(r0["prior"]["z"], r1["prior"]["z"], rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(r0["prior"]["z"], trainer.prior.z, rtol=2e-4, atol=5e-5)
+    assert r0["row"]["g_loss"] == pytest.approx(ref_row["g_loss"], rel=2e-4, abs=5e-5)
+
+    # Federated extract -> delta -> merge -> validate_state_dict round-trip under unified_v22.
+    from hypergan.federated.merge import (
+        WorkerSubmission,
+        create_federated_merge_rule,
+        validate_payload_finite,
+    )
+    from hypergan.federated.state import (
+        apply_trainable_state,
+        compute_delta,
+        extract_trainable_state,
+    )
+    master = ReferenceTrainer(copy.deepcopy(cfg))
+    worker = ReferenceTrainer(copy.deepcopy(cfg))
+    live_spec = FederatedStateSpec.from_trainer(master)
+    base_state = extract_trainable_state(master, live_spec, include_optimizer=True, include_ema=True)
+    for _ in range(2):
+        worker.update()
+    worker_state = extract_trainable_state(worker, live_spec, include_optimizer=True, include_ema=True)
+    live_delta = compute_delta(worker_state, base_state, live_spec)
+    ok, msg = validate_payload_finite(live_delta, live_spec)
+    assert ok, msg
+    rule = create_federated_merge_rule("delta_sgd", outer_lr=0.5, sync_optimizer_state="moments_only", ema_mode="merge")
+    outcome = rule.merge(base_state, WorkerSubmission(1, 0, 2, "delta", live_delta), live_spec, master_version=0)
+    assert outcome.accepted and outcome.new_state is not None
+    assert outcome.component_delta_norms["encoder"] > 0.0
+    probe = ReferenceTrainer(copy.deepcopy(cfg))
+    apply_trainable_state(probe, live_spec, outcome.new_state, sync_step=2, sync_optimizer_mode="moments_only", apply_ema=True)
+    for opt in probe.optimizers:
+        if hasattr(opt, "validate_state_dict"):
+            opt.validate_state_dict(opt.state_dict())
+    probe.update()

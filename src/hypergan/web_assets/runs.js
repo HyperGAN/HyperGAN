@@ -284,10 +284,45 @@ function updateRow(row, run) {
   setAttr(shortId, 'title', id);
 
   const hostBadge = row.querySelector('[data-field="host"]');
-  const showHost = Boolean(run.remote && run.hostname);
-  setText(hostBadge, showHost ? String(run.hostname) : '');
-  setAttr(hostBadge, 'title', showHost ? `Remote host: ${run.hostname}` : null);
-  setHidden(hostBadge, !showHost);
+  const mirror = run.mirror && typeof run.mirror === 'object' ? run.mirror : null;
+  if (mirror) {
+    const rawState = typeof mirror.state === 'string' ? mirror.state.trim().toLowerCase() : '';
+    let stateKey = 'disconnected';
+    let stateLabel = 'Disconnected';
+    if (rawState === 'live' || (!rawState && mirror.connected === true)) {
+      stateKey = 'live';
+      stateLabel = 'Live';
+    } else if (rawState === 'disconnected' || (!rawState && mirror.connected === false)) {
+      stateKey = 'disconnected';
+      stateLabel = 'Disconnected';
+    } else if (rawState === 'finished') {
+      stateKey = 'finished';
+      stateLabel = 'Finished';
+    } else if (rawState) {
+      stateKey = rawState;
+      stateLabel = rawState.charAt(0).toUpperCase() + rawState.slice(1);
+    }
+    const mirrorHost = String(mirror.remote_host || run.hostname || '').trim();
+    const labelText = mirrorHost ? `Mirror · ${mirrorHost} · ${stateLabel}` : `Mirror · ${stateLabel}`;
+    const tipParts = [mirrorHost ? `Mirrored from ${mirrorHost}` : 'Mirrored run', stateLabel];
+    if (typeof mirror.last_sync_at === 'string' && mirror.last_sync_at.trim()) {
+      tipParts.push(`Last sync: ${mirror.last_sync_at.trim()}`);
+    }
+    if (Number.isInteger(mirror.checkpoints_mirrored) && mirror.checkpoints_mirrored >= 0) {
+      const n = mirror.checkpoints_mirrored;
+      tipParts.push(`${n} checkpoint${n === 1 ? '' : 's'} mirrored`);
+    }
+    setText(hostBadge, labelText);
+    setAttr(hostBadge, 'title', tipParts.join(' · '));
+    setAttr(hostBadge, 'data-mirror-state', stateKey);
+    setHidden(hostBadge, false);
+  } else {
+    const showHost = Boolean(run.remote && run.hostname);
+    setText(hostBadge, showHost ? String(run.hostname) : '');
+    setAttr(hostBadge, 'title', showHost ? `Remote host: ${run.hostname}` : null);
+    setAttr(hostBadge, 'data-mirror-state', null);
+    setHidden(hostBadge, !showHost);
+  }
 
   const thumbCell = row.querySelector('.thumbnail-cell');
   if (thumbCell) {
@@ -425,7 +460,65 @@ function signedOut() {
   return !byId('login').hidden;
 }
 
+let runsStream = null;
+function closeRunsStream() {
+  if (runsStream) {
+    runsStream.close();
+    runsStream = null;
+  }
+}
+
+function applyRuns(runs) {
+  const statusEl = byId('refresh-status');
+  const indicator = byId('live-indicator');
+  const seen = new Set();
+  for (const run of runs) {
+    const id = run.run_id;
+    seen.add(id);
+    let row = rows.get(id);
+    if (!row) {
+      row = byId('run-row-template').content.firstElementChild.cloneNode(true);
+      rows.set(id, row);
+      body.append(row);
+    }
+    updateRow(row, run);
+  }
+  for (const [id, row] of rows) {
+    if (!seen.has(id)) {
+      row.remove();
+      rows.delete(id);
+    }
+  }
+  sortRows();
+  filterRows();
+  setText(statusEl, `Live · Updated ${new Date().toLocaleTimeString()}`);
+  setClass(statusEl, 'error', false);
+  setClass(indicator, 'error', false);
+  setClass(indicator, 'live', true);
+}
+
+function connectRunsStream() {
+  if (signedOut() || typeof EventSource !== 'function' || runsStream) return;
+  try {
+    const stream = new EventSource('/api/v1/stream');
+    runsStream = stream;
+    stream.addEventListener('runs', event => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (Array.isArray(payload?.runs)) applyRuns(payload.runs);
+      } catch {}
+    });
+    stream.onerror = () => {
+      if (runsStream === stream) {
+        stream.close();
+        runsStream = null;
+      }
+    };
+  } catch {}
+}
+
 function showLogin() {
+  closeRunsStream();
   const statusEl = byId('refresh-status');
   const indicator = byId('live-indicator');
   setHidden(byId('login'), false);
@@ -458,30 +551,8 @@ function refreshRuns({manual = false} = {}) {
       if (!Array.isArray(runs) || runs.some(run => !run || typeof run.run_id !== 'string')) {
         throw new Error('Invalid runs response');
       }
-      const seen = new Set();
-      for (const run of runs) {
-        const id = run.run_id;
-        seen.add(id);
-        let row = rows.get(id);
-        if (!row) {
-          row = byId('run-row-template').content.firstElementChild.cloneNode(true);
-          rows.set(id, row);
-          body.append(row);
-        }
-        updateRow(row, run);
-      }
-      for (const [id, row] of rows) {
-        if (!seen.has(id)) {
-          row.remove();
-          rows.delete(id);
-        }
-      }
-      sortRows();
-      filterRows();
-      setText(statusEl, `Live · Updated ${new Date().toLocaleTimeString()}`);
-      setClass(statusEl, 'error', false);
-      setClass(indicator, 'error', false);
-      setClass(indicator, 'live', true);
+      applyRuns(runs);
+      connectRunsStream();
     } catch (error) {
       setText(statusEl, `Refresh failed (${error.message}). Retrying automatically.`);
       setClass(statusEl, 'error', true);
@@ -588,13 +659,19 @@ for (const row of rows.values()) formatCreated(row);
 sortRows();
 filterRows();
 
+connectRunsStream();
+
 // Poll silently so active runs update in place without blinking or layout jitter.
 const refreshTimer = setInterval(() => {
   if (!document.hidden && !signedOut()) refreshRuns({manual: false});
 }, 3000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !signedOut()) refreshRuns({manual: false});
+  if (!document.hidden && !signedOut()) {
+    connectRunsStream();
+    refreshRuns({manual: false});
+  }
 });
 window.addEventListener('pagehide', event => {
+  closeRunsStream();
   if (!event.persisted) clearInterval(refreshTimer);
 });

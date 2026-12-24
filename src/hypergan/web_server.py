@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from . import inspection as _insp_mod
 from . import registry as _reg_mod
+from .mirror.protocol import MIRROR_ROOT_MARKER, MIRROR_STATE_FILE
 from .web_dev import RELOAD_ASSET, RELOAD_SCRIPT, VERSION_ROUTE, dev_assets
 from .web_files import read_artifact, read_bytes, read_json, _open
 from .web_service import (
@@ -135,6 +136,7 @@ def _summary_watermark(run_dir: Path) -> tuple[_StatWatermark, ...]:
         _stat_watermark(run_dir / "summary.json"),
         _stat_watermark(run_dir / "manifest.json"),
         _stat_watermark(run_dir / "federated.json"),
+        _stat_watermark(run_dir / MIRROR_STATE_FILE),
         _stat_watermark(run_dir / ".run.lock"),
         _stat_watermark(run_dir / "launch" / "0001.json"),
         _stat_watermark(run_dir / "previews" / "index.json"),
@@ -214,6 +216,8 @@ def read_run_summary(run_dir: Path) -> dict:
         manifest = {}
 
     host_info = _insp_mod.inspect_run_host(run_dir)
+    mirror_raw = _insp_mod.inspect_mirror_state(run_dir)
+    mirror_summary = _insp_mod.public_mirror_summary(mirror_raw)
     try:
         is_active, pid = _insp_mod.check_run_active(run_dir)
     except OSError:
@@ -252,7 +256,11 @@ def read_run_summary(run_dir: Path) -> dict:
         active = True
     elif (
         str(raw_status).strip().lower() in ("running", "initializing")
-        and ((run_dir / ".run.lock").exists() or _is_stale_unmodified_run(run_dir))
+        and (
+            (run_dir / ".run.lock").exists()
+            or _is_stale_unmodified_run(run_dir)
+            or (mirror_summary is not None and not mirror_summary.get("connected"))
+        )
     ):
         status = "stopped"
         active = False
@@ -416,6 +424,7 @@ def read_run_summary(run_dir: Path) -> dict:
         "pid": pid,
         "hostname": host_info.get("hostname"),
         "remote": host_info.get("remote", False),
+        "mirror": mirror_summary,
         "topology": topo_batch["topology"],
         "federated": federated,
         "global_batch_size": topo_batch["global_batch_size"],
@@ -604,10 +613,36 @@ def _render_run_row(r: dict) -> str:
     sort_speed = fed_eff_sps if has_active_eff_speed else speed
     speed_attr = str(float(sort_speed)) if (has_active_speed and sort_speed is not None) else ''
 
-    show_host = bool(r.get('remote') and r.get('hostname'))
-    host_name = str(r.get('hostname')) if show_host else ''
-    host_title = f' title="Remote host: {escape(host_name)}"' if show_host else ''
-    host_hidden = '' if show_host else ' hidden'
+    mirror_info = r.get('mirror') if isinstance(r.get('mirror'), dict) else None
+    mirror_state_attr = ''
+    if mirror_info is not None:
+        raw_mstate = str(mirror_info.get('state') or '').strip().lower()
+        if raw_mstate == 'live' or (not raw_mstate and mirror_info.get('connected') is True):
+            m_key, m_label = 'live', 'Live'
+        elif raw_mstate == 'disconnected' or (not raw_mstate and mirror_info.get('connected') is False):
+            m_key, m_label = 'disconnected', 'Disconnected'
+        elif raw_mstate == 'finished':
+            m_key, m_label = 'finished', 'Finished'
+        elif raw_mstate:
+            m_key, m_label = raw_mstate, raw_mstate.capitalize()
+        else:
+            m_key, m_label = 'disconnected', 'Disconnected'
+        m_host = str(mirror_info.get('remote_host') or r.get('hostname') or '').strip()
+        host_name = f'Mirror · {m_host} · {m_label}' if m_host else f'Mirror · {m_label}'
+        tip_parts = [f'Mirrored from {m_host}' if m_host else 'Mirrored run', m_label]
+        if isinstance(mirror_info.get('last_sync_at'), str) and mirror_info['last_sync_at'].strip():
+            tip_parts.append(f"Last sync: {mirror_info['last_sync_at'].strip()}")
+        ckpts_m = mirror_info.get('checkpoints_mirrored')
+        if isinstance(ckpts_m, int) and not isinstance(ckpts_m, bool) and ckpts_m >= 0:
+            tip_parts.append(f"{ckpts_m} checkpoint{'' if ckpts_m == 1 else 's'} mirrored")
+        host_title = f' title="{escape(" · ".join(tip_parts))}"'
+        mirror_state_attr = f' data-mirror-state="{escape(m_key)}"'
+        host_hidden = ''
+    else:
+        show_host = bool(r.get('remote') and r.get('hostname'))
+        host_name = str(r.get('hostname')) if show_host else ''
+        host_title = f' title="Remote host: {escape(host_name)}"' if show_host else ''
+        host_hidden = '' if show_host else ' hidden'
     slug_hidden = '' if slug else ' hidden'
     eta_hidden = '' if eta_text else ' hidden'
 
@@ -618,7 +653,7 @@ def _render_run_row(r: dict) -> str:
       <td data-label="Run / Name" class="run-name-cell"><a class="run-link" href="{url}">{escape(name)}</a>
         <div class="run-id-sub"><span class="slug-badge"{slug_hidden}>{escape(slug)}</span>
           <span class="id-badge" title="{escape(run_id)}">{escape(short_id)}</span>
-          <span class="host-badge" data-field="host"{host_title}{host_hidden}>{escape(host_name)}</span></div></td>
+          <span class="host-badge" data-field="host"{mirror_state_attr}{host_title}{host_hidden}>{escape(host_name)}</span></div></td>
       {preview_cell}
       <td data-label="Status"><span class="badge" data-status="{escape(status)}">{escape(status)}</span></td>
       {topology_cell}
@@ -765,12 +800,35 @@ class ServiceRegistry:
         self._summary_cache: dict[Path, tuple[tuple, dict]] = {}
         self._run_id_cache: dict[Path, tuple[tuple, str | None]] = {}
         self._registered_dirs_cache: tuple[tuple[Path, _StatWatermark], list[Path]] | None = None
+        self._root_waiters: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
+
+    def wake_root_waiters(self) -> None:
+        """Immediately wake root dashboard SSE subscribers (call on event-loop thread)."""
+        for ev in list(self._root_waiters):
+            ev.set()
+
+    def wake_run(self, run_id: str) -> None:
+        """Immediately wake a loaded run's ObservationService and root dashboard SSE subscribers."""
+        self.wake_root_waiters()
+        hit = self._lookup_cached_service(run_id)
+        if hit is not None:
+            hit[1].wake()
+
+    def _runs_watermark(self) -> tuple[tuple[str, tuple[_StatWatermark, ...]], ...]:
+        return tuple(
+            (str(d), _summary_watermark(d))
+            for d in self._candidate_run_dirs()
+        )
 
     def is_single(self) -> bool:
         if (self.root / "manifest.json").is_file() or (self.root / "summary.json").is_file():
             return True
-        if (self.root / "hypergan.toml").is_file() or (self.root / "runs").is_dir():
+        if (
+            (self.root / MIRROR_ROOT_MARKER).is_file()
+            or (self.root / "hypergan.toml").is_file()
+            or (self.root / "runs").is_dir()
+        ):
             return False
         try:
             if self.root.is_dir() and any(
@@ -1581,10 +1639,33 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
             svc = single_service
         else:
             async def root_events():
-                yield sse('ready', {'status': 'ready'})
-                while True:
-                    await asyncio.sleep(15.0)
-                    yield sse('ping', {})
+                waiter = asyncio.Event()
+                registry._root_waiters.add(waiter)
+                try:
+                    last_sig = await asyncio.to_thread(registry._runs_watermark)
+                    yield sse('ready', {'status': 'ready'})
+                    last_ping = time.monotonic()
+                    while True:
+                        waiter.clear()
+                        new_sig = await asyncio.to_thread(registry._runs_watermark)
+                        if new_sig != last_sig:
+                            last_sig = new_sig
+                            runs = await asyncio.to_thread(registry._discover_runs)
+                            yield sse('runs', {'runs': runs})
+                            last_ping = time.monotonic()
+                            continue
+                        now = time.monotonic()
+                        if now - last_ping >= 15.0:
+                            yield sse('ping', {})
+                            last_ping = now
+                            continue
+                        sleep_for = min(poll_seconds, max(0.05, 15.0 - (now - last_ping)))
+                        try:
+                            await asyncio.wait_for(waiter.wait(), timeout=sleep_for)
+                        except asyncio.TimeoutError:
+                            pass
+                finally:
+                    registry._root_waiters.discard(waiter)
             return ClosingStream(root_events(), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 

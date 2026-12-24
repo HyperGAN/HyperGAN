@@ -44,6 +44,49 @@ def format_duration(seconds: Optional[Union[int, float]]) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
+_PUBLIC_MIRROR_FIELDS = (
+    "state",
+    "connected",
+    "remote_host",
+    "last_sync_at",
+    "last_heartbeat_at",
+    "events_offset",
+    "checkpoints_mirrored",
+    "bytes_received",
+    "lease_seconds",
+)
+
+
+def inspect_mirror_state(run_dir: Union[Path, str]) -> Optional[Dict[str, Any]]:
+    """Safely read mirror.json for a mirrored run; returns None on missing or corrupt JSON."""
+    try:
+        run_path = Path(run_dir).resolve()
+        mirror_path = run_path / "mirror.json"
+        if mirror_path.is_symlink() or not mirror_path.is_file():
+            return None
+        st = mirror_path.lstat()
+        if st.st_size > 65536:
+            return None
+        loaded = json.loads(mirror_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return None
+        return {
+            k: v
+            for k, v in loaded.items()
+            if isinstance(k, str) and "token" not in k.lower() and "secret" not in k.lower()
+        }
+    except Exception:
+        return None
+
+
+def public_mirror_summary(mirror_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return the safe public subset of mirror.json exposed by the Web Observatory."""
+    if not isinstance(mirror_state, dict):
+        return None
+    subset = {k: mirror_state[k] for k in _PUBLIC_MIRROR_FIELDS if k in mirror_state}
+    return subset or None
+
+
 def inspect_run_host(run_dir: Union[Path, str]) -> Dict[str, Any]:
     """Extract recorded hostname, PID, and whether the run belongs to a remote/cluster host."""
     import socket
@@ -53,6 +96,15 @@ def inspect_run_host(run_dir: Union[Path, str]) -> Dict[str, Any]:
     hostname: Optional[str] = None
     pid: Optional[int] = None
 
+    mirror_state = inspect_mirror_state(run_dir)
+    if mirror_state is not None:
+        mh = mirror_state.get("remote_host")
+        if isinstance(mh, str) and mh.strip():
+            hostname = mh.strip()
+        mp = mirror_state.get("remote_pid")
+        if isinstance(mp, int) and not isinstance(mp, bool) and mp > 0:
+            pid = mp
+
     lock_file = run_dir / ".run.lock"
     if lock_file.is_file():
         try:
@@ -60,12 +112,14 @@ def inspect_run_host(run_dir: Union[Path, str]) -> Dict[str, Any]:
             if raw_lock.startswith("{"):
                 lock_data = json.loads(raw_lock)
                 if isinstance(lock_data, dict):
-                    h = lock_data.get("hostname") or lock_data.get("host") or lock_data.get("node")
-                    if isinstance(h, str) and h.strip():
-                        hostname = h.strip()
-                    p = lock_data.get("pid")
-                    if isinstance(p, int):
-                        pid = p
+                    if hostname is None:
+                        h = lock_data.get("hostname") or lock_data.get("host") or lock_data.get("node")
+                        if isinstance(h, str) and h.strip():
+                            hostname = h.strip()
+                    if pid is None:
+                        p = lock_data.get("pid")
+                        if isinstance(p, int) and not isinstance(p, bool):
+                            pid = p
         except Exception:
             pass
 
@@ -153,6 +207,24 @@ def check_run_active(run_dir: Union[Path, str]) -> Tuple[bool, Optional[int]]:
                     is_active = True
         except Exception:
             pass
+
+    mirror_state = inspect_mirror_state(run_dir)
+    if mirror_state is not None:
+        if not is_active:
+            return False, None
+        mirror_live = (
+            mirror_state.get("connected") is True
+            and str(mirror_state.get("state") or "").strip().lower() == "live"
+        )
+        if not mirror_live:
+            return False, None
+        remote_pid = mirror_state.get("remote_pid")
+        pid_val = (
+            remote_pid
+            if isinstance(remote_pid, int) and not isinstance(remote_pid, bool) and remote_pid > 0
+            else None
+        )
+        return True, pid_val
 
     if not is_active:
         host_info = inspect_run_host(run_dir)
@@ -2080,6 +2152,8 @@ def stop_run(
     summary = read_summary_json(run_dir)
     manifest = _read_manifest_safe(run_dir)
     host_info = inspect_run_host(run_dir)
+    mirror_state = inspect_mirror_state(run_dir)
+    is_remote_or_mirrored = bool(host_info["remote"] or mirror_state is not None)
     is_active, pid = check_run_active(run_dir)
 
     if not is_active and not force:
@@ -2122,9 +2196,9 @@ def stop_run(
         except RuntimeError:
             pass
 
-    if pid is None and not host_info["remote"]:
+    if pid is None and not is_remote_or_mirrored:
         pid = find_live_pid_for_run(run_dir)
-    if pid is None and not force and receipt is None and not host_info["remote"]:
+    if pid is None and not force and receipt is None and not is_remote_or_mirrored:
         raise RuntimeError(f"Run '{run_dir.name}' holds .run.lock, but its live process PID could not be resolved.")
 
     run_id = (summary.get("run_id") if summary else None) or manifest.get("run_id") or run_dir.name
@@ -2138,7 +2212,7 @@ def stop_run(
 
     stopped_cleanly = not is_active
     signaled = False
-    if not host_info["remote"] and pid is not None and int(pid) != os.getpid():
+    if not is_remote_or_mirrored and pid is not None and int(pid) != os.getpid():
         can_signal = True
         lock_path = run_dir / ".run.lock"
         holds_lock = pid_has_file_open(int(pid), lock_path) if lock_path.exists() else None
@@ -2188,7 +2262,7 @@ def stop_run(
                 f"Run '{run_dir.name}' holds .run.lock, but PID {pid} is not the process holding it; "
                 "refusing to signal it."
             )
-    if force and not stopped_cleanly and not host_info["remote"]:
+    if force and not stopped_cleanly and not is_remote_or_mirrored:
         stopped_cleanly = not check_run_active(run_dir)[0]
 
     # Refresh summary and registry state
@@ -2196,6 +2270,9 @@ def stop_run(
     state_str = "stopped" if stopped_cleanly else "stopping"
     if stopped_cleanly:
         msg = f"Stopped {str(run_id)[:8]} ({slug or name}) [PID {pid}] cleanly."
+    elif mirror_state is not None:
+        target_host = mirror_state.get("remote_host") or host_info["hostname"] or "remote master"
+        msg = f"Submitted durable stop request for mirrored run {str(run_id)[:8]} on {target_host}."
     elif host_info["remote"]:
         msg = f"Submitted durable stop request for remote run {str(run_id)[:8]} on {host_info['hostname']}."
     else:
@@ -2209,7 +2286,7 @@ def stop_run(
         "run_dir": str(run_dir),
         "pid": int(pid) if pid is not None else None,
         "hostname": host_info["hostname"],
-        "remote": host_info["remote"],
+        "remote": is_remote_or_mirrored,
         "signaled": signaled,
         "message": msg,
     }
@@ -2349,9 +2426,11 @@ def remove_run(
 
     if active and force:
         host_info = inspect_run_host(run_dir)
-        if host_info["remote"]:
+        mirror_state = inspect_mirror_state(run_dir)
+        if host_info["remote"] or mirror_state is not None:
+            target_host = (mirror_state.get("remote_host") if mirror_state else None) or host_info["hostname"] or "remote master"
             raise RuntimeError(
-                f"Run '{run_dir.name}' is active on {host_info['hostname']}. Stop it there "
+                f"Run '{run_dir.name}' is active on {target_host}. Stop it there "
                 "(`hypergan stop`), wait for it to exit, then remove it."
             )
         stop_run(run_dir, force=True, cwd=cwd)

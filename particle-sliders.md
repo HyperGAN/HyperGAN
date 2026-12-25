@@ -98,7 +98,7 @@ RNG and initialization receipt without repeating initialization.
    Run the critic step and freeze the critic for the generator step. When
    computing the generator loss, call
    `backend.generator_backward(total_loss, opt_g, adversarial_loss)` before
-   stepping the generator. See the [one-update CPU test](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/tests/reference/test_host_backend.py).
+   stepping the generator. See the [one-update CPU test](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/tests/reference/test_host_backend.py).
 3. Record `backend.version()`, `backend.initializer_source()` and
    `backend.sources_sha256()` alongside the resolved recipe. The latter
    digest covers the Python files for checkpoint compatibility. For an

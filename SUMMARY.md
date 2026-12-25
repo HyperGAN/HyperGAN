@@ -28,6 +28,8 @@
 
 * [Web Observatory, Local Browser & Streaming API (`hypergan view`)](local-web.md)
 
+* [Detached Remote Mirror (`hypergan mirror`)](remote-mirror.md)
+
 * [Observe a run and request a checkpoint](observation.md)
 
 * [Recover training runs](recovery.md)

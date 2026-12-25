@@ -155,9 +155,9 @@ Inside a `ReplicatedIsland`:
 
 Ready-to-use profiles live in `examples/execution/` (see [execution profiles](execution-profiles.md)):
 
-- [federated-local-2gpu.toml](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/examples/execution/federated-local-2gpu.toml): local 2-GPU separate-process loopback TCP mirror (`role = "local"`, `islands = ["0", "1"]`).
-- [federated-master.toml](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/examples/execution/federated-master.toml): 2-GPU NCCL Master island serving TCP on `0.0.0.0:29600` (scale to multi-node megaclusters with `execution.nodes > 1` and `execution.rendezvous = "tcp://<node-0>:29500"`).
-- [federated-worker.toml](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/examples/execution/federated-worker.toml): remote 2-GPU NCCL Worker island connecting to `tcp://127.0.0.1:29600`.
+- [federated-local-2gpu.toml](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/execution/federated-local-2gpu.toml): local 2-GPU separate-process loopback TCP mirror (`role = "local"`, `islands = ["0", "1"]`).
+- [federated-master.toml](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/execution/federated-master.toml): 2-GPU NCCL Master island serving TCP on `0.0.0.0:29600` (scale to multi-node megaclusters with `execution.nodes > 1` and `execution.rendezvous = "tcp://<node-0>:29500"`).
+- [federated-worker.toml](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/execution/federated-worker.toml): remote 2-GPU NCCL Worker island connecting to `tcp://127.0.0.1:29600`.
 
 ---
 
@@ -278,7 +278,7 @@ hypergan schema --section federated --json
 hypergan train --help
 ```
 
-See [configuration](configuration.md) and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/GLOSSARY.md) for the complete model-file and execution-profile schemas.
+See [configuration](configuration.md) and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/GLOSSARY.md) for the complete model-file and execution-profile schemas.
 
 ### Run artifacts and telemetry
 
@@ -291,7 +291,7 @@ During federated runs, HyperGAN writes:
 
 ### Dual-GPU diagnostic benchmark
 
-[scripts/benchmark_federated_2gpu.py](https://github.com/HyperGAN/HyperGAN/blob/9d2139a5688cff956dd96f42f010b0c7bace553b/scripts/benchmark_federated_2gpu.py) runs a fixed-initialization, equal-`effective_steps`, VRAM-headroom-guarded comparison of `single_gpu` vs `delta_sgd`, `weight_average`, and `delayed_nesterov` (and optionally Inception FID via `--eval-fid`). Inspect the execution plan without allocating GPUs:
+[scripts/benchmark_federated_2gpu.py](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/scripts/benchmark_federated_2gpu.py) runs a fixed-initialization, equal-`effective_steps`, VRAM-headroom-guarded comparison of `single_gpu` vs `delta_sgd`, `weight_average`, and `delayed_nesterov` (and optionally Inception FID via `--eval-fid`). Inspect the execution plan without allocating GPUs:
 
 ```sh
 python scripts/benchmark_federated_2gpu.py --plan
@@ -384,7 +384,7 @@ hypergan join "tls://<master-host>:29600?pin=sha256:<64hex>" \
 
 ## Observatory Swarm Dashboard
 
-When the Web Observatory viewer is enabled on Master, federated runs automatically expose a live **Swarm** section alongside Learning Curves and Evaluations:
+When the Web Observatory viewer is enabled on Master, federated runs automatically expose a live **Swarm** section alongside Learning Curves and Evaluations (for detached cloud Masters without local browser access, stream the Master's run directory—including live `federated.json` Swarm telemetry—to a local Observatory via `--mirror`; see [Detached remote mirror](remote-mirror.md)):
 
 - **Live Swarm endpoint & SSE**: Master updates `<run_dir>/federated.json` (served at `GET /api/v1/runs/{run_id}/federated` and pushed via coalescable SSE `'federated'` events) with coordinator phase, `summary`, `master` stats, `guard` MAD thresholds, `recent_events`, and the live `workers` roster.
 - **Swarm topology & KPIs**: Tracks total active GPUs (`federated/total_gpus`), active islands, effective steps vs Master steps, trailing effective throughput (`federated/effective_steps_per_second`) and speedup vs Master (`federated/speedup_ratio`, smoothed over a trailing window of at least two `sync_every_steps` cycles, bounded to `[25, 1000]` samples), pending queue depth (`federated/queue_depth`), dropped/quarantined worker counts (`federated/workers_dropped`, `federated/workers_quarantined`), and mean worker RTT (`federated/mean_worker_rtt_ms`).

@@ -12,7 +12,7 @@ Run everything from the repository root after `python -m pip install -e '.[dev,t
 | `playbooks/` | User journeys through the CLI and Python API (new, validate, train, inspect, sample, build, rm). | `train`, `web` |
 | `e2e/` | Multi-device acceptance suite (Issue #186): replicated profiles, aggregation, multi-node TCP, qualification. | `train` |
 | `e2e_integration/` | Foldlite DB reducer integration. | `reducers`, `web` |
-| `web/` | Viewer HTTP API and local service. | `web`, `httpx` |
+| `web/` | Viewer HTTP API and local service. | `web`, `httpx`, `httpx2` (Starlette `TestClient`) |
 | `browser/` | Headless Chromium checks of the viewer. | `web`, `playwright` |
 | `reducers/` | Shared Foldlite reducers. | `reducers` |
 | `cuda/` | Native CUDA and two-GPU NCCL tests. Never skip missing hardware: they fail without GPUs. | CUDA runtime, GPUs |

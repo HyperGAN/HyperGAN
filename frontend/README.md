@@ -57,7 +57,7 @@ npm run --prefix frontend build
 npm run --prefix frontend check
 ```
 
-Node 22 was used for local validation. `package-lock.json` pins ECharts 6.1.0,
+CI rebuilds and tests with Node 26. `package-lock.json` pins ECharts 6.1.0,
 esbuild 0.28.2 and transitive dependencies. `build.mjs` produces the bundled
 `app.js` plus upstream license/notice texts in `src/hypergan/web_assets`;
 `--check` compares bytes without changing them. Browser runtime has no npm

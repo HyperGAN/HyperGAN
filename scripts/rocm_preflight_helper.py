@@ -784,7 +784,7 @@ def format_preflight_report(
         "",
         "## 2. Venv Setup & PyTorch ROCm Wheel Install",
         f"- **Virtual Environment**: `{install_data.get('venv_path', sys.prefix)}`",
-        f"- **Wheel Index URL**: `{install_data.get('wheel_url', 'https://download.pytorch.org/whl/rocm6.2.4')}`",
+        f"- **Wheel Index URL**: `{install_data.get('wheel_url', 'https://download.pytorch.org/whl/rocm10.2')}`",
         f"- **PyTorch ROCm Package**: `{install_data.get('torch_version', 'unknown')}`",
         f"- **Torchvision Package**: `{install_data.get('torchvision_version', 'unknown')}`",
         f"- **HyperGAN Core**: `{install_data.get('hypergan_version', _hypergan_version())} (editable with --no-deps)`",
@@ -961,7 +961,7 @@ def run_preflight_pipeline(
         tv_version = "unavailable"
     install_data = {
         "venv_path": sys.prefix,
-        "wheel_url": os.environ.get("TORCH_ROCM_WHEEL_URL", "https://download.pytorch.org/whl/rocm6.2.4"),
+        "wheel_url": os.environ.get("TORCH_ROCM_WHEEL_URL", "https://download.pytorch.org/whl/rocm10.2"),
         "torch_version": getattr(torch, "__version__", "unknown"),
         "torchvision_version": tv_version,
         "hypergan_version": _hypergan_version(),

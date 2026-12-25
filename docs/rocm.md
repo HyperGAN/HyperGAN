@@ -62,9 +62,7 @@ Official PyTorch ROCm wheels target the following GFX architectures:
 *Note on RDNA 3 Consumer GPUs*: For consumer RDNA3 cards (e.g. RX 7900 XTX) running ROCm, export `HSA_OVERRIDE_GFX_VERSION=11.0.0` if the driver does not natively recognize the PCI revision ID.
 
 ### 2.4 Python Interpreter Compatibility
-Official PyTorch ROCm wheels on `download.pytorch.org/whl/rocm6.2` are prebuilt for:
-- Python 3.9, 3.10, 3.11, and 3.12 (`cp39` through `cp312`).
-- Python 3.14 does not currently host official prebuilt ROCm wheels on PyTorch's index.
+Official PyTorch 2.16.0 ROCm wheels on `download.pytorch.org/whl/rocm10.2` are prebuilt for Linux x86-64 and Python 3.11 through 3.15. HyperGAN supports Python 3.11 through 3.14.
 
 ---
 
@@ -96,9 +94,9 @@ HyperGAN ships an idempotent, automated preflight script (`scripts/rocm_prefligh
 ### 3.3 Environment Variables
 | Variable | Description | Default |
 |---|---|---|
-| `TORCH_ROCM_WHEEL_URL` | PyTorch ROCm wheel index repository URL | `https://download.pytorch.org/whl/rocm6.2` |
-| `TORCH_VERSION` | PyTorch package version string | `2.5.1+rocm6.2` |
-| `TORCHVISION_VERSION` | Torchvision package version string | `0.20.1+rocm6.2` |
+| `TORCH_ROCM_WHEEL_URL` | PyTorch ROCm wheel index repository URL | `https://download.pytorch.org/whl/rocm10.2` |
+| `TORCH_VERSION` | PyTorch package version string | `2.16.0+rocm10.2` |
+| `TORCHVISION_VERSION` | Torchvision package version string | `0.29.2` |
 | `HSA_OVERRIDE_GFX_VERSION` | AMD HSA GFX architecture override (e.g. `11.0.0` for RX 7900 XTX) | Unset |
 
 ### 3.4 Expected Runtime
@@ -118,7 +116,7 @@ The preflight tool generates `rocm_preflight_report.md` inside `--output-dir` co
    - Detected GPU GFX architecture and available SMI management tool (`amd-smi` vs `rocm-smi`).
 2. **Section 2: Venv Setup & Wheel Installation**:
    - Virtualenv directory, Python version.
-   - Installed PyTorch ROCm wheel (`torch==2.5.1+rocm6.2`) and `torchvision`.
+   - Installed PyTorch ROCm wheel (`torch==2.16.0+rocm10.2`) and `torchvision`.
    - HyperGAN editable installation with optional extras (`[train,image,cifar,fid,test]`).
 3. **Section 3: Sanity Check**:
    - Query results for `torch.version.hip`, device count, device name, and `gcnArchName`.
@@ -205,7 +203,7 @@ The following 10 open questions cannot be resolved without physical AMD hardware
    - *Question*: Are the ROCm kernel modules (`amdgpu`, `amdkfd`) loaded, does `/dev/kfd` exist with user read/write permissions (`video`/`render` group), and what is the exact hardware GFX architecture (`gfx1100`, `gfx90a`, `gfx942`)?
    - *Mapped Preflight Section*: **Section 1: Environment Checks**
 2. **PyTorch ROCm Wheel Version & Compatibility**:
-   - *Question*: Does the target PyTorch ROCm wheel (`torch==2.5.1+rocm6.2` from `https://download.pytorch.org/whl/rocm6.2`) install cleanly alongside matching `torchvision==0.20.1+rocm6.2`, and do HyperGAN dependencies install without binary symbol collisions?
+   - *Question*: Does the target PyTorch ROCm wheel (`torch==2.16.0+rocm10.2` from `https://download.pytorch.org/whl/rocm10.2`) install cleanly alongside `torchvision==0.29.2`, and do HyperGAN dependencies install without binary symbol collisions?
    - *Mapped Preflight Section*: **Section 2: Venv Setup & Wheel Install**
 3. **HIP Runtime Identity & Core Tensor Kernels**:
    - *Question*: What exact values are returned by `torch.version.hip`, `torch.cuda.get_device_name(0)`, and `properties.gcnArchName`? Do standard FP32 `matmul` and `conv2d` forward/backward passes on `cuda:0` match CPU reference tensors within numerical tolerance (`1e-3`)?

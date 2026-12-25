@@ -291,7 +291,7 @@ def test_train_and_resume_mirror_flags_and_no_raw_token(subcmd):
     assert defaults.mirror_checkpoints == "latest"
     assert defaults.mirror_token_file is None
     assert defaults.mirror_ca_cert is None
-    assert defaults.mirror_drain_timeout == DEFAULT_DRAIN_TIMEOUT == 5.0
+    assert defaults.mirror_drain_timeout == DEFAULT_DRAIN_TIMEOUT == 30.0
 
     parsed = parser.parse_args(
         [
@@ -414,7 +414,7 @@ def test_train_and_resume_cli_mirror_fallback_and_viewer_suppression(tmp_path, m
         url="https://env-mirror.example.com",
         checkpoints="bundle",
         cert_pin=VALID_PIN,
-        drain_timeout=5.0,
+        drain_timeout=30.0,
     )
 
     # 2. `resume` with explicit `--mirror` also suppresses local viewer autostart by default.

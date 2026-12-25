@@ -124,7 +124,7 @@ def test_ports_and_protocol_constants():
     assert DEFAULT_HEARTBEAT_INTERVAL == 5.0
     assert DEFAULT_CHUNK_SIZE == 2 * 1024 * 1024
     assert MAX_EVENT_BATCH_BYTES == 256 * 1024
-    assert DEFAULT_DRAIN_TIMEOUT == 5.0
+    assert DEFAULT_DRAIN_TIMEOUT == 30.0
 
 
 def test_frozen_config_validation_and_secret_redaction():
@@ -242,6 +242,7 @@ def test_validate_run_id_rejects_unsafe(bad_id):
         "previews/000000000001-att1-step00000010-abc/real.png",
         "artifacts/index.json",
         "artifacts/sample-1.png",
+        "artifacts/report.md",
         "samples/grid.png",
         "checkpoints/latest.json",
         "checkpoints/att1-step-00000100-abcdef123456/manifest.json",

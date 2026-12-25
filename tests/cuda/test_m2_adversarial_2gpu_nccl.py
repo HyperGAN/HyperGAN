@@ -61,7 +61,8 @@ from hypergan.config import resolve_config
 mode, rank, uri, out_path = sys.argv[1:5]
 rank = int(rank)
 torch.cuda.set_device(rank)
-dist.init_process_group("nccl", init_method=uri, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+dist.init_process_group("nccl", init_method=uri, rank=rank, world_size=2, timeout=timedelta(seconds=30),
+                        device_id=torch.device("cuda", rank))
 
 try:
     if mode == "heterogeneous_cuda":

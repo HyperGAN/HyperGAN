@@ -40,7 +40,7 @@ torch.backends.cudnn.benchmark = False
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 dist.init_process_group('nccl', init_method=(root / 'store').as_uri(), rank=rank,
-                        world_size=2, timeout=timedelta(seconds=30))
+                        world_size=2, timeout=timedelta(seconds=30), device_id=torch.device('cuda', rank))
 try:
     config = resolve_config({
         'training': {'device': 'cuda', 'batch_size': 4, 'steps': 2, 'seed': 42},

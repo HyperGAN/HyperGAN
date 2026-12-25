@@ -34,9 +34,11 @@ def run(args):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     started = time.monotonic()
+    # Torch 2.15+ binds an NCCL group to device_id, not to the current device.
+    options = {'device_id': torch.device('cuda', args.local_rank)} if device == 'cuda' else {}
     dist.init_process_group(args.backend, init_method=args.rendezvous,
                             rank=rank, world_size=world_size,
-                            timeout=timedelta(seconds=25))
+                            timeout=timedelta(seconds=25), **options)
     try:
         batch_size = 4 * world_size
         config = resolve_config({

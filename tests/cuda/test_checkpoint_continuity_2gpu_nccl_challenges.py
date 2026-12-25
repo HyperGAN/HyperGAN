@@ -116,7 +116,8 @@ torch.use_deterministic_algorithms(True)
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
-dist.init_process_group("nccl", init_method=uri, rank=rank, world_size=2, timeout=timedelta(seconds=35))
+dist.init_process_group("nccl", init_method=uri, rank=rank, world_size=2, timeout=timedelta(seconds=35),
+                        device_id=torch.device("cuda", rank))
 try:
     cfg = json.loads(Path(cfg_path).read_text())
 

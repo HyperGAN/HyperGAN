@@ -18,6 +18,7 @@ import pytest
 from hypergan import run_requests
 from hypergan.checkpoints import _prune_run_checkpoints, prune_checkpoints
 from hypergan.mirror import (
+    DEFAULT_DRAIN_TIMEOUT,
     HEADER_CHUNK_SHA256,
     HEADER_OFFSET,
     HEADER_PROTOCOL_VERSION,
@@ -181,6 +182,7 @@ class MockMirrorServer:
         self.uploaded_paths: list[str] = []
         self.chunk_events: list[tuple[str, int, int]] = []
         self.event_arrival_times: list[tuple[float, int]] = []
+        self.timeline: list[tuple[str, Any]] = []
         self.fail_after_n_chunks: int | None = None
         self._chunk_counter: int = 0
         self._server_stop = threading.Event()
@@ -314,6 +316,7 @@ class MockMirrorServer:
                         )
                         with outer.lock:
                             outer.counts["state"] += 1
+                            outer.timeline.append(("state", list(resp.get("written", []))))
                         self._send_json(200, resp)
                         return
 
@@ -372,6 +375,7 @@ class MockMirrorServer:
                         )
                         with outer.lock:
                             outer.counts["artifact_commit"] += 1
+                            outer.timeline.append(("artifact_commit", resp.get("path")))
                         self._send_json(200, resp)
                         return
 
@@ -413,6 +417,7 @@ class MockMirrorServer:
                         )
                         with outer.lock:
                             outer.counts["finish"] += 1
+                            outer.timeline.append(("finish", body.get("status", "complete")))
                         self._send_json(200, resp)
                         return
 
@@ -1231,3 +1236,316 @@ def test_run_controller_skips_mirror_for_follower_and_federated_worker():
         execution=SimpleNamespace(_federated_config=SimpleNamespace(role="master")),
         node_rank=0,
     ) is not None
+
+
+# ---------------------------------------------------------------------------
+# 9. End-of-run rapid preview PNG + artifacts/index.json burst drain regressions
+# ---------------------------------------------------------------------------
+
+
+def _write_preview_card(
+    run_dir: Path,
+    *,
+    seq: int,
+    step: int,
+    name: str,
+    png_payload: bytes,
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    gen_name = f"{seq:012d}-0001-att-step{step:08d}-{name}"
+    gen_dir = run_dir / "previews" / gen_name
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    png_path = gen_dir / "grid.png"
+    png_path.write_bytes(png_payload)
+    png_sha = _sha256(png_payload)
+    preview_doc = {
+        "schema_version": 1,
+        "step": step,
+        "name": name,
+        "image_grid": {
+            "path": f"previews/{gen_name}/grid.png",
+            "bytes": len(png_payload),
+            "sha256": png_sha,
+            "media_type": "image/png",
+        },
+    }
+    preview_json_bytes = (json.dumps(preview_doc, separators=(",", ":")) + "\n").encode("utf-8")
+    (gen_dir / "preview.json").write_bytes(preview_json_bytes)
+    record = {
+        "schema_version": 1,
+        "step": step,
+        "name": name,
+        "path": f"previews/{gen_name}/preview.json",
+        "bytes": len(preview_json_bytes),
+        "sha256": _sha256(preview_json_bytes),
+        "image_grid": preview_doc["image_grid"],
+    }
+    atomic_json(gen_dir / "manifest.json", record)
+    records.append(record)
+    atomic_json(
+        run_dir / "previews" / "index.json",
+        {
+            "schema_version": 1,
+            "kind": "ema-preview-index",
+            "run_id": "run-burst",
+            "previews": list(records),
+        },
+    )
+    return record
+
+
+def test_rapid_end_of_run_preview_and_artifact_burst_flushes_before_finish(tmp_path):
+    """Regression: rapid end-of-run preview PNG + artifacts/index.json burst followed
+    immediately by close() must flush 100% of PNGs, artifacts, and updated indexes
+    strictly before /finish (using default 30s drain timeout)."""
+    master_dir = tmp_path / "master_burst"
+    master_dir.mkdir()
+    mirror_root = tmp_path / "mirror_burst"
+    run_id = "run-end-burst"
+    attempt_id = "0001-att"
+    cat_rev, _ = _make_catalog(master_dir)
+
+    journal = EventJournal(master_dir)
+    journal.append(
+        {
+            "schema_version": 2,
+            "event": "start",
+            "run_id": run_id,
+            "catalog": cat_rev,
+            "attempt_id": attempt_id,
+            "sequence": 1,
+            "step": 0,
+            "seconds": 0.0,
+        }
+    )
+    atomic_json(
+        master_dir / "manifest.json",
+        {"schema_version": 1, "run_id": run_id, "attempt_id": attempt_id, "metrics_catalog": cat_rev, "steps": 1, "status": "running"},
+    )
+
+    # Step 1: initial 2 preview PNGs + initial artifact (later overwritten at step 10).
+    preview_records: list[dict[str, Any]] = []
+    expected_pngs: dict[str, bytes] = {}
+    for idx, name in enumerate(("minimap", "scorecard"), start=1):
+        png_bytes = b"\x89PNG\r\n\x1a\n" + f"step1-{name}-".encode("ascii") * 512
+        rec = _write_preview_card(master_dir, seq=idx, step=1, name=name, png_payload=png_bytes, records=preview_records)
+        expected_pngs[rec["image_grid"]["path"]] = png_bytes
+
+    artifacts_dir = master_dir / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    lb_v1 = json.dumps({"version": 1, "step": 1, "entries": ["baseline"]}).encode("utf-8")
+    (artifacts_dir / "leaderboard.json").write_bytes(lb_v1)
+    artifact_records: dict[str, dict[str, Any]] = {
+        "leaderboard_json": {
+            "path": "artifacts/leaderboard.json",
+            "bytes": len(lb_v1),
+            "sha256": _sha256(lb_v1),
+            "role": "measurement",
+            "modality": "document",
+            "media_type": "application/json",
+        }
+    }
+    atomic_json(artifacts_dir / "index.json", {"schema_version": 1, "artifacts": dict(artifact_records)})
+
+    with MockMirrorServer(mirror_root, token="burst-tok") as server:
+        # Use default MirrorConfig drain_timeout (must be 30.0s).
+        cfg = MirrorConfig(url=server.url, checkpoints="none", token="burst-tok")
+        assert cfg.drain_timeout == DEFAULT_DRAIN_TIMEOUT == 30.0
+
+        pub = MirrorPublisher(master_dir, cfg, run_id=run_id, telemetry_min_interval=0.05)
+        pub.start()
+        try:
+            mirrored = mirror_root / run_id
+            assert _wait_until(
+                lambda: (mirrored / "previews" / "index.json").is_file()
+                and (mirrored / "artifacts" / "index.json").is_file()
+                and (mirrored / "artifacts" / "leaderboard.json").is_file(),
+                timeout=5.0,
+            )
+
+            # Simulate slow WAN/SSH tunnel RTT on chunk uploads during the final burst!
+            server.chunk_delay_seconds = 0.05
+
+            # Final step-10 rapid burst: 4 new PNG previews + overwritten leaderboard.json
+            # + new best_rules.json + new leaderboard.md + updated previews/index.json &
+            # artifacts/index.json + terminal event/manifest -> IMMEDIATE close()!
+            for idx, name in enumerate(("minimap", "chess", "scorecard", "leaderboard"), start=3):
+                png_bytes = b"\x89PNG\r\n\x1a\n" + f"step10-{name}-".encode("ascii") * 640
+                rec = _write_preview_card(master_dir, seq=idx, step=10, name=name, png_payload=png_bytes, records=preview_records)
+                expected_pngs[rec["image_grid"]["path"]] = png_bytes
+
+            lb_v2 = json.dumps({"version": 2, "step": 10, "entries": ["baseline", "cma-es", "particlegan"]}).encode("utf-8")
+            rules_final = json.dumps({"step": 10, "rules": {"ore_rate": 1.25}}).encode("utf-8")
+            lb_md = b"# Final Leaderboard\n\n- step 10 complete\n"
+            (artifacts_dir / "leaderboard.json").write_bytes(lb_v2)
+            (artifacts_dir / "best_rules_final.json").write_bytes(rules_final)
+            (artifacts_dir / "leaderboard.md").write_bytes(lb_md)
+            artifact_records["leaderboard_json"] = {
+                "path": "artifacts/leaderboard.json",
+                "bytes": len(lb_v2),
+                "sha256": _sha256(lb_v2),
+                "role": "measurement",
+                "modality": "document",
+                "media_type": "application/json",
+            }
+            artifact_records["best_rules_final"] = {
+                "path": "artifacts/best_rules_final.json",
+                "bytes": len(rules_final),
+                "sha256": _sha256(rules_final),
+                "role": "sample",
+                "modality": "document",
+                "media_type": "application/json",
+            }
+            artifact_records["leaderboard_md"] = {
+                "path": "artifacts/leaderboard.md",
+                "bytes": len(lb_md),
+                "sha256": _sha256(lb_md),
+                "role": "measurement",
+                "modality": "document",
+                "media_type": "text/markdown",
+            }
+            atomic_json(artifacts_dir / "index.json", {"schema_version": 1, "artifacts": dict(artifact_records)})
+
+            journal.append(
+                {
+                    "schema_version": 2,
+                    "event": "complete",
+                    "run_id": run_id,
+                    "catalog": cat_rev,
+                    "attempt_id": attempt_id,
+                    "sequence": 2,
+                    "step": 10,
+                    "seconds": 10.0,
+                }
+            )
+            atomic_json(
+                master_dir / "manifest.json",
+                {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "attempt_id": attempt_id,
+                    "metrics_catalog": cat_rev,
+                    "steps": 10,
+                    "preview_count": len(preview_records),
+                    "status": "complete",
+                },
+            )
+            atomic_json(master_dir / "summary.json", {"run_id": run_id, "step": 10, "status": "complete"})
+
+            # Call close() IMMEDIATELY with zero sleep and no extra notify()!
+            final_status = pub.close(final_status="complete", reason="done")
+        finally:
+            pub.close(drain_timeout=0.5)
+
+        assert final_status["closed"] is True
+        mirrored = mirror_root / run_id
+
+        # 1. 100% of preview PNGs (6/6) arrived byte-exact on Mirror.
+        assert len(expected_pngs) == 6
+        for rel_png, raw_png in expected_pngs.items():
+            target = mirrored / rel_png
+            assert target.is_file(), f"Missing mirrored preview PNG: {rel_png}"
+            assert target.read_bytes() == raw_png
+
+        # 2. Updated previews/index.json has all 6 entries and every referenced file exists.
+        mirrored_prev_idx = json.loads((mirrored / "previews" / "index.json").read_text(encoding="utf-8"))
+        assert len(mirrored_prev_idx["previews"]) == 6
+        for entry in mirrored_prev_idx["previews"]:
+            assert (mirrored / entry["path"]).is_file()
+            assert (mirrored / entry["image_grid"]["path"]).is_file()
+
+        # 3. 100% of artifacts (including overwritten leaderboard.json & new .md) + updated artifacts/index.json arrived!
+        assert (mirrored / "artifacts" / "leaderboard.json").read_bytes() == lb_v2
+        assert (mirrored / "artifacts" / "best_rules_final.json").read_bytes() == rules_final
+        assert (mirrored / "artifacts" / "leaderboard.md").read_bytes() == lb_md
+        mirrored_art_idx = json.loads((mirrored / "artifacts" / "index.json").read_text(encoding="utf-8"))
+        assert set(mirrored_art_idx["artifacts"].keys()) == {"leaderboard_json", "best_rules_final", "leaderboard_md"}
+        assert mirrored_art_idx["artifacts"]["leaderboard_json"]["sha256"] == _sha256(lb_v2)
+
+        # 4. Byte-exact events.jsonl & finished mirror.json.
+        assert (mirrored / "events.jsonl").read_bytes() == (master_dir / "events.jsonl").read_bytes()
+        mirror_doc = json.loads((mirrored / MIRROR_STATE_FILE).read_text(encoding="utf-8"))
+        assert mirror_doc["state"] == "finished"
+        assert mirror_doc["connected"] is False
+
+        # 5. Strict ordering proof: every PNG/artifact commit AND updated index.json landed BEFORE /finish!
+        finish_indices = [i for i, (kind, _) in enumerate(server.timeline) if kind == "finish"]
+        assert len(finish_indices) == 1
+        finish_pos = finish_indices[0]
+
+        last_preview_idx_pos = max(
+            i for i, (kind, val) in enumerate(server.timeline)
+            if kind == "state" and "previews/index.json" in val
+        )
+        last_artifact_idx_pos = max(
+            i for i, (kind, val) in enumerate(server.timeline)
+            if kind == "state" and "artifacts/index.json" in val
+        )
+        last_png_commit_pos = max(
+            i for i, (kind, val) in enumerate(server.timeline)
+            if kind == "artifact_commit" and isinstance(val, str) and val.endswith(".png")
+        )
+        last_art_commit_pos = max(
+            i for i, (kind, val) in enumerate(server.timeline)
+            if kind == "artifact_commit" and isinstance(val, str) and val.startswith("artifacts/")
+        )
+        assert last_png_commit_pos < last_preview_idx_pos < finish_pos
+        assert last_art_commit_pos < last_artifact_idx_pos < finish_pos
+
+
+def test_end_of_run_drain_recovers_from_transient_chunk_failure(tmp_path):
+    """Transient HTTP 503 during close() drain must retry and still flush 100% of PNGs + indexes before /finish."""
+    master_dir = tmp_path / "master_drain_retry"
+    master_dir.mkdir()
+    mirror_root = tmp_path / "mirror_drain_retry"
+    run_id = "run-drain-retry"
+
+    preview_records: list[dict[str, Any]] = []
+    expected_pngs: dict[str, bytes] = {}
+    for idx, name in enumerate(("card_a", "card_b"), start=1):
+        # 12 KiB PNG split across 3 x 4 KiB chunks so transient failure hits mid-upload during drain.
+        png_bytes = b"\x89PNG\r\n\x1a\n" + os.urandom(12 * 1024)
+        rec = _write_preview_card(master_dir, seq=idx, step=10, name=name, png_payload=png_bytes, records=preview_records)
+        expected_pngs[rec["image_grid"]["path"]] = png_bytes
+
+    artifacts_dir = master_dir / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    report_bytes = b'{"ok": true, "step": 10}\n'
+    (artifacts_dir / "report.json").write_bytes(report_bytes)
+    atomic_json(
+        artifacts_dir / "index.json",
+        {
+            "schema_version": 1,
+            "artifacts": {
+                "report": {
+                    "path": "artifacts/report.json",
+                    "bytes": len(report_bytes),
+                    "sha256": _sha256(report_bytes),
+                    "role": "measurement",
+                    "modality": "document",
+                    "media_type": "application/json",
+                }
+            },
+        },
+    )
+
+    with MockMirrorServer(mirror_root) as server:
+        # Inject one transient 503 on the 2nd chunk during close() drain.
+        server.fail_after_n_chunks = 2
+        cfg = MirrorConfig(url=server.url, checkpoints="none")
+        pub = MirrorPublisher(master_dir, cfg, run_id=run_id, chunk_size=4096, telemetry_min_interval=0.05)
+        pub.start()
+        try:
+            # Immediately close right after start(): exercises register -> drain -> 503 retry -> index -> finish!
+            pub.close(final_status="complete")
+        finally:
+            pub.close(drain_timeout=0.5)
+
+        mirrored = mirror_root / run_id
+        for rel_png, raw_png in expected_pngs.items():
+            assert (mirrored / rel_png).read_bytes() == raw_png
+        mirrored_prev_idx = json.loads((mirrored / "previews" / "index.json").read_text(encoding="utf-8"))
+        assert len(mirrored_prev_idx["previews"]) == 2
+        assert (mirrored / "artifacts" / "report.json").read_bytes() == report_bytes
+        assert (mirrored / "artifacts" / "index.json").is_file()
+        assert json.loads((mirrored / MIRROR_STATE_FILE).read_text(encoding="utf-8"))["state"] == "finished"

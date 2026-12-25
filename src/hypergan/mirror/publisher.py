@@ -201,6 +201,60 @@ def _extract_preview_references(raw_index_bytes: bytes, run_dir: Path) -> list[s
     return refs
 
 
+def _normalize_artifact_ref(raw_path: str, run_dir: Path) -> str | None:
+    """Resolve an artifact path from ``artifacts/index.json`` to a run-relative POSIX path."""
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    norm = raw_path.replace("\\", "/")
+    if not norm.startswith("/") and ":" not in norm:
+        rel = norm
+    else:
+        local_prefix = run_dir.as_posix().rstrip("/") + "/"
+        if norm.startswith(local_prefix):
+            rel = norm[len(local_prefix) :]
+        else:
+            parts = PurePosixPath(norm).parts
+            if "artifacts" in parts:
+                rel = "/".join(parts[parts.index("artifacts") :])
+            else:
+                return None
+    try:
+        return validate_relative_path(rel)
+    except MirrorProtocolError:
+        return None
+
+
+def _extract_artifact_references(raw_index_bytes: bytes, run_dir: Path) -> list[str]:
+    """Return all allowlisted relative artifact file paths referenced by ``artifacts/index.json``."""
+    try:
+        doc = json.loads(raw_index_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    artifacts = doc.get("artifacts")
+    entries: list[Any]
+    if isinstance(artifacts, dict):
+        entries = list(artifacts.values())
+    elif isinstance(artifacts, list):
+        entries = artifacts
+    else:
+        return []
+    refs: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_ref = entry.get("path")
+        if not isinstance(raw_ref, str):
+            continue
+        rel = _normalize_artifact_ref(raw_ref, run_dir)
+        if rel is not None and rel != "artifacts/index.json" and rel not in seen:
+            seen.add(rel)
+            refs.append(rel)
+    return refs
+
+
 def _read_json_file(path: Path) -> dict[str, Any] | None:
     try:
         if path.is_symlink() or not path.is_file():
@@ -557,9 +611,9 @@ class MirrorPublisher:
         self._expired_pins: set[str] = set()
         self._offline_pin_exhausted: bool = False
 
-        # Per-lane stat/sha256 caches (each lane uses its own dict -> zero lock contention).
-        self._lane1_stat_cache: dict[str, tuple[int, int, str]] = {}
-        self._lane2_stat_cache: dict[str, tuple[int, int, str]] = {}
+        # Per-lane stat/sha256 caches: (st_ino, st_mtime_ns, st_size, sha256) -> zero lock contention.
+        self._lane1_stat_cache: dict[str, tuple[int, int, int, str]] = {}
+        self._lane2_stat_cache: dict[str, tuple[int, int, int, str]] = {}
 
         # Observability counters (secret-free).
         self._bytes_sent: int = 0
@@ -702,7 +756,7 @@ class MirrorPublisher:
                 self._final_reason = str(reason) if reason is not None else None
                 now = time.monotonic()
                 self._close_deadline = now + eff_timeout
-                self._finish_reserve = min(1.0, eff_timeout * 0.25)
+                self._finish_reserve = min(3.0, eff_timeout * 0.25)
                 l1 = self._lane1_thread
                 l2 = self._lane2_thread
         if already_done:
@@ -951,6 +1005,9 @@ class MirrorPublisher:
         try:
             if self._deadline_exceeded():
                 return
+            # Clear stat cache so any rapid end-of-run writes (even within the same mtime tick)
+            # are freshly scanned and enqueued before Lane 2 drains and /finish is sent.
+            self._lane1_stat_cache.clear()
             session_id = self._current_session_id()
             if session_id is None:
                 try:
@@ -960,6 +1017,7 @@ class MirrorPublisher:
                     return
 
             # Phase 1: Flush catalogs, remaining events.jsonl, and current state snapshots
+            # (also enqueuing newly written preview PNGs & artifacts referenced by index.json)
             # BEFORE Lane 2 commits final checkpoints (so validate_event_boundary passes).
             try:
                 self._lane1_sync_once(session_id, closing=True)
@@ -979,23 +1037,86 @@ class MirrorPublisher:
             self._lane1_flushed_events.set()
             self._lane2_wake.set()
 
-            # Phase 2: Wait for Lane 2 to finish uploading pending previews/bundles/checkpoints
-            # while reserving time for final metadata sync + /finish.
-            l2_wait = (self._close_deadline - self._finish_reserve) - time.monotonic()
-            if l2_wait > 0.0 and not self._lane2_done.is_set():
-                self._lane2_done.wait(timeout=l2_wait)
+            # Phase 2: Wait for Lane 2 to finish uploading pending previews/artifacts/bundles/checkpoints
+            # while reserving time for final index/state sync + /finish, keeping the session alive.
+            last_hb_mono = time.monotonic()
+            while not self._lane2_done.is_set():
+                l2_remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                if l2_remaining <= 0.0 or self._stop_event.is_set():
+                    break
+                cur_sid = self._current_session_id()
+                if cur_sid is None:
+                    try:
+                        session_id = self._register(
+                            timeout=self._effective_timeout(self._telemetry_timeout, reserve=self._finish_reserve)
+                        )
+                        last_hb_mono = time.monotonic()
+                        self._lane2_wake.set()
+                    except Exception as exc:
+                        self._rate_limited_warn("lane1", exc)
+                        self._lane2_done.wait(timeout=min(0.2, l2_remaining))
+                        continue
+                else:
+                    session_id = cur_sid
+                    with self._state_lock:
+                        hb_interval = self._heartbeat_interval
+                    now_mono = time.monotonic()
+                    if (now_mono - last_hb_mono) >= hb_interval:
+                        try:
+                            self._send_heartbeat(session_id)
+                            last_hb_mono = time.monotonic()
+                        except _SessionExpiredError:
+                            self._invalidate_session(session_id)
+                            continue
+                        except Exception as exc:
+                            self._rate_limited_warn("lane1", exc)
+                            last_hb_mono = time.monotonic()
+                self._lane2_done.wait(timeout=min(0.25, l2_remaining))
 
-            # Phase 3: Final quick state/events sync (e.g. previews/index.json unblocked by Lane 2).
-            if not self._deadline_exceeded():
+            # Phase 3: Final fresh state/events sync (e.g. previews/index.json and
+            # artifacts/index.json unblocked once Lane 2 finishes uploading PNGs/artifacts).
+            phase4_reserve = min(1.0, self._finish_reserve * 0.35)
+            if not self._deadline_exceeded(reserve=phase4_reserve):
+                self._lane1_stat_cache.clear()
                 try:
-                    self._lane1_sync_once(session_id, closing=True)
+                    cur_sid = self._current_session_id()
+                    if cur_sid is None:
+                        session_id = self._register(
+                            timeout=self._effective_timeout(self._telemetry_timeout, reserve=phase4_reserve)
+                        )
+                    else:
+                        session_id = cur_sid
+                    self._lane1_sync_once(session_id, closing=True, reserve=phase4_reserve)
+                except _SessionExpiredError:
+                    self._invalidate_session(session_id)
+                    if not self._deadline_exceeded(reserve=phase4_reserve):
+                        try:
+                            session_id = self._register(
+                                timeout=self._effective_timeout(self._telemetry_timeout, reserve=phase4_reserve)
+                            )
+                            self._lane1_sync_once(session_id, closing=True, reserve=phase4_reserve)
+                        except Exception as exc:
+                            self._rate_limited_warn("lane1", exc)
                 except Exception as exc:
                     self._rate_limited_warn("lane1", exc)
 
             # Phase 4: Send /finish so Mirror releases .run.lock and marks run finished.
             if not self._deadline_exceeded():
                 try:
+                    cur_sid = self._current_session_id()
+                    if cur_sid is None:
+                        session_id = self._register(timeout=self._effective_timeout(self._telemetry_timeout))
+                    else:
+                        session_id = cur_sid
                     self._send_finish(session_id)
+                except _SessionExpiredError:
+                    self._invalidate_session(session_id)
+                    if not self._deadline_exceeded():
+                        try:
+                            session_id = self._register(timeout=self._effective_timeout(self._telemetry_timeout))
+                            self._send_finish(session_id)
+                        except Exception as exc:
+                            self._rate_limited_warn("lane1", exc)
                 except Exception as exc:
                     self._rate_limited_warn("lane1", exc)
         finally:
@@ -1146,11 +1267,13 @@ class MirrorPublisher:
             session_id=session_id,
             timeout=timeout,
         )
+        if status == 409 and payload.get("code") == "session_mismatch":
+            raise _SessionExpiredError(payload.get("error") or "Mirror session expired", status_code=status)
         if status == 200:
             with self._state_lock:
                 self._last_sync_at = _utc_now_iso()
 
-    def _lane1_sync_once(self, session_id: str, *, closing: bool = False) -> bool:
+    def _lane1_sync_once(self, session_id: str, *, closing: bool = False, reserve: float = 0.0) -> bool:
         """Run one ordered telemetry sync cycle: catalogs -> events -> evals -> state -> preview index."""
         did_any = False
         has_binary_work = False
@@ -1158,36 +1281,36 @@ class MirrorPublisher:
         # 1. Always upload any new metric catalogs BEFORE events.jsonl, manifest.json, or eval files.
         catalog_files = self._collect_catalog_files()
         if catalog_files:
-            if self._push_state_batch(session_id, catalog_files):
+            if self._push_state_batch(session_id, catalog_files, reserve=reserve):
                 did_any = True
 
         # 2. Stream raw \n-aligned events.jsonl slices (draining multi-batch backlog cleanly).
-        if self._stream_events(session_id, closing=closing):
+        if self._stream_events(session_id, closing=closing, reserve=reserve):
             did_any = True
 
-        if self._deadline_exceeded():
+        if self._deadline_exceeded(reserve=reserve):
             return did_any
 
         # 3. Scan & push evaluation state files (events.jsonl + receipt.json + progress.json before stream.json).
         eval_files = self._collect_eval_state_files()
         if eval_files:
-            if self._push_state_batch(session_id, eval_files):
+            if self._push_state_batch(session_id, eval_files, reserve=reserve):
                 did_any = True
 
-        if self._deadline_exceeded():
+        if self._deadline_exceeded(reserve=reserve):
             return did_any
 
         # 4. Scan & push coalesced core mutable metadata + launch + attempt manifests + control receipts.
         core_files = self._collect_core_state_files()
         if core_files:
-            if self._push_state_batch(session_id, core_files):
+            if self._push_state_batch(session_id, core_files, reserve=reserve):
                 did_any = True
 
-        if self._deadline_exceeded():
+        if self._deadline_exceeded(reserve=reserve):
             return did_any
 
         # 5. Push previews/index.json (and artifacts/index.json) only after referenced artifacts are on Mirror.
-        index_pushed, needs_lane2 = self._sync_preview_index(session_id)
+        index_pushed, needs_lane2 = self._sync_preview_index(session_id, reserve=reserve)
         if index_pushed:
             did_any = True
         if needs_lane2:
@@ -1198,6 +1321,18 @@ class MirrorPublisher:
             self._lane2_wake.set()
 
         return did_any
+
+    def _lane1_file_sha256(self, relpath: str, full_path: Path, st: os.stat_result) -> str | None:
+        """Return SHA-256 of a local file using Lane 1's stat cache keyed by (ino, mtime_ns, size)."""
+        cached = self._lane1_stat_cache.get(relpath)
+        if cached is not None and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return cached[3]
+        try:
+            digest = _sha256_file(full_path)
+        except OSError:
+            return None
+        self._lane1_stat_cache[relpath] = (st.st_ino, st.st_mtime_ns, st.st_size, digest)
+        return digest
 
     def _read_changed_state_file(self, relpath: str, full_path: Path, *, max_bytes: int = MAX_STATE_FILE_BYTES) -> tuple[str, bytes, str] | None:
         """Return ``(relpath, raw_bytes, sha256)`` iff file changed vs remote, using stat cache."""
@@ -1211,8 +1346,8 @@ class MirrorPublisher:
             return None
 
         cached = self._lane1_stat_cache.get(relpath)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            cached_sha = cached[2]
+        if cached is not None and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            cached_sha = cached[3]
             with self._state_lock:
                 if self._remote_files.get(relpath) == cached_sha:
                     return None
@@ -1224,7 +1359,7 @@ class MirrorPublisher:
         if len(raw) > max_bytes:
             return None
         digest = hashlib.sha256(raw).hexdigest()
-        self._lane1_stat_cache[relpath] = (st.st_mtime_ns, len(raw), digest)
+        self._lane1_stat_cache[relpath] = (st.st_ino, st.st_mtime_ns, len(raw), digest)
 
         with self._state_lock:
             if self._remote_files.get(relpath) == digest:
@@ -1371,8 +1506,8 @@ class MirrorPublisher:
 
         return items
 
-    def _sync_preview_index(self, session_id: str) -> tuple[bool, bool]:
-        """Sync ``previews/index.json`` (and ``artifacts/index.json``) after referenced files exist on Mirror."""
+    def _sync_preview_index(self, session_id: str, *, reserve: float = 0.0) -> tuple[bool, bool]:
+        """Sync ``previews/index.json`` and ``artifacts/index.json`` after referenced files exist on Mirror."""
         pushed = False
         needs_lane2 = False
 
@@ -1383,16 +1518,32 @@ class MirrorPublisher:
             refs = _extract_preview_references(raw, self.run_dir)
             missing_local: list[str] = []
             with self._state_lock:
-                for ref in refs:
-                    if ref not in self._remote_files:
-                        if (self.run_dir / PurePosixPath(ref)).is_file():
-                            missing_local.append(ref)
+                remote_snapshot = dict(self._remote_files)
+            for ref in refs:
+                fpath = self.run_dir / PurePosixPath(ref)
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                remote_sha = remote_snapshot.get(ref)
+                if remote_sha is None:
+                    missing_local.append(ref)
+                elif st.st_size <= MAX_STATE_FILE_BYTES:
+                    local_sha = self._lane1_file_sha256(ref, fpath, st)
+                    if local_sha is not None and local_sha != remote_sha:
+                        missing_local.append(ref)
             if missing_local:
                 with self._state_lock:
                     self._needed_artifacts.update(missing_local)
                 needs_lane2 = True
             else:
-                ok, missing_from_server = self._push_state_batch_handling_missing(session_id, [(rel, raw, digest)])
+                ok, missing_from_server = self._push_state_batch_handling_missing(
+                    session_id,
+                    [(rel, raw, digest)],
+                    reserve=reserve,
+                )
                 if ok:
                     pushed = True
                 elif missing_from_server:
@@ -1402,6 +1553,7 @@ class MirrorPublisher:
                                 canonical = validate_relative_path(ref)
                             except MirrorProtocolError:
                                 continue
+                            self._remote_files.pop(canonical, None)
                             if (self.run_dir / PurePosixPath(canonical)).is_file():
                                 self._needed_artifacts.add(canonical)
                     needs_lane2 = True
@@ -1409,25 +1561,55 @@ class MirrorPublisher:
         art_idx_path = self.run_dir / "artifacts" / "index.json"
         art_changed = self._read_changed_state_file("artifacts/index.json", art_idx_path)
         if art_changed is not None:
-            ok, missing_from_server = self._push_state_batch_handling_missing(session_id, [art_changed])
-            if ok:
-                pushed = True
-            elif missing_from_server:
+            art_rel, art_raw, art_digest = art_changed
+            art_refs = _extract_artifact_references(art_raw, self.run_dir)
+            art_missing: list[str] = []
+            with self._state_lock:
+                remote_snapshot = dict(self._remote_files)
+            for ref in art_refs:
+                fpath = self.run_dir / PurePosixPath(ref)
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                remote_sha = remote_snapshot.get(ref)
+                if remote_sha is None:
+                    art_missing.append(ref)
+                elif st.st_size <= MAX_STATE_FILE_BYTES:
+                    local_sha = self._lane1_file_sha256(ref, fpath, st)
+                    if local_sha is not None and local_sha != remote_sha:
+                        art_missing.append(ref)
+            if art_missing:
                 with self._state_lock:
-                    for ref in missing_from_server:
-                        try:
-                            canonical = validate_relative_path(ref)
-                        except MirrorProtocolError:
-                            continue
-                        if (self.run_dir / PurePosixPath(canonical)).is_file():
-                            self._needed_artifacts.add(canonical)
+                    self._needed_artifacts.update(art_missing)
                 needs_lane2 = True
+            else:
+                ok, missing_from_server = self._push_state_batch_handling_missing(
+                    session_id,
+                    [(art_rel, art_raw, art_digest)],
+                    reserve=reserve,
+                )
+                if ok:
+                    pushed = True
+                elif missing_from_server:
+                    with self._state_lock:
+                        for ref in missing_from_server:
+                            try:
+                                canonical = validate_relative_path(ref)
+                            except MirrorProtocolError:
+                                continue
+                            self._remote_files.pop(canonical, None)
+                            if (self.run_dir / PurePosixPath(canonical)).is_file():
+                                self._needed_artifacts.add(canonical)
+                    needs_lane2 = True
 
         return pushed, needs_lane2
 
-    def _push_state_batch(self, session_id: str, items: list[tuple[str, bytes, str]]) -> bool:
+    def _push_state_batch(self, session_id: str, items: list[tuple[str, bytes, str]], *, reserve: float = 0.0) -> bool:
         """Push a list of state files via ``PUT /state``, handling missing catalog prerequisites."""
-        ok, missing = self._push_state_batch_handling_missing(session_id, items)
+        ok, missing = self._push_state_batch_handling_missing(session_id, items, reserve=reserve)
         if ok:
             return True
         if missing:
@@ -1440,9 +1622,9 @@ class MirrorPublisher:
                     if changed is not None:
                         missing_cats.append(changed)
             if missing_cats:
-                cat_ok, _ = self._push_state_batch_handling_missing(session_id, missing_cats)
+                cat_ok, _ = self._push_state_batch_handling_missing(session_id, missing_cats, reserve=reserve)
                 if cat_ok:
-                    retry_ok, _ = self._push_state_batch_handling_missing(session_id, items)
+                    retry_ok, _ = self._push_state_batch_handling_missing(session_id, items, reserve=reserve)
                     return retry_ok
         return False
 
@@ -1450,6 +1632,8 @@ class MirrorPublisher:
         self,
         session_id: str,
         items: list[tuple[str, bytes, str]],
+        *,
+        reserve: float = 0.0,
     ) -> tuple[bool, list[str]]:
         if not items:
             return False, []
@@ -1458,7 +1642,7 @@ class MirrorPublisher:
         cursor = 0
         any_pushed = False
         while cursor < len(items):
-            if self._deadline_exceeded():
+            if self._deadline_exceeded(reserve=reserve):
                 return any_pushed, []
             chunk: list[tuple[str, bytes, str]] = []
             chunk_bytes = 0
@@ -1479,7 +1663,7 @@ class MirrorPublisher:
                 for rel, raw, digest in chunk
             ]
             req_body = build_state_request(entries)
-            timeout = self._effective_timeout(self._telemetry_timeout)
+            timeout = self._effective_timeout(self._telemetry_timeout, reserve=reserve)
             status, _, payload = self._lane1_client.request_json(
                 "PUT",
                 f"{MIRROR_API_PREFIX}/runs/{self._enc_run_id}/state",
@@ -1542,12 +1726,12 @@ class MirrorPublisher:
         except OSError:
             return b""
 
-    def _stream_events(self, session_id: str, *, closing: bool = False) -> bool:
+    def _stream_events(self, session_id: str, *, closing: bool = False, reserve: float = 0.0) -> bool:
         sent_any = False
         # Drain up to 64 batches per cycle (16 MiB catchup) so reconnect backlog clears fast.
         max_batches = 64 if not closing else 128
         for _ in range(max_batches):
-            if self._deadline_exceeded():
+            if self._deadline_exceeded(reserve=reserve):
                 break
             with self._state_lock:
                 offset = self._events_offset
@@ -1557,7 +1741,7 @@ class MirrorPublisher:
 
             raw_sha = hashlib.sha256(raw_slice).hexdigest()
             compressed = gzip.compress(raw_slice, compresslevel=1)
-            timeout = self._effective_timeout(self._telemetry_timeout)
+            timeout = self._effective_timeout(self._telemetry_timeout, reserve=reserve)
             status, _, payload, _ = self._lane1_client.request(
                 "POST",
                 f"{MIRROR_API_PREFIX}/runs/{self._enc_run_id}/events",
@@ -1640,6 +1824,8 @@ class MirrorPublisher:
         previews_dir = self.run_dir / "previews"
         if previews_dir.is_dir():
             return True
+        if (self.run_dir / "artifacts").is_dir() or (self.run_dir / "samples").is_dir() or (self.run_dir / "samples.png").is_file():
+            return True
         if self._config.checkpoints in ("latest", "all", "bundle"):
             if (self.run_dir / "model.pt").is_file() or (self.run_dir / "model.sha256").is_file():
                 return True
@@ -1710,19 +1896,68 @@ class MirrorPublisher:
                 return
             self._registered_event.wait(timeout=0.05)
 
-        session_id = self._current_session_id()
-        if session_id is None:
-            return
+        # Invalidate Lane 2 stat cache once at drain start so any same-tick overwrites are detected.
+        self._lane2_stat_cache.clear()
+        drain_errors = 0
 
         # Drain pending P1 -> P2 -> P3 items while within close deadline minus finish reserve.
         while not self._deadline_exceeded(reserve=self._finish_reserve):
+            session_id = self._current_session_id()
+            if session_id is None:
+                if self._lane1_done.is_set():
+                    return
+                remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                self._registered_event.wait(timeout=min(0.05, remaining))
+                continue
+
+            lane1_flushed_before = self._lane1_flushed_events.is_set()
             try:
                 did_work = self._lane2_process_one(session_id, closing=True)
+                drain_errors = 0
                 if not did_work:
-                    return
-            except Exception as exc:
+                    # Guarantee at least one full scan & upload pass AFTER Lane 1 Phase 1 has
+                    # flushed events.jsonl and populated _needed_artifacts from index.json files.
+                    if lane1_flushed_before or self._lane1_done.is_set():
+                        return
+                    remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                    if remaining <= 0.0:
+                        return
+                    if self._lane1_flushed_events.wait(timeout=min(0.05, remaining)):
+                        self._lane2_stat_cache.clear()
+            except _SessionExpiredError as exc:
+                drain_errors += 1
+                self._invalidate_session(session_id)
+                self._lane2_client.close()
                 self._rate_limited_warn("lane2", exc)
-                return
+                if drain_errors >= 3 or self._lane1_done.is_set():
+                    return
+                remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                self._registered_event.wait(timeout=min(0.1, remaining))
+            except _TransportError as exc:
+                self._lane2_client.close()
+                self._rate_limited_warn("lane2", exc)
+                is_retryable = exc.status_code is None or exc.status_code >= 500 or exc.status_code == 429
+                drain_errors += 1
+                if not is_retryable or drain_errors >= 3:
+                    return
+                remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                self._stop_event.wait(timeout=min(0.2 * drain_errors, remaining))
+            except Exception as exc:
+                self._lane2_client.close()
+                self._rate_limited_warn("lane2", exc)
+                drain_errors += 1
+                if drain_errors >= 3:
+                    return
+                remaining = (self._close_deadline - self._finish_reserve) - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                self._stop_event.wait(timeout=min(0.2 * drain_errors, remaining))
 
     def _refresh_offline_pin(self) -> None:
         """Ensure at most 1 pending checkpoint is pinned in `all` mode (strictly bounded by pin_timeout)."""
@@ -1784,13 +2019,13 @@ class MirrorPublisher:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return None
         cached = self._lane2_stat_cache.get(relpath)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return st.st_size, st.st_mtime_ns, cached[2]
+        if cached is not None and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return st.st_size, st.st_mtime_ns, cached[3]
         try:
             digest = _sha256_file(full_path)
         except OSError:
             return None
-        self._lane2_stat_cache[relpath] = (st.st_mtime_ns, st.st_size, digest)
+        self._lane2_stat_cache[relpath] = (st.st_ino, st.st_mtime_ns, st.st_size, digest)
         return st.st_size, st.st_mtime_ns, digest
 
     def _discover_p1_files(self) -> list[tuple[str, Path]]:
@@ -2021,17 +2256,18 @@ class MirrorPublisher:
 
         try:
             st = os.fstat(fh.fileno())
+            ino = st.st_ino
             size = st.st_size
             mtime_ns = st.st_mtime_ns
             cached = self._lane2_stat_cache.get(relpath)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-                file_sha = cached[2]
+            if cached is not None and cached[0] == ino and cached[1] == mtime_ns and cached[2] == size:
+                file_sha = cached[3]
             else:
                 digest = hashlib.sha256()
                 for block in iter(lambda: fh.read(1024 * 1024), b""):
                     digest.update(block)
                 file_sha = digest.hexdigest()
-                self._lane2_stat_cache[relpath] = (mtime_ns, size, file_sha)
+                self._lane2_stat_cache[relpath] = (ino, mtime_ns, size, file_sha)
 
             with self._state_lock:
                 if checkpoint_name is not None:
@@ -2189,7 +2425,7 @@ class MirrorPublisher:
                 fpath,
                 checkpoint_name=ckpt_name,
                 checkpoint_root=ckpt_root,
-                preempt_for_p1=not closing,
+                preempt_for_p1=True,
                 closing=closing,
             )
             if outcome == "superseded":

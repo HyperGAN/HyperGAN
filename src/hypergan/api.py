@@ -1172,7 +1172,7 @@ def _resolve_api_mirror_config(
     mirror_token_file: str | Path | None = None,
     mirror_ca_cert: str | Path | None = None,
     mirror_cert_pin: str | None = None,
-    mirror_drain_timeout: float = 5.0,
+    mirror_drain_timeout: float = 30.0,
 ) -> MirrorConfig | None:
     """Resolve and validate optional remote Mirror uplink configuration (Torch-free)."""
     import os
@@ -1461,7 +1461,7 @@ def train(model, run_dir=None, *, steps=None, name=None, previews=None, preview_
           mirror_token_file: str | None = None,
           mirror_ca_cert: str | None = None,
           mirror_cert_pin: str | None = None,
-          mirror_drain_timeout: float = 5.0,
+          mirror_drain_timeout: float = 30.0,
           init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
           on_event=None, **controls) -> Run:
     """Train (or continue, if ``run_dir`` exists) and return the ``Run``.
@@ -1508,7 +1508,7 @@ def launch(model, run_dir=None, *, steps=None, name=None, previews=None, preview
            mirror_token_file: str | None = None,
            mirror_ca_cert: str | None = None,
            mirror_cert_pin: str | None = None,
-           mirror_drain_timeout: float = 5.0,
+           mirror_drain_timeout: float = 30.0,
            init_from=None, init_checkpoint=None, init_optimizers='auto', init_ema='checkpoint', init_strict_ambiguous=False,
            on_event=None, **controls) -> RunHandle:
     """Launch a training run asynchronously in a background thread and return a RunHandle."""
@@ -1551,7 +1551,7 @@ def resume(run, model=None, *, steps=None, devices=None, device=None, federated=
            mirror_token_file: str | None = None,
            mirror_ca_cert: str | None = None,
            mirror_cert_pin: str | None = None,
-           mirror_drain_timeout: float = 5.0,
+           mirror_drain_timeout: float = 30.0,
            on_event=None, **controls) -> Run:
     """Continue a run from its latest checkpoint (optionally with changed observation or mirror settings)."""
     run = _run(run)

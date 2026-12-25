@@ -201,3 +201,17 @@ Hierarchical asynchronous federated training scales across independent GPUs, wor
 | **`merge_rule`** | `federated.merge_rule`, `--fed-merge` | `"delta_sgd"` | Master outer-update rule combining incoming island updates with staleness weighting and prior participation masking: `"delta_sgd"`, `"delayed_nesterov"`, `"weight_average"`, `"quorum_diloco"`, or a custom rule registered via `register_federated_merge_rule`. |
 | **`prior_touched_rows`** | `TrainableDelta` / `TrainableState` | *(tracked automatically)* | Sorted 1D `int64` indices of learned particle table rows (`prior.z`) modified during a worker's sync window. Restricts sparse delta encoding (<50% touched) and parameter, outer-velocity, EMA, optimizer-moment, and `prior_regularizer` merges strictly to participating rows so untouched particles never experience stale drag. |
 | **`frozen_sha256`** | `REGISTER` handshake, `federated.json` | *(computed at startup)* | Deterministic SHA-256 digest (`compute_frozen_digest`) over all frozen parameters and frozen-subtree buffers (e.g. `Pretrained` backbones). Verifies Master/Worker frozen parity once at registration while keeping frozen wire traffic strictly at `0` bytes (`excluded_frozen_bytes`). |
+
+---
+
+## 11. Detached Remote Mirroring (`hypergan mirror`)
+
+HyperGAN Mirror decouples remote GPU training from local observation and archival by streaming runs outbound over HTTP(S) into byte-exact local run directories (see [detached remote mirror](docs/remote-mirror.md)).
+
+| Term | Command / Key | Default | Definition |
+| :--- | :--- | :--- | :--- |
+| **Mirror** | `hypergan mirror [root]`, `hg.mirror(...)` | `127.0.0.1:8766`, `--auth token` | Local or VPS HTTP(S) service (`MirrorServer` + `RunRecorder`) that receives outbound streams from detached Masters, materializes byte-exact local run directories under `root`, manages `.run.lock` leases and `mirror.json`, drives Foldlite DB projections, relays browser/CLI controls back to Masters, and optionally co-launches `hypergan view` (`--view`). |
+| **Mirror Uplink** | `hypergan train --mirror <URL>`, `MirrorPublisher` | *(disabled)* | Non-blocking, stdlib-only dual-lane HTTP(S) publisher embedded in a training Master (`run_controller`). Streams gzipped `events.jsonl` slices and coalesced state snapshots on Lane 1 and resumable `2 MiB` binary artifacts/checkpoints on Lane 2 with zero Torch coupling, zero inbound ports, and automatic local viewer suppression (`--no-server` unless `--server` is passed). |
+| **Mirror Feed** | `hypergan mirror --from <URL>`, `MirrorFollower` | *(disabled)* | Authenticated read/follow HTTP(S) API (`/api/mirror/v1/runs/*`, long-poll event streaming, and HTTP `Range` artifact resume) allowing downstream mirrors or laptops to follow an upstream VPS Mirror in 3-tier fan-out topologies. |
+| **Checkpoint policy** | `--mirror-checkpoints`, `--checkpoints` | `"latest"` | Controls which checkpoints cross the mirror link: `"latest"` (newest checkpoint, superseding stale uploads), `"all"` (every checkpoint with bounded upload pinning), `"bundle"` (EMA `model.pt`/`model.sha256` only), or `"none"` (telemetry, previews, and evaluations only). |
+| **`mirror.json`** | `<run_dir>/mirror.json` | *(mirrored runs only)* | Mirror-maintained liveness and sync metadata (`state`: `"live"`, `"disconnected"`, or `"finished"`; `remote_host`, `last_sync_at`, `events_offset`, `lease_seconds`) enabling immediate disconnect detection in `hypergan view` and `hypergan ps`. |

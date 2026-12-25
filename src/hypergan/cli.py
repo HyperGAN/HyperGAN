@@ -444,6 +444,119 @@ def _collect_federated_cli_overrides(args) -> dict | None:
     return overrides or None
 
 
+class _RejectRawMirrorTokenAction(argparse.Action):
+    """Explicitly refuse raw secret CLI flags (and block argparse prefix abbreviation to --*-token-file)."""
+
+    def __init__(self, option_strings, dest, flag_name="--token", file_flag="--token-file", **kwargs):
+        self._flag_name = flag_name
+        self._file_flag = file_flag
+        kwargs.setdefault("nargs", "?")
+        kwargs.setdefault("default", argparse.SUPPRESS)
+        kwargs.setdefault("help", argparse.SUPPRESS)
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error(
+            f"{self._flag_name} is not supported (passing secrets in CLI arguments exposes them "
+            f"in process lists); set HYPERGAN_MIRROR_TOKEN or pass {self._file_flag} PATH"
+        )
+
+
+def _add_mirror_options(parser):
+    """Attach the torch-free 'remote mirror' argument group to train/resume parsers."""
+    from .mirror.protocol import CHECKPOINT_POLICIES, DEFAULT_DRAIN_TIMEOUT
+
+    group = parser.add_argument_group(
+        "remote mirror",
+        description=(
+            "Stream live metrics, previews, evaluations, checkpoints, and bidirectional controls "
+            "outbound over HTTP(S) to a detached `hypergan mirror` server (zero inbound ports on "
+            "the training host; auth via HYPERGAN_MIRROR_TOKEN or --mirror-token-file)."
+        ),
+    )
+    group.add_argument(
+        "--mirror",
+        default=None,
+        metavar="URL",
+        help="remote HyperGAN Mirror base URL (e.g. https://mirror.example.com; fallback: HYPERGAN_MIRROR_URL)",
+    )
+    group.add_argument(
+        "--mirror-checkpoints",
+        dest="mirror_checkpoints",
+        choices=CHECKPOINT_POLICIES,
+        default="latest",
+        help="checkpoint mirroring policy: latest (default), all, bundle (EMA model.pt only), or none",
+    )
+    group.add_argument(
+        "--mirror-token",
+        dest="_rejected_mirror_token",
+        action=_RejectRawMirrorTokenAction,
+        flag_name="--mirror-token",
+        file_flag="--mirror-token-file",
+    )
+    group.add_argument(
+        "--mirror-token-file",
+        dest="mirror_token_file",
+        default=None,
+        metavar="PATH",
+        help="read mirror bearer token from file instead of HYPERGAN_MIRROR_TOKEN env var",
+    )
+    group.add_argument(
+        "--mirror-ca-cert",
+        dest="mirror_ca_cert",
+        default=None,
+        metavar="PATH",
+        help="custom PEM CA certificate bundle for HTTPS mirror verification",
+    )
+    group.add_argument(
+        "--mirror-drain-timeout",
+        dest="mirror_drain_timeout",
+        type=_non_negative_float,
+        default=DEFAULT_DRAIN_TIMEOUT,
+        metavar="SECONDS",
+        help=f"maximum seconds to flush pending mirror telemetry/artifacts on shutdown (default: {DEFAULT_DRAIN_TIMEOUT:g})",
+    )
+
+
+def _parse_mirror_runs(raw_runs) -> tuple[str, ...]:
+    """Parse repeatable or comma-separated --runs values into a deduplicated tuple."""
+    parsed: list[str] = []
+    for item in raw_runs or ():
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in parsed:
+                parsed.append(cleaned)
+    return tuple(parsed)
+
+
+def _resolve_cli_mirror_config(args):
+    """Build and validate a MirrorConfig from train/resume CLI flags and env vars, or None."""
+    from .mirror.protocol import DEFAULT_DRAIN_TIMEOUT, MIRROR_URL_ENV, MirrorConfig
+
+    raw_url = getattr(args, "mirror", None)
+    if raw_url is None:
+        env_url = os.environ.get(MIRROR_URL_ENV)
+        if env_url and env_url.strip():
+            raw_url = env_url.strip()
+
+    token_file = getattr(args, "mirror_token_file", None)
+    ca_cert = getattr(args, "mirror_ca_cert", None)
+    if raw_url is None:
+        if token_file is not None or ca_cert is not None:
+            raise ValueError(
+                "--mirror-token-file and --mirror-ca-cert require --mirror URL or HYPERGAN_MIRROR_URL"
+            )
+        return None
+
+    return MirrorConfig(
+        url=raw_url,
+        checkpoints=getattr(args, "mirror_checkpoints", "latest"),
+        token_file=str(token_file) if token_file is not None else None,
+        ca_cert=str(ca_cert) if ca_cert is not None else None,
+        drain_timeout=getattr(args, "mirror_drain_timeout", DEFAULT_DRAIN_TIMEOUT),
+    ).validate(require_url=True, resolve_env=True)
+
+
 def _run_options(parser):
     from .ports import DEFAULT_VIEWER_PORT
     parser.add_argument("--profile", help="execution profile name or TOML path; new runs default to native device, existing runs inherit "
@@ -567,6 +680,8 @@ def _format_error_envelope(exc: BaseException) -> dict:
         details["module"] = exc.name
         if exc.name.split(".")[0] in {"torch", "particlegan", "numpy"}:
             message = "training dependencies are missing; install 'hypergan[train]' in this environment"
+        elif exc.name.split(".")[0] in {"starlette", "uvicorn"}:
+            message = f"web/mirror serving dependencies are missing ({exc.name}); install 'hypergan[web]' in this environment"
     elif isinstance(exc, OSError):
         if getattr(exc, "filename", None):
             details["filename"] = str(exc.filename)
@@ -826,6 +941,155 @@ def _parser():
                       help="serve browser assets fresh from this checkout (same as HYPERGAN_VIEWER_DEV=1)")
     view.add_argument("--public-origin", type=_public_origin, metavar="URL",
                       help="absolute origin of a TLS proxy in front of the viewer")
+    from .mirror.protocol import (
+        CHECKPOINT_POLICIES as _MIRROR_CHECKPOINT_POLICIES,
+        DEFAULT_LEASE_SECONDS as _MIRROR_DEFAULT_LEASE_SECONDS,
+        DEFAULT_MIRROR_PORT,
+        VALID_AUTH_MODES as _MIRROR_AUTH_MODES,
+    )
+    mirror_cmd = commands.add_parser(
+        "mirror",
+        help="Start a live remote run mirror server (or follow an upstream mirror via --from)",
+    )
+    mirror_cmd.add_argument(
+        "root",
+        nargs="?",
+        default="runs",
+        metavar="ROOT",
+        help="local runs root directory for mirrored runs (default: runs)",
+    )
+    mirror_cmd.add_argument(
+        "-b", "--host",
+        dest="host",
+        default="127.0.0.1",
+        help="listen address for the mirror server (default: 127.0.0.1; e.g. -b 0.0.0.0)",
+    )
+    mirror_cmd.add_argument(
+        "-p", "--port",
+        dest="port",
+        type=_port_number,
+        default=DEFAULT_MIRROR_PORT,
+        help=f"mirror server port (default: {DEFAULT_MIRROR_PORT})",
+    )
+    mirror_cmd.add_argument(
+        "--auth",
+        choices=_MIRROR_AUTH_MODES,
+        default="token",
+        help="mirror API authentication mode (default: token; --auth none is refused on non-loopback binds)",
+    )
+    mirror_cmd.add_argument(
+        "--token",
+        dest="_rejected_mirror_token",
+        action=_RejectRawMirrorTokenAction,
+        flag_name="--token",
+        file_flag="--token-file",
+    )
+    mirror_cmd.add_argument(
+        "--token-file",
+        dest="token_file",
+        default=None,
+        metavar="PATH",
+        help="read bearer token from file instead of HYPERGAN_MIRROR_TOKEN env var (auto-generated if omitted under --auth token)",
+    )
+    mirror_cmd.add_argument(
+        "--view",
+        action="store_true",
+        default=False,
+        help="co-launch the local Web Observatory alongside the mirror server",
+    )
+    mirror_cmd.add_argument(
+        "--view-host",
+        dest="view_host",
+        default="127.0.0.1",
+        help="listen address for the co-launched Web Observatory (default: 127.0.0.1)",
+    )
+    mirror_cmd.add_argument(
+        "--view-port",
+        dest="view_port",
+        type=_port_number,
+        default=DEFAULT_VIEWER_PORT,
+        help=f"listen port for the co-launched Web Observatory (default: {DEFAULT_VIEWER_PORT})",
+    )
+    mirror_cmd.add_argument(
+        "--view-auth",
+        dest="view_auth",
+        choices=_MIRROR_AUTH_MODES,
+        default=None,
+        help="authentication mode for the co-launched Web Observatory (none or token)",
+    )
+    mirror_cmd.add_argument(
+        "--public-origin",
+        dest="public_origin",
+        type=_public_origin,
+        default=None,
+        metavar="URL",
+        help="absolute origin of a TLS proxy in front of the co-launched Web Observatory",
+    )
+    mirror_cmd.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        default=False,
+        help="open the co-launched Web Observatory in a browser (used with --view)",
+    )
+    mirror_cmd.add_argument(
+        "--from",
+        dest="source_url",
+        default=None,
+        metavar="URL",
+        help="upstream mirror base URL to pull/follow in 3-tier mode (e.g. https://mirror.example.com)",
+    )
+    mirror_cmd.add_argument(
+        "--runs",
+        dest="runs",
+        action="append",
+        default=[],
+        metavar="RUN_ID[,...]",
+        help="comma-separated or repeatable run ID filter when following an upstream mirror via --from",
+    )
+    mirror_cmd.add_argument(
+        "--checkpoints",
+        dest="checkpoints",
+        choices=_MIRROR_CHECKPOINT_POLICIES,
+        default="latest",
+        help="checkpoint pull policy when following an upstream mirror via --from (default: latest)",
+    )
+    mirror_cmd.add_argument(
+        "--lease-seconds",
+        dest="lease_seconds",
+        type=_positive_seconds,
+        default=_MIRROR_DEFAULT_LEASE_SECONDS,
+        metavar="SECONDS",
+        help=f"liveness lease duration before a silent remote Master is marked disconnected (default: {_MIRROR_DEFAULT_LEASE_SECONDS:g})",
+    )
+    mirror_cmd.add_argument(
+        "--max-upload-gb",
+        dest="max_upload_gb",
+        type=_positive_float,
+        default=None,
+        metavar="GB",
+        help="maximum per-artifact upload size in GiB (optional)",
+    )
+    mirror_cmd.add_argument(
+        "--ca-cert",
+        dest="ca_cert",
+        default=None,
+        metavar="PATH",
+        help="custom PEM CA certificate bundle for HTTPS verification when using --from",
+    )
+    mirror_cmd.add_argument(
+        "--no-project",
+        dest="no_project",
+        action="store_true",
+        default=False,
+        help="disable automatic FoldLiteDB metric projection for mirrored runs",
+    )
+    mirror_cmd.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit machine-readable JSON startup output",
+    )
     server_status = commands.add_parser("server-status")
     server_status.add_argument("run_dir", nargs="?", type=Path, default=None)
     stop_server = commands.add_parser("stop-server")
@@ -947,6 +1211,7 @@ def _parser():
         p.add_argument("--experimental", action="store_true", default=False,
                        help=argparse.SUPPRESS)
         _run_options(p)
+        _add_mirror_options(p)
         _add_federated_options(p)
 
     train = commands.add_parser("train", help="Create a run or resume its latest checkpoint with the same configuration")
@@ -1494,7 +1759,17 @@ def _reconstruct_argv_for_reexec(argv, old_config_str, new_config_str, run_dir_s
             idx += 1
             continue
 
-        if arg in ("--init-from", "--init-checkpoint", "--init-optimizers", "--init-ema") and idx + 1 < len(argv):
+        if arg in (
+            "--init-from",
+            "--init-checkpoint",
+            "--init-optimizers",
+            "--init-ema",
+            "--mirror",
+            "--mirror-checkpoints",
+            "--mirror-token-file",
+            "--mirror-ca-cert",
+            "--mirror-drain-timeout",
+        ) and idx + 1 < len(argv):
             new_args.extend([arg, argv[idx + 1]])
             idx += 2
             continue
@@ -1620,6 +1895,15 @@ def _training_viewer(args, *, config=None):
         _validate_no_server_conflicts(args)
         from contextlib import nullcontext
         return nullcontext()
+    mirror_active = bool(getattr(args, "_mirror_config", None)) or bool(getattr(args, "mirror", None))
+    if not mirror_active:
+        from .mirror.protocol import MIRROR_URL_ENV
+
+        env_mirror = os.environ.get(MIRROR_URL_ENV)
+        mirror_active = bool(env_mirror and env_mirror.strip())
+    if mirror_active and not getattr(args, "server", False):
+        from contextlib import nullcontext
+        return nullcontext()
     fed_role = getattr(args, "federated", None)
     if fed_role is None and isinstance(config, dict) and isinstance(config.get("federated"), dict):
         fed_role = config["federated"].get("role")
@@ -1702,7 +1986,7 @@ def _training_viewer(args, *, config=None):
 
 
 def _print_training_header(run_dir: Path, experiment_name: str, device: str, dashboard_url: str | None = None,
-                           *, execution=None, host: str | None = None, federated=None):
+                           *, execution=None, host: str | None = None, federated=None, mirror=None):
     print("=== HyperGAN ===", file=sys.stderr)
     print(f"Run directory:  {run_dir}", file=sys.stderr)
     print(f"Experiment:     {experiment_name}", file=sys.stderr)
@@ -1795,6 +2079,9 @@ def _print_training_header(run_dir: Path, experiment_name: str, device: str, das
             if fed_pin:
                 worker_parts.append(f"pin={fed_pin}")
             print(f"Federated:      worker ({', '.join(worker_parts)})", file=sys.stderr)
+
+    if mirror is not None and getattr(mirror, "url", None):
+        print(f"Mirror:         {mirror.url} (checkpoints={mirror.checkpoints})", file=sys.stderr)
 
     import platform
     print(f"Environment:    Python {platform.python_version()} ({sys.executable})", file=sys.stderr)
@@ -2345,6 +2632,50 @@ def _dispatch(args, *, output=None):
                 _warn_non_loopback_no_auth(args.host, args.auth)
                 hg.serve(root, port=args.port, host=args.host, auth=args.auth,
                          open_browser=args.open, public_origin=args.public_origin, dev=args.dev)
+        elif args.command == "mirror":
+            from . import mirror as _mirror_pkg
+            from .mirror.protocol import MIRROR_CERT_PIN_ENV, MirrorServerConfig
+
+            parsed_runs = _parse_mirror_runs(getattr(args, "runs", None))
+            env_cert_pin = None
+            if args.source_url is not None:
+                raw_pin = os.environ.get(MIRROR_CERT_PIN_ENV)
+                if raw_pin and raw_pin.strip():
+                    env_cert_pin = raw_pin.strip()
+
+            server_cfg = MirrorServerConfig(
+                root=str(args.root),
+                host=args.host,
+                port=args.port,
+                auth=args.auth,
+                token_file=str(args.token_file) if args.token_file is not None else None,
+                view=bool(args.view),
+                view_host=args.view_host,
+                view_port=args.view_port,
+                view_auth=args.view_auth,
+                public_origin=args.public_origin,
+                open_browser=bool(args.open_browser),
+                source_url=args.source_url,
+                runs=parsed_runs,
+                checkpoints=args.checkpoints,
+                lease_seconds=args.lease_seconds,
+                max_upload_gb=args.max_upload_gb,
+                project=not bool(args.no_project),
+                json_output=bool(getattr(args, "json", False)),
+                ca_cert=str(args.ca_cert) if args.ca_cert is not None else None,
+                cert_pin=env_cert_pin,
+            ).validate()
+            try:
+                serve_fn = _mirror_pkg.serve_mirror
+                rc = serve_fn(server_cfg)
+            except ModuleNotFoundError as exc:
+                if exc.name and exc.name.split(".")[0] in {"starlette", "uvicorn"}:
+                    raise RuntimeError(
+                        f"HyperGAN mirror server requires 'hypergan[web]' (missing {exc.name}); "
+                        "install with: pip install 'hypergan[web]'"
+                    ) from exc
+                raise
+            return 0 if rc is None else int(rc)
         elif args.command == "server-status":
             _print_json(hg.viewer_status(args.run_dir))
         elif args.command == "stop-server":
@@ -2658,10 +2989,18 @@ def _dispatch(args, *, output=None):
             explicit_run_dir = getattr(args, "run_dir", None) is not None
             is_cpu_override = str(getattr(args, "devices", "") or "").strip().lower() == "cpu"
             fed_overrides = _collect_federated_cli_overrides(args)
+            mirror_cfg = _resolve_cli_mirror_config(args)
+            args._mirror_config = mirror_cfg
+            if mirror_cfg is not None and getattr(args, "federated", None) == "worker":
+                raise ValueError(
+                    "--mirror cannot be used with --federated worker; "
+                    "only the federated Master owns canonical run state"
+                )
+            suppress_local_viewer = bool(mirror_cfg is not None and not getattr(args, "server", False))
             local_launch_options = {
                 "progress_every": getattr(args, "progress_every", None),
                 "progress_json": bool(getattr(args, "progress_json", False) or getattr(args, "json", False)),
-                "no_server": bool(getattr(args, "no_server", False)),
+                "no_server": bool(getattr(args, "no_server", False) or suppress_local_viewer),
                 "server": bool(getattr(args, "server", False)),
                 "server_port": getattr(args, "server_port", None),
                 "server_host": getattr(args, "server_host", None),
@@ -2681,6 +3020,7 @@ def _dispatch(args, *, output=None):
                            sync_every=getattr(args, "sync_every", None),
                            federated=fed_overrides,
                            local_launch_options=local_launch_options,
+                           **({"mirror": mirror_cfg} if mirror_cfg is not None else {}),
                            checkpoint_every=args.checkpoint_every, max_seconds=args.max_seconds,
                            stop_after_steps=args.stop_after_steps,
                            preview_every=args.preview_every, preview_keep=args.preview_keep,
@@ -2987,9 +3327,10 @@ def _dispatch(args, *, output=None):
                 fed_cfg = None
                 fed_role = None
             prog_every = args.progress_every if args.progress_every is not None else ((config_dict.get('run', {}) or {}).get('progress_every') if isinstance(config_dict, dict) else None)
+            viewer_disabled = fed_role in ("worker", "local") or suppress_local_viewer
             output.configure(args.run_dir, progress_every=prog_every,
                              evaluation_reminder=manual_evaluation_reminder(prepared.config, **labels),
-                             viewer_enabled=(False if fed_role in ("worker", "local") else None))
+                             viewer_enabled=(False if viewer_disabled else None))
             if fed_role in ("worker", "local"):
                 _validate_no_server_conflicts(args)
                 from contextlib import nullcontext
@@ -3006,13 +3347,15 @@ def _dispatch(args, *, output=None):
                     header_kwargs = {"execution": execution, "host": getattr(args, 'server_host', None)}
                     if fed_cfg is not None:
                         header_kwargs["federated"] = fed_cfg
+                    if mirror_cfg is not None:
+                        header_kwargs["mirror"] = mirror_cfg
                     _print_training_header(args.run_dir, exp_name or str(args.run_dir.name), dev, dashboard_url,
                                            **header_kwargs)
                 is_tty = bool(getattr(output.stdout.original, "isatty", lambda: False)()) if output and hasattr(output, "stdout") else False
                 is_profiled = getattr(prepared, "profile", None) is not None
                 human_footer = (not is_resume_cmd and not is_profiled or is_tty) and not getattr(args, "progress_json", False) and not getattr(args, "json", False) and not getattr(args, "quiet", False)
                 run_manifest = prepared.run(on_event=output.progress)
-                dash_footer = getattr(args, "_dashboard_url", None) or ("headless (viewer disabled)" if args.no_server else None)
+                dash_footer = getattr(args, "_dashboard_url", None) or ("headless (viewer disabled)" if (args.no_server or suppress_local_viewer) else None)
                 output.result(run_manifest, run_dir=args.run_dir, human=human_footer, dashboard_url=dash_footer)
         elif args.command == "join":
             import uuid
@@ -3362,6 +3705,8 @@ def _dispatch(args, *, output=None):
         else:
             if isinstance(exc, ModuleNotFoundError) and exc.name and exc.name.split(".")[0] in {"torch", "particlegan", "numpy"}:
                 print("error: training dependencies are missing; install 'hypergan[train]' in this environment", file=sys.stderr)
+            elif isinstance(exc, ModuleNotFoundError) and exc.name and exc.name.split(".")[0] in {"starlette", "uvicorn"}:
+                print(f"error: web/mirror serving dependencies are missing ({exc.name}); install 'hypergan[web]' in this environment", file=sys.stderr)
             else:
                 print(f"error: {exc}", file=sys.stderr)
         return 1

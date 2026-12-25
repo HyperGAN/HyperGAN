@@ -732,6 +732,7 @@ class ObservationService:
         self._ideals_cache = None
         self._summary_cache = None
         self._federated_cache = None
+        self._mirror_cache = None
         self._completed_eval_dirs = set()
         self._active_eval_cache = None
         self._active_eval_signature = None
@@ -740,11 +741,19 @@ class ObservationService:
         self.manifest = {'status': 'waiting'}
         self.metadata_revision = None
         self._discovery = None
+        self._watch_wakeup = asyncio.Event()
+        self._tail_wakeups: dict[str, asyncio.Event] = {}
         self._closed = False
         self._history_slots = asyncio.Semaphore(1)
         self._catchup_lock = asyncio.Lock()
         self._source_revision = 0
         self.discovery_error = None
+
+    def wake(self) -> None:
+        """Immediately wake the metadata watcher and active stream tails (called on event-loop thread)."""
+        self._watch_wakeup.set()
+        for ev in list(self._tail_wakeups.values()):
+            ev.set()
 
     async def start(self):
         await self._activate()
@@ -757,8 +766,9 @@ class ObservationService:
         self.manifest = await asyncio.to_thread(read_json, self.root, 'manifest.json')
         await asyncio.to_thread(self._read_cached_summary)
         await asyncio.to_thread(self._read_cached_federated)
+        mirror = await asyncio.to_thread(self._read_cached_mirror)
         self.run_id = self.manifest['run_id']
-        self.metadata_revision = self._metadata_key(self.manifest)
+        self.metadata_revision = self._metadata_key(self.manifest, mirror)
         # Refresh artifacts before spawning CPU-heavy cold _tail catchup tasks
         # so initial /runs/{id} activation does not contend on the GIL.
         await self.refresh_artifacts()
@@ -767,8 +777,30 @@ class ObservationService:
         self.notify('metadata', {'run': self.public_manifest(), 'revision': self.metadata_revision})
 
     @staticmethod
-    def _metadata_key(manifest):
-        return _digest({k: manifest.get(k) for k in ('run_id', 'attempt_id', 'metrics_catalog', 'status', 'recovery_parent')})
+    def _metadata_key(manifest, mirror=None):
+        payload = {k: manifest.get(k) for k in ('run_id', 'attempt_id', 'metrics_catalog', 'status', 'recovery_parent')}
+        if isinstance(mirror, dict):
+            payload['mirror'] = {
+                'state': mirror.get('state'),
+                'connected': mirror.get('connected'),
+                'remote_host': mirror.get('remote_host'),
+            }
+        return _digest(payload)
+
+    def _read_cached_mirror(self) -> dict | None:
+        try:
+            info = (self.root / 'mirror.json').lstat()
+            signature = (info.st_ino, info.st_mtime_ns, info.st_size) if _stat.S_ISREG(info.st_mode) else None
+        except OSError:
+            signature = None
+        if self._mirror_cache is not None and self._mirror_cache[0] == signature:
+            return self._mirror_cache[1]
+        loaded = None
+        if signature is not None:
+            raw = _insp_mod.inspect_mirror_state(self.root)
+            loaded = _insp_mod.public_mirror_summary(raw)
+        self._mirror_cache = (signature, loaded)
+        return loaded
 
     def _read_cached_summary(self) -> dict | None:
         try:
@@ -1020,7 +1052,13 @@ class ObservationService:
         if has_owner_lock:
             from .metric_evaluation import _owner_alive
             owner_alive = _owner_alive(path)
-        sig = (r_sig, p_sig, has_owner_lock, owner_alive, run_active)
+        mirror = self._read_cached_mirror()
+        mirror_live = bool(
+            isinstance(mirror, dict)
+            and mirror.get('connected') is True
+            and str(mirror.get('state') or '').strip().lower() == 'live'
+        )
+        sig = (r_sig, p_sig, has_owner_lock, owner_alive, run_active, mirror_live)
         if prev_entry is not None and prev_entry[0] == sig:
             return True, sig, prev_entry[1]
         try:
@@ -1041,18 +1079,20 @@ class ObservationService:
                 progress = {}
         hostname = progress.get('hostname') or receipt.get('hostname')
         if has_owner_lock and not owner_alive:
-            # Non-NFS remote sync (e.g. rsync/Colab) copies .owner.lock without holding
-            # a local flock: recognize active remote hosts while progress.json is fresh.
+            # Non-NFS remote sync (e.g. rsync/Colab) or mirror copies .owner.lock without holding
+            # a local flock: recognize active remote/mirrored hosts while progress.json is fresh.
             import socket
             remote_fresh = (
-                isinstance(hostname, str)
-                and hostname != socket.gethostname()
-                and p_st is not None
+                p_st is not None
                 and (time.time() - p_st.st_mtime) <= 120.0
+                and (
+                    mirror_live
+                    or (isinstance(hostname, str) and hostname != socket.gethostname())
+                )
             )
             if not remote_fresh:
                 return True, sig, None
-        elif not has_owner_lock and not run_active:
+        elif not has_owner_lock and not (run_active or mirror_live):
             return True, sig, None
         training_paused = bool(receipt.get('training_paused', False))
         exec_mode = receipt.get('execution_mode')
@@ -1159,6 +1199,10 @@ class ObservationService:
         except Exception:
             is_active = False
 
+        mirror = self._read_cached_mirror()
+        if isinstance(mirror, dict):
+            result['mirror'] = dict(mirror)
+
         raw_status = self.manifest.get('status') or (summary.get('status') if summary else None) or 'waiting'
         if (
             not is_active
@@ -1175,7 +1219,11 @@ class ObservationService:
             active = True
         elif (
             str(raw_status).strip().lower() in ('running', 'initializing')
-            and ((self.root / '.run.lock').exists() or _is_stale_unmodified_dir(self.root))
+            and (
+                (self.root / '.run.lock').exists()
+                or _is_stale_unmodified_dir(self.root)
+                or (isinstance(mirror, dict) and not mirror.get('connected'))
+            )
         ):
             status = 'stopped'
             active = False
@@ -1197,6 +1245,8 @@ class ObservationService:
                     result['remote'] = True
             except Exception:
                 pass
+        if isinstance(mirror, dict) and mirror.get('remote_host') and 'hostname' not in result:
+            result['hostname'] = mirror['remote_host']
 
         manifest_for_topo = (
             {**self.manifest, 'federated': result['federated']}
@@ -1724,10 +1774,14 @@ class ObservationService:
 
     async def _watch(self):
         while True:
+            self._watch_wakeup.clear()
             try:
                 if self.run_id is None:
                     await self._activate()
-                    await asyncio.sleep(self.poll_seconds)
+                    try:
+                        await asyncio.wait_for(self._watch_wakeup.wait(), timeout=self.poll_seconds)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 await self.discover()
                 manifest = await asyncio.to_thread(read_json, self.root, 'manifest.json')
@@ -1740,16 +1794,24 @@ class ObservationService:
                 await asyncio.to_thread(self._read_cached_federated)
                 new_fed_sig = self._federated_cache[0] if self._federated_cache is not None else None
                 fed_changed = new_fed_sig != prev_fed_sig
-                run_active = str(manifest.get('status') or '').strip().lower() in ('running', 'training', 'initializing', 'starting')
+                prev_mirror_sig = self._mirror_cache[0] if self._mirror_cache is not None else None
+                mirror = await asyncio.to_thread(self._read_cached_mirror)
+                new_mirror_sig = self._mirror_cache[0] if self._mirror_cache is not None else None
+                mirror_changed = new_mirror_sig != prev_mirror_sig
+                if mirror is not None or (self.root / '.run.lock').exists():
+                    run_active = await asyncio.to_thread(lambda: bool(_insp_mod.check_run_active(self.root)[0]))
+                else:
+                    run_active = str(manifest.get('status') or '').strip().lower() in ('running', 'training', 'initializing', 'starting')
                 active_evals = await asyncio.to_thread(self._scan_active_evaluations, run_active=run_active)
                 active_sig = json.dumps(active_evals, sort_keys=True, default=str)
                 active_changed = active_sig != self._active_eval_signature
                 self._active_eval_signature = active_sig
-                revision = self._metadata_key(manifest)
+                revision = self._metadata_key(manifest, mirror)
                 changed = (
                     manifest != self.manifest
                     or new_summary_sig != prev_summary_sig
                     or active_changed
+                    or mirror_changed
                     or (fed_changed and not isinstance(manifest.get('federated'), dict))
                 )
                 self.manifest = manifest
@@ -1765,7 +1827,10 @@ class ObservationService:
                     self.notify('metadata', {'run': self.public_manifest(), 'revision': revision})
             except (OSError, ValueError, KeyError) as exc:
                 self.notify('reset_required', {'reason': str(exc)})
-            await asyncio.sleep(self.poll_seconds)
+            try:
+                await asyncio.wait_for(self._watch_wakeup.wait(), timeout=self.poll_seconds)
+            except asyncio.TimeoutError:
+                pass
 
     def _page(self, stream_id, cursor, *, limit=256, include_cursors=True, max_bytes=4 * 1048576,
               _source_offsets_out=None):
@@ -1959,17 +2024,32 @@ class ObservationService:
                         self.notify('bootstrap_ready', {'status': 'lineage_ready'})
                 else:
                     stream.projected_offset = restored['projected_offset']
-        while True:
-            try:
-                wants_frames = any(
-                    getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id)
-                    for subscriber in self.subscribers
-                )
-                if not wants_frames:
-                    # Serialize bulk cold catchup pages across streams on this run
-                    # to avoid Python GIL thrashing between training & projection scans.
-                    if not stream.caught_up:
-                        async with self._catchup_lock:
+        tail_wakeup = asyncio.Event()
+        self._tail_wakeups[stream.stream_id] = tail_wakeup
+        try:
+            while True:
+                tail_wakeup.clear()
+                try:
+                    wants_frames = any(
+                        getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id)
+                        for subscriber in self.subscribers
+                    )
+                    if not wants_frames:
+                        # Serialize bulk cold catchup pages across streams on this run
+                        # to avoid Python GIL thrashing between training & projection scans.
+                        if not stream.caught_up:
+                            async with self._catchup_lock:
+                                count, lifecycle, generation, projected_offset, sequence, next_cursor, has_more = (
+                                    await asyncio.to_thread(
+                                        self._tail_catchup_page,
+                                        stream.stream_id,
+                                        stream.cursor,
+                                        stream.generation,
+                                        stream.projected_offset,
+                                        stream.sequence,
+                                    )
+                                )
+                        else:
                             count, lifecycle, generation, projected_offset, sequence, next_cursor, has_more = (
                                 await asyncio.to_thread(
                                     self._tail_catchup_page,
@@ -1980,110 +2060,107 @@ class ObservationService:
                                     stream.sequence,
                                 )
                             )
-                    else:
-                        count, lifecycle, generation, projected_offset, sequence, next_cursor, has_more = (
-                            await asyncio.to_thread(
-                                self._tail_catchup_page,
-                                stream.stream_id,
-                                stream.cursor,
-                                stream.generation,
-                                stream.projected_offset,
-                                stream.sequence,
-                            )
-                        )
-                    stream.generation = generation
-                    stream.projected_offset = projected_offset
-                    for ev in lifecycle:
-                        self._index_source(ev)
-                    stream.sequence = sequence
-                    stream.cursor = next_cursor
-                    had_frames = count > 0
-                    if had_frames:
-                        self._wake_frame_waiters(stream.stream_id)
-                else:
-                    frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
-                    for idx, (frame, cursor) in enumerate(zip(frames, cursors, strict=True), 1):
-                        if stream.stream_id in self.source_paths:
-                            generation = frame.get('stream_generation', frame['run_id'])
-                            if stream.generation is not None and stream.generation != generation:
-                                raise ValueError('Source stream generation changed')
-                            stream.generation = generation
-                        if stream.stream_id == 'training':
-                            self._index_source(frame)
-                        elif stream.stream_id.startswith('projection:'):
-                            if frame['source']['stream_id'] != 'training' or frame['source']['stream_generation'] != self.run_id:
-                                raise ValueError('Metric projection is not from the training stream')
-                            offset = _fast_cursor_offset(frame['source_cursor'])
-                            if offset <= (stream.projected_offset or 0):
-                                raise ValueError('Projection source cursor did not advance')
-                            stream.projected_offset = offset
-                        stream.cursor = cursor
-                        stream.sequence = frame.get('projection_sequence', stream.sequence + 1)
-                        envelope = {'stream_id': stream.stream_id, 'cursor': cursor, 'frame': frame}
-                        for subscriber in list(self.subscribers):
-                            if getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id):
-                                subscriber.offer('frame', envelope)
-                        if idx % 32 == 0:
+                        stream.generation = generation
+                        stream.projected_offset = projected_offset
+                        for ev in lifecycle:
+                            self._index_source(ev)
+                        stream.sequence = sequence
+                        stream.cursor = next_cursor
+                        had_frames = count > 0
+                        if had_frames:
                             self._wake_frame_waiters(stream.stream_id)
-                            await asyncio.sleep(0)
-                    stream.cursor = page['cursor']
-                    has_more = page['has_more']
-                    had_frames = bool(frames)
-                    if had_frames:
-                        self._wake_frame_waiters(stream.stream_id)
-                was_caught_up = stream.caught_up
-                stream.caught_up = not has_more
-                if stream.caught_up and not was_caught_up:
-                    self.notify('bootstrap_ready', {'stream_id': stream.stream_id, 'status': 'index_ready'})
-                stream.error = None
-                if (not self._closed and stream.caught_up and stream.cursor is not None
-                        and stream.sequence >= TAIL_CACHE_MIN_SEQUENCE
-                        and stream.sequence > saved_seq
-                        and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:'))):
-                    now = time.monotonic()
-                    if saved_seq == 0 or (stream.sequence - saved_seq) >= 256 or (now - last_saved_at) >= 5.0:
-                        cp_payload = {
-                            'schema_version': 1,
-                            'run_id': self.run_id,
-                            'stream_id': stream.stream_id,
-                            'cursor': stream.cursor,
-                            'sequence': stream.sequence,
-                        }
-                        if stream.stream_id == 'training':
-                            cp_payload['generation'] = stream.generation
-                            cp_payload['attempts'] = dict(self.attempts)
-                        else:
-                            cp_payload['projected_offset'] = stream.projected_offset
-                        saved_seq = stream.sequence
-                        last_saved_at = now
-                        await asyncio.to_thread(self._save_tail_checkpoint, stream.stream_id, cp_payload)
-                if had_frames and stream.stream_id == 'projection:' + MapSpec().revision:
-                    self.notify('heartbeat', {'run': self.public_manifest()})
-                if not has_more:
-                    if stream.stream_id.startswith('evaluation:') and stream.caught_up and stream.sequence >= 1:
-                        return
-                    await asyncio.sleep(self.poll_seconds)
-                else:
-                    await asyncio.sleep(0)
-            except FileNotFoundError as exc:
-                if stream.projected_offset is not None:
-                    changed = stream.error != str(exc)
-                    stream.error = str(exc)
-                    if changed and stream.stream_id == 'projection:' + MapSpec().revision:
+                    else:
+                        frames, cursors, page = await asyncio.to_thread(self.page, stream.stream_id, stream.cursor, limit=2048)
+                        for idx, (frame, cursor) in enumerate(zip(frames, cursors, strict=True), 1):
+                            if stream.stream_id in self.source_paths:
+                                generation = frame.get('stream_generation', frame['run_id'])
+                                if stream.generation is not None and stream.generation != generation:
+                                    raise ValueError('Source stream generation changed')
+                                stream.generation = generation
+                            if stream.stream_id == 'training':
+                                self._index_source(frame)
+                            elif stream.stream_id.startswith('projection:'):
+                                if frame['source']['stream_id'] != 'training' or frame['source']['stream_generation'] != self.run_id:
+                                    raise ValueError('Metric projection is not from the training stream')
+                                offset = _fast_cursor_offset(frame['source_cursor'])
+                                if offset <= (stream.projected_offset or 0):
+                                    raise ValueError('Projection source cursor did not advance')
+                                stream.projected_offset = offset
+                            stream.cursor = cursor
+                            stream.sequence = frame.get('projection_sequence', stream.sequence + 1)
+                            envelope = {'stream_id': stream.stream_id, 'cursor': cursor, 'frame': frame}
+                            for subscriber in list(self.subscribers):
+                                if getattr(subscriber, '_deliver_frames', True) and subscriber.accepts(stream.stream_id):
+                                    subscriber.offer('frame', envelope)
+                            if idx % 32 == 0:
+                                self._wake_frame_waiters(stream.stream_id)
+                                await asyncio.sleep(0)
+                        stream.cursor = page['cursor']
+                        has_more = page['has_more']
+                        had_frames = bool(frames)
+                        if had_frames:
+                            self._wake_frame_waiters(stream.stream_id)
+                    was_caught_up = stream.caught_up
+                    stream.caught_up = not has_more
+                    if stream.caught_up and not was_caught_up:
+                        self.notify('bootstrap_ready', {'stream_id': stream.stream_id, 'status': 'index_ready'})
+                    stream.error = None
+                    if (not self._closed and stream.caught_up and stream.cursor is not None
+                            and stream.sequence >= TAIL_CACHE_MIN_SEQUENCE
+                            and stream.sequence > saved_seq
+                            and (stream.stream_id == 'training' or stream.stream_id.startswith('projection:'))):
+                        now = time.monotonic()
+                        if saved_seq == 0 or (stream.sequence - saved_seq) >= 256 or (now - last_saved_at) >= 5.0:
+                            cp_payload = {
+                                'schema_version': 1,
+                                'run_id': self.run_id,
+                                'stream_id': stream.stream_id,
+                                'cursor': stream.cursor,
+                                'sequence': stream.sequence,
+                            }
+                            if stream.stream_id == 'training':
+                                cp_payload['generation'] = stream.generation
+                                cp_payload['attempts'] = dict(self.attempts)
+                            else:
+                                cp_payload['projected_offset'] = stream.projected_offset
+                            saved_seq = stream.sequence
+                            last_saved_at = now
+                            await asyncio.to_thread(self._save_tail_checkpoint, stream.stream_id, cp_payload)
+                    if had_frames and stream.stream_id == 'projection:' + MapSpec().revision:
                         self.notify('heartbeat', {'run': self.public_manifest()})
-                await asyncio.sleep(self.poll_seconds)
-            except (OSError, ValueError, KeyError) as exc:
-                stream.error = str(exc)
-                # Corrupt/replaced complete history must not be silently skipped:
-                # this tail ends, and discovery starts a new one only when the
-                # file itself is replaced.
-                self._failed[stream.stream_id] = self._file_identity(stream.stream_id) or (None, None, 0)
-                self._remove_tail_checkpoint(stream.stream_id)
-                if stream.stream_id == 'projection:' + MapSpec().revision:
-                    self.notify('heartbeat', {'run': self.public_manifest()})
-                self.notify('reset_required', {'stream_id': stream.stream_id, 'reason': str(exc)})
-                self._wake_frame_waiters(stream.stream_id)
-                return
+                    if not has_more:
+                        if stream.stream_id.startswith('evaluation:') and stream.caught_up and stream.sequence >= 1:
+                            return
+                        try:
+                            await asyncio.wait_for(tail_wakeup.wait(), timeout=self.poll_seconds)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0)
+                except FileNotFoundError as exc:
+                    if stream.projected_offset is not None:
+                        changed = stream.error != str(exc)
+                        stream.error = str(exc)
+                        if changed and stream.stream_id == 'projection:' + MapSpec().revision:
+                            self.notify('heartbeat', {'run': self.public_manifest()})
+                    try:
+                        await asyncio.wait_for(tail_wakeup.wait(), timeout=self.poll_seconds)
+                    except asyncio.TimeoutError:
+                        pass
+                except (OSError, ValueError, KeyError) as exc:
+                    stream.error = str(exc)
+                    # Corrupt/replaced complete history must not be silently skipped:
+                    # this tail ends, and discovery starts a new one only when the
+                    # file itself is replaced.
+                    self._failed[stream.stream_id] = self._file_identity(stream.stream_id) or (None, None, 0)
+                    self._remove_tail_checkpoint(stream.stream_id)
+                    if stream.stream_id == 'projection:' + MapSpec().revision:
+                        self.notify('heartbeat', {'run': self.public_manifest()})
+                    self.notify('reset_required', {'stream_id': stream.stream_id, 'reason': str(exc)})
+                    self._wake_frame_waiters(stream.stream_id)
+                    return
+        finally:
+            self._tail_wakeups.pop(stream.stream_id, None)
 
     @staticmethod
     def validate_stream_options(stream_id, *, framing='raw', frames=True, series=None, target_fps=None):

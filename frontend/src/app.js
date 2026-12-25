@@ -29,6 +29,7 @@ import {
   formatBatchPill,
   formatEvalHeaderPill,
   formatHostPill,
+  formatMirrorPill,
   formatTopologyPill,
   groupCatalogMetrics,
   isScalarTrainingMetric,
@@ -633,7 +634,22 @@ function updateRun(run, { skipSwarm = false } = {}) {
       ? `Batch ${fmt(run.global_batch_size)}`
       : "");
   setPill("run-batch-pill", batchText);
-  setPill("run-host-pill", formatHostPill(run));
+  const hostPill = $("run-host-pill");
+  if (hostPill) {
+    const mirrorInfo = formatMirrorPill(run);
+    if (mirrorInfo.text) {
+      hostPill.textContent = mirrorInfo.text;
+      hostPill.title = mirrorInfo.title;
+      hostPill.dataset.mirrorState = mirrorInfo.state;
+      hostPill.hidden = false;
+    } else {
+      const hostText = formatHostPill(run);
+      hostPill.textContent = hostText;
+      hostPill.title = hostText && run.remote && run.hostname ? `Remote host: ${run.hostname}` : "";
+      delete hostPill.dataset.mirrorState;
+      hostPill.hidden = !hostText;
+    }
+  }
   const evalPill = $("run-eval-pill");
   if (evalPill) {
     const evalInfo = formatEvalHeaderPill(run);

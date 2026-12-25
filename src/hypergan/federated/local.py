@@ -202,6 +202,7 @@ class LocalFederatedLauncher:
         open_browser: bool = False,
         viewer_dev: bool = False,
         allow_dependency_change: bool = False,
+        mirror: Any = None,
     ) -> None:
         self.config_path = config_path
         self.run_dir = Path(run_dir).resolve()
@@ -229,6 +230,7 @@ class LocalFederatedLauncher:
         self.open_browser = open_browser
         self.viewer_dev = viewer_dev
         self.allow_dependency_change = allow_dependency_change
+        self.mirror = mirror
 
         self.islands: tuple[str, ...] = parse_island_spec(devices, self.federated_config.islands)
 
@@ -295,12 +297,43 @@ class LocalFederatedLauncher:
             "allow_dependency_change": self.allow_dependency_change,
             "sys_path": sys_path,
         }
-        master_spec_path = launch_dir / "master.json"
-        atomic_json(master_spec_path, master_spec)
-
         master_env = dict(os.environ)
         master_env.update(master_env_ov)
         master_env[DEFAULT_TOKEN_ENV] = token
+
+        if self.mirror is not None:
+            from ..mirror.protocol import (
+                MIRROR_CERT_PIN_ENV,
+                MIRROR_TOKEN_ENV,
+                MirrorConfig,
+            )
+
+            mirror_cfg = (
+                MirrorConfig(url=self.mirror)
+                if isinstance(self.mirror, str)
+                else self.mirror
+            )
+            if not isinstance(mirror_cfg, MirrorConfig):
+                raise ValueError(
+                    f"mirror must be a MirrorConfig, URL string, or None, got {type(self.mirror).__name__}"
+                )
+            mirror_cfg = mirror_cfg.validate(require_url=True, resolve_env=True)
+            # Never serialize bearer token to disk or argv; keep it strictly in env.
+            master_spec["mirror"] = {
+                "url": mirror_cfg.url,
+                "checkpoints": mirror_cfg.checkpoints,
+                "token_file": mirror_cfg.token_file,
+                "ca_cert": mirror_cfg.ca_cert,
+                "cert_pin": mirror_cfg.cert_pin,
+                "drain_timeout": mirror_cfg.drain_timeout,
+            }
+            if mirror_cfg.token:
+                master_env[MIRROR_TOKEN_ENV] = mirror_cfg.token
+            if mirror_cfg.cert_pin:
+                master_env[MIRROR_CERT_PIN_ENV] = mirror_cfg.cert_pin
+
+        master_spec_path = launch_dir / "master.json"
+        atomic_json(master_spec_path, master_spec)
 
         master_log_path = self.run_dir / "federated-master.log"
         open_logs: list[Any] = []
@@ -412,6 +445,9 @@ class LocalFederatedLauncher:
                     worker_env = dict(os.environ)
                     worker_env.update(worker_env_ov)
                     worker_env[DEFAULT_TOKEN_ENV] = token
+                    # Workers never mirror canonical run state and never receive mirror secrets.
+                    for _mirror_env_key in ("HYPERGAN_MIRROR_URL", "HYPERGAN_MIRROR_TOKEN", "HYPERGAN_MIRROR_CERT_PIN"):
+                        worker_env.pop(_mirror_env_key, None)
 
                     worker_log_path = worker_dir / "worker.log"
                     worker_log_fh = worker_log_path.open("w", encoding="utf-8")
@@ -545,6 +581,7 @@ def run_federated_local(
     open_browser: bool = False,
     viewer_dev: bool = False,
     allow_dependency_change: bool = False,
+    mirror: Any = None,
 ) -> dict[str, Any]:
     """Launch a local multi-process federated run over real loopback TCP."""
     launcher = LocalFederatedLauncher(
@@ -574,6 +611,7 @@ def run_federated_local(
         open_browser=open_browser,
         viewer_dev=viewer_dev,
         allow_dependency_change=allow_dependency_change,
+        mirror=mirror,
     )
     return launcher.run()
 
@@ -592,6 +630,20 @@ def _run_subproc(spec_path: str) -> int:
     if role == "master":
         from .master import resume_federated_master, run_federated_master
 
+        mirror_kw: dict[str, Any] = {}
+        raw_mirror = spec.get("mirror")
+        if isinstance(raw_mirror, dict):
+            from ..mirror.protocol import DEFAULT_DRAIN_TIMEOUT, MirrorConfig
+
+            mirror_kw["mirror"] = MirrorConfig(
+                url=raw_mirror.get("url"),
+                checkpoints=raw_mirror.get("checkpoints", "latest"),
+                token_file=raw_mirror.get("token_file"),
+                ca_cert=raw_mirror.get("ca_cert"),
+                cert_pin=raw_mirror.get("cert_pin"),
+                drain_timeout=raw_mirror.get("drain_timeout", DEFAULT_DRAIN_TIMEOUT),
+            ).validate(require_url=True, resolve_env=True)
+
         if spec.get("is_resume"):
             resume_federated_master(
                 spec["run_dir"],
@@ -608,6 +660,7 @@ def _run_subproc(spec_path: str) -> int:
                 preview_name=spec.get("preview_name"),
                 steps=spec.get("steps"),
                 allow_dependency_change=bool(spec.get("allow_dependency_change", False)),
+                **mirror_kw,
             )
         else:
             run_federated_master(
@@ -624,6 +677,7 @@ def _run_subproc(spec_path: str) -> int:
                 preview_keep=spec.get("preview_keep"),
                 preview_keep_source=spec.get("preview_keep_source"),
                 preview_name=spec.get("preview_name"),
+                **mirror_kw,
             )
         return 0
 

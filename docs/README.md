@@ -18,6 +18,7 @@ Writing a model file, preparing data, training, watching and recovering runs.
 - [Image FID evaluation](image-fid.md): the pinned FID protocol and its `fid` extra.
 - [Whitepaper benchmark & diagnostic report](benchmarks.md): reproducible HyperGAN 2.2.0 / ParticleGAN 0.12.0 (`unified_v12`) vs Adam + R1 benchmarks with Inception/DINOv2 PRDC suites and sample grids.
 - [Web Observatory](local-web.md): `hypergan view`, the dashboard, authentication and the REST/SSE API.
+- [Detached remote mirror](remote-mirror.md): `hypergan mirror`, streaming remote Colab/cloud Masters (`--mirror`), 3-tier `--from` fan-out, and local Observatory recording.
 - [Observe a run and request a checkpoint](observation.md): events, progress and on-demand checkpoints.
 - [Recover training runs](recovery.md): checkpoints, resume and compatibility rules.
 - [Native CUDA training](cuda.md): single-GPU training and the CUDA test gate.

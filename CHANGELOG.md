@@ -4,6 +4,17 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+## 2.10.0 — 2026-12-25
+
+HyperGAN 2.10.0 adds **remote mirroring**. Train on a cloud GPU and keep a live copy of the run on your workstation. The training host connects outbound, so it needs no inbound port or shared filesystem.
+
+- Start `hypergan mirror runs/ --view --open` on the receiving machine. Pass `--mirror URL` to `hypergan train` or `hypergan resume`, or use `hg.mirror()` and the `mirror=` argument to `hg.train()`, `hg.resume()` and `hg.launch()`.
+- Follow metrics, previews and evaluations in the local Web Observatory. Request a checkpoint, sample or graceful stop, and see when the remote run disconnects or finishes. Use `hypergan mirror --from URL` to follow a relay from multiple workstations.
+- Preserve the event log byte for byte and resume locally from a complete mirrored checkpoint. The default `--mirror-checkpoints latest` policy copies the newest checkpoint. Choose `all`, `bundle` or `none` to control transfers.
+- Keep telemetry flowing during large uploads. At shutdown the publisher checks for final previews and artifacts again and uploads their files before publishing the indexes. Set `--mirror-drain-timeout` to adjust the 30-second default.
+- Mirroring is opt-in. The receiver uses the existing `web` extra and defaults to token authentication on `127.0.0.1:8766`. The publisher adds no training dependencies.
+
+Install `hypergan[web]==2.10.0` on a receiver without PyTorch. For training, install the matching Torch wheels and then run `python -m pip install "hypergan[all]==2.10.0"`. [Installation](https://github.com/HyperGAN/HyperGAN/blob/v2.10.0/README.md#install) · [Remote mirror setup](https://github.com/HyperGAN/HyperGAN/blob/v2.10.0/docs/remote-mirror.md)
 
 ## 2.9.0 — 2026-12-23
 

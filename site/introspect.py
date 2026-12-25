@@ -24,7 +24,7 @@ REPO_URL = "https://github.com/HyperGAN/HyperGAN"
 
 
 # ---------------------------------------------------------------------------
-# API grouping metadata (covers all 131 symbols in hypergan.__all__)
+# API grouping metadata (covers all 132 symbols in hypergan.__all__)
 # ---------------------------------------------------------------------------
 _API_GROUPS: list[tuple[str, str, str, list[str]]] = [
     (
@@ -159,6 +159,7 @@ _API_GROUPS: list[tuple[str, str, str, list[str]]] = [
             "LoadedGenerator",
             "view",
             "serve",
+            "mirror",
             "viewer_status",
             "stop_viewer",
             "ensure_dashboard_running",
@@ -316,9 +317,10 @@ _CLI_GROUPS: list[tuple[str, str, str, list[str]]] = [
     (
         "observatory-diagnostics",
         "Web Observatory & Diagnostics",
-        "Launch or manage the local Web Observatory dashboard and run hardware/CUDA/NCCL readiness diagnostics.",
+        "Launch or manage the local Web Observatory dashboard, detached remote Mirror service, and hardware/CUDA/NCCL readiness diagnostics.",
         [
             "view",
+            "mirror",
             "serve",
             "server-status",
             "stop-server",
@@ -358,6 +360,7 @@ _DOC_GROUP_DEFS: list[dict[str, Any]] = [
             "docs/image-fid.md",
             "docs/benchmarks.md",
             "docs/local-web.md",
+            "docs/remote-mirror.md",
             "docs/observation.md",
             "docs/recovery.md",
             "docs/deployment.md",
@@ -701,8 +704,8 @@ def _introspect_api(repo_root: Path, repo_url: str, commit: str) -> dict[str, An
     for name in all_symbols:
         aliases = reverse_aliases.get(name, [])
 
-        # Special handling for callable modules (`metrics`, `build`)
-        if name in ("metrics", "build"):
+        # Special handling for callable modules (`metrics`, `build`, `mirror`)
+        if name in ("metrics", "build", "mirror"):
             api_fn = getattr(hg_api, name, None)
             mod_obj = getattr(hypergan, name, None)
             sig = str(inspect.signature(api_fn)) if api_fn is not None else "(*args, **kwargs)"

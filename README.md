@@ -7,7 +7,7 @@
 
 **Train generative models. Follow their progress. Export the result.**
 
-[![PyPI v2.9.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
+[![PyPI v2.10.0](https://img.shields.io/pypi/v/hypergan?label=PyPI&color=2563eb)](https://pypi.org/project/hypergan/)
 [![Python 3.11–3.14](https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776ab)](https://pypi.org/project/hypergan/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a)](https://github.com/HyperGAN/HyperGAN/blob/master/LICENSE)
 [![CI](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml/badge.svg)](https://github.com/HyperGAN/HyperGAN/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-HyperGAN 2.9.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v22`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 131 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
+HyperGAN 2.10.0 trains generative models from declarative `hypergan-model/1` TOML recipes using [HNDL](https://hypergan.github.io/HyperGAN/reference/ops/) neural graphs and [ParticleGAN](https://github.com/HyperGAN/HyperGAN/blob/master/docs/particlegan.md) (`unified_v22`, multi-critic coupled thermal coordination). Drive every workflow from the Docker-style CLI or lazy-loaded typed Python API (`import hypergan as hg`, 132 public symbols), watch training live in the Foldlite DB WebAssembly Observatory, and build verified portable edge-compute artifacts (`hypergan build`).
 
 ![HyperGAN logo colorization: grayscale HG to a 4×4 colorized grid](https://raw.githubusercontent.com/HyperGAN/HyperGAN/master/docs/assets/hypergan-colorizer-banner.png)
 
@@ -48,7 +48,7 @@ Use Python 3.12+ for the tested training runtime. Lightweight package checks cov
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan[all]==2.9.0"
+python -m pip install "hypergan[all]==2.10.0"
 hypergan --help
 python -m hypergan --version
 ```
@@ -57,7 +57,7 @@ python -m hypergan --version
 
 ```sh
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
-python -m pip install "hypergan[all]==2.9.0"
+python -m pip install "hypergan[all]==2.10.0"
 ```
 
 ### From a Source Checkout
@@ -254,6 +254,20 @@ Viewer autostart is automatically suppressed in non-interactive shells (CI, back
 
 See [Local browser and streaming API](https://github.com/HyperGAN/HyperGAN/blob/master/docs/local-web.md) for `--auth token`, TLS proxy configuration (`--public-origin`), and the full `/api/runs/*` and `/api/v1/runs/*` REST/SSE contract.
 
+### Watch a remote run locally
+
+Install `hypergan[web]==2.10.0` on the receiving machine. Set the same `HYPERGAN_MIRROR_TOKEN` on both machines and forward the receiver’s port `8766` through an HTTPS tunnel. Keep the Web Observatory on loopback.
+
+```sh
+# On the receiving machine
+hypergan mirror runs/ --view --open
+
+# On the training machine, using your tunnel URL
+hypergan train model.toml --mirror https://mirror.example.com
+```
+
+The training machine opens the outbound connection. The local Observatory shows live metrics, previews and evaluations, and lets you request a sample, a checkpoint or a graceful stop. By default the mirror copies the latest checkpoint. See the [remote mirror guide](https://github.com/HyperGAN/HyperGAN/blob/master/docs/remote-mirror.md) for token setup, checkpoint policies and how to resume locally.
+
 ---
 
 ## Distributed Multi-GPU Scaling
@@ -266,7 +280,7 @@ Multi-host training is experimental. The two-node A10 smoke exercised the intern
 
 ## Python Developer API (`import hypergan as hg`)
 
-Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (131 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
+Every CLI workflow is mirrored in the top-level functional [Python API](https://hypergan.github.io/HyperGAN/reference/api/) (132 PEP 561 typed symbols, lazy-loaded so `import hypergan` never imports PyTorch until training or sampling runs):
 
 ```python
 import hypergan as hg

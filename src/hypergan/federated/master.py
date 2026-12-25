@@ -2020,6 +2020,7 @@ def run_federated_master(
     preview_keep: int | None = None,
     preview_keep_source: str | None = None,
     preview_name: str | None = None,
+    mirror: Any = None,
 ) -> dict[str, Any]:
     """Run a federated Master node (single-device or replicated island) under ``run_controller``."""
     fed_cfg = _normalize_master_federated_config(federated_config)
@@ -2052,6 +2053,7 @@ def run_federated_master(
         service_policy=service_policy,
         run_dir=run_dir,
     )
+    mirror_kw: dict[str, Any] = {"mirror": mirror} if mirror is not None else {}
     return controller_train(
         config_path,
         run_dir,
@@ -2065,6 +2067,7 @@ def run_federated_master(
         preview_keep_source=preview_keep_source,
         preview_name=sample_name(preview_name),
         execution_factory=factory,
+        **mirror_kw,
     )
 
 
@@ -2089,6 +2092,7 @@ def resume_federated_master(
     allow_device_change: bool = False,
     allow_batch_size_change: bool = False,
     allow_dependency_change: bool = False,
+    mirror: Any = None,
 ) -> dict[str, Any]:
     """Resume a federated Master run, preserving version, merged steps, saved swarm config, and outer momentum."""
     run_path = Path(run_dir).resolve()
@@ -2151,6 +2155,7 @@ def resume_federated_master(
         service_policy=service_policy,
         run_dir=run_path,
     )
+    mirror_kw: dict[str, Any] = {"mirror": mirror} if mirror is not None else {}
     return controller_resume(
         run_path,
         checkpoint,
@@ -2169,6 +2174,7 @@ def resume_federated_master(
         allow_batch_size_change=allow_batch_size_change,
         allow_dependency_change=allow_dependency_change,
         execution_factory=factory,
+        **mirror_kw,
     )
 
 

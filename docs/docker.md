@@ -4,7 +4,7 @@ HyperGAN provides a pinned, multi-stage OCI container profile in [`Dockerfile`](
 
 ## Container Contract
 
-- **Base image:** `python:3.12-slim-bookworm` (multi-stage `builder` and `runtime` stages)
+- **Base image:** `python:3.14-slim-trixie` (multi-stage `builder` and `runtime` stages)
 - **Installed artifact:** The `builder` stage builds a wheel into `/dist` (`python -m pip wheel --no-cache-dir --no-deps --wheel-dir /dist .`), and the `runtime` stage installs that wheel into the system environment.
 - **Unprivileged user:** Runs as `hypergan:hypergan` (`uid=1000`, `gid=1000`) with working directory `/workspace`.
 - **Mount points:**
@@ -125,5 +125,5 @@ docker run --rm --gpus all \
 
 ## Qualification Boundaries
 
-- The default `Dockerfile` validates the installed package, CLI entrypoints, volume mounts, and signal handling on `python:3.12-slim-bookworm`.
+- The default `Dockerfile` validates the installed package, CLI entrypoints, volume mounts, and signal handling on `python:3.14-slim-trixie`.
 - Multi-GPU and multi-node cluster container profiles follow their respective hardware and cluster qualification gates in [`docs/distributed.md`](distributed.md) and [`docs/cuda.md`](cuda.md).

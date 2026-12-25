@@ -78,6 +78,7 @@ _TEXT_GZIP_MEDIA_TYPES = frozenset(
         "application/json",
         "application/x-ndjson",
         "text/plain; charset=utf-8",
+        "text/markdown; charset=utf-8",
         "text/csv; charset=utf-8",
     }
 )
@@ -255,6 +256,8 @@ def _guess_media_type(path: Path) -> str:
         return "image/webp"
     if lower.endswith((".txt", ".sha256", ".log")):
         return "text/plain; charset=utf-8"
+    if lower.endswith(".md"):
+        return "text/markdown; charset=utf-8"
     if lower.endswith(".csv"):
         return "text/csv; charset=utf-8"
     return "application/octet-stream"

@@ -633,7 +633,7 @@ def _run_subproc(spec_path: str) -> int:
         mirror_kw: dict[str, Any] = {}
         raw_mirror = spec.get("mirror")
         if isinstance(raw_mirror, dict):
-            from ..mirror.protocol import MirrorConfig
+            from ..mirror.protocol import DEFAULT_DRAIN_TIMEOUT, MirrorConfig
 
             mirror_kw["mirror"] = MirrorConfig(
                 url=raw_mirror.get("url"),
@@ -641,7 +641,7 @@ def _run_subproc(spec_path: str) -> int:
                 token_file=raw_mirror.get("token_file"),
                 ca_cert=raw_mirror.get("ca_cert"),
                 cert_pin=raw_mirror.get("cert_pin"),
-                drain_timeout=raw_mirror.get("drain_timeout", 5.0),
+                drain_timeout=raw_mirror.get("drain_timeout", DEFAULT_DRAIN_TIMEOUT),
             ).validate(require_url=True, resolve_env=True)
 
         if spec.get("is_resume"):

@@ -212,7 +212,7 @@ Every mirrored run directory under `runs/<run_id>/` is a first-class HyperGAN ru
 - **Dual-lane head-of-line isolation**:
   - **Lane 1 (Telemetry & Control)** uses a dedicated keep-alive connection for gzipped `events.jsonl` slices (`<= 256 KiB`, throttled during bursts), coalesced JSON state snapshots, heartbeats, and control commands.
   - **Lane 2 (Binary Artifacts)** uses a separate keep-alive connection streaming `2 MiB` resumable chunks (previews first, then EMA `model.pt`, then checkpoints) with `O(1)` memory footprint so a 500 MiB checkpoint upload never delays live metrics or previews.
-- **Fault isolation & bounded shutdown**: Network outages, DNS failures, and slow mirrors use bounded socket timeouts and jittered exponential backoff inside daemon threads—they never raise into `run_controller`, never stall training steps, and bound shutdown flush strictly by `--mirror-drain-timeout` (default `5.0` seconds).
+- **Fault isolation & bounded shutdown**: Network outages, DNS failures, and slow mirrors use bounded socket timeouts and jittered exponential backoff inside daemon threads—they never raise into `run_controller`, never stall training steps, and bound shutdown flush strictly by `--mirror-drain-timeout` (default `30.0` seconds).
 
 ### Security Model
 
@@ -243,7 +243,7 @@ if __name__ == "__main__":
         steps=100,
         mirror="https://mirror.example.com",
         mirror_checkpoints="latest",
-        mirror_drain_timeout=5.0,
+        mirror_drain_timeout=30.0,
     )
 ```
 

@@ -11,7 +11,7 @@ git clone https://github.com/HyperGAN/HyperGAN.git
 cd HyperGAN
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install 'torch==2.14.0' --index-url https://download.pytorch.org/whl/cpu   # or the CUDA wheel
+python -m pip install 'torch==2.16.0' --index-url https://download.pytorch.org/whl/cpu   # or the CUDA wheel
 python -m pip install -e '.[dev,train,image,cifar,web]'
 ```
 

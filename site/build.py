@@ -151,7 +151,7 @@ QUICKSTART_SNIPPETS: dict[str, dict[str, str]] = {
         "lang": "sh",
         "code": """python -m venv .venv
 . .venv/bin/activate
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cu132
 python -m pip install "hypergan[all]=={version}"
 hypergan --help
 python -m hypergan --version""",
@@ -160,7 +160,7 @@ python -m hypergan --version""",
         "lang": "sh",
         "code": """python -m venv .venv
 . .venv/bin/activate
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu
 python -m pip install "hypergan[all]=={version}"
 hypergan --help
 python -m hypergan --version""",
@@ -171,7 +171,7 @@ python -m hypergan --version""",
 cd HyperGAN
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cu132
 python -m pip install -e ".[all]"
 hypergan --help""",
     },
@@ -459,7 +459,7 @@ def _build_search_index(
             "title": "Quickstart & Install",
             "url": "quickstart/index.html",
             "section": "Getting Started",
-            "summary": "Install HyperGAN with CUDA 13.0 or CPU PyTorch, scaffold a project, validate TOML, train, monitor in the Web Observatory, and build verified edge artifacts.",
+            "summary": "Install HyperGAN with CUDA 13.2 or CPU PyTorch, scaffold a project, validate TOML, train, monitor in the Web Observatory, and build verified edge artifacts.",
             "tags": ["install", "quickstart", "pypi", "cuda", "cpu", "scaffold", "train", "build"],
             "headings": [
                 "Install",
@@ -468,7 +468,7 @@ def _build_search_index(
                 "Sampling, Evaluation & Building Artifacts",
                 "Python API Quickstart",
             ],
-            "text": "pip install hypergan[all] torch torchvision cu130 hypergan new validate train status view sample evaluate build",
+            "text": "pip install hypergan[all] torch torchvision cu132 hypergan new validate train status view sample evaluate build",
         }
     )
 
@@ -903,7 +903,7 @@ def build_site(
         "quickstart.html",
         "quickstart/index.html",
         page_title=f"Quickstart & Install — HyperGAN v{meta['version']}",
-        page_description=f"Install HyperGAN {meta['version']} with CUDA 13.0 or CPU PyTorch, scaffold a project, train, monitor in the Web Observatory, and build verified edge artifacts.",
+        page_description=f"Install HyperGAN {meta['version']} with CUDA 13.2 or CPU PyTorch, scaffold a project, train, monitor in the Web Observatory, and build verified edge artifacts.",
         active_nav="quickstart",
         extra={
             "layout_mode": "docs",

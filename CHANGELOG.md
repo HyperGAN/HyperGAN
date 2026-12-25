@@ -4,6 +4,12 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Test and document PyTorch 2.16.0 with TorchVision 0.29.2, and move the container to Python 3.14 (`.github/workflows/`, `README.md`, `docs/`, `site/`, `Dockerfile`, `src/hypergan/qualify_worker.py`, `scripts/`, `tests/`).**
+  - CI, the install commands and the Modal images now use `torch==2.16.0`; NVIDIA installs use the CUDA 13.2 wheels, because PyTorch no longer publishes CUDA 13.0 wheels. The supported range stays `torch>=2.13,<3`.
+  - PyTorch 2.15 replaced its NCCL backend: a process group is bound to `device_id`, not to `torch.cuda.set_device`. `hypergan qualify`, the scaling benchmark, the multi-node smoke worker and the two-GPU tests now pass `device_id`, as `hypergan train` already did.
+  - PyTorch 2.16 removed `torch.jit.trace`. The `LoadedGenerator` portability test now covers `torch.export` with a saved and reloaded `.pt2` file. `hypergan build -t pt2` stays the supported export.
+  - The `Dockerfile` builds on `python:3.14-slim-trixie`, and `scripts/rocm_preflight.sh` installs the PyTorch 2.16.0 ROCm 10.2 wheels.
+
 - **Upgrade CI and test tooling to current releases (`.github/workflows/`, `frontend/README.md`, `tests/README.md`).**
   - Moved every workflow to the Node 24 generation of the GitHub actions: `setup-node@v7`, `upload-artifact@v7`, `download-artifact@v8` (a digest mismatch now fails the job), `configure-pages@v6`, `upload-pages-artifact@v5` (dotfiles such as `.nojekyll` are left out of the Pages artifact; Actions deployments never run Jekyll), `deploy-pages@v5`, `configure-aws-credentials` 6.3.3 and `checkout@v7` in the repository integrity check.
   - The offline chart bundle is checked with Node 26 LTS, browser tests use Playwright 1.66.0, and the S3 release job uses boto3 1.45.3.

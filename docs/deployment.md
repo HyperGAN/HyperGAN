@@ -69,7 +69,7 @@ hypergan build runs/toy -t bundle,unity,unreal,godot -o dist/toy-games
 For an HNDL generator, install CPU Torch, HyperGAN, NumPy and HNDL. HyperGAN rebuilds the component graph on load. Models with custom Python factories also need their importable modules and runtime dependencies. The `.pt` bundle contains the learned prior used by `sample`.
 
 ```sh
-python -m pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "torch==2.16.0" --index-url https://download.pytorch.org/whl/cpu
 python -m pip install "hypergan==2.9.0" "hndl>=0.19.1,<1" "numpy>=1.26,<3"
 ```
 
@@ -93,7 +93,7 @@ For conditional models, pass the model's named batch inputs to `generator.sample
 Install the same Torch version used to build the `.pt2` archive. Dynamic batch (`--batch dynamic`, default for `pt2`) traces with `Dim("batch", min=1)` so any batch size works; use `--batch static:1` for fixed single-sample graphs.
 
 ```sh
-python -m pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "torch==2.16.0" --index-url https://download.pytorch.org/whl/cpu
 ```
 
 ```python

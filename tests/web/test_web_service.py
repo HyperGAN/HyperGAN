@@ -1077,7 +1077,8 @@ def test_failed_bootstrap_job_can_retry_after_its_delivery_lease(tmp_path):
     asyncio.run(scenario())
 
 
-def test_corrupt_foldlite_cache_reports_job_error_and_allows_regeneration(tmp_path):
+@pytest.mark.parametrize('payload', [b'corrupt derived cache', b''], ids=['corrupt', 'emptied'])
+def test_corrupt_foldlite_cache_reports_job_error_and_allows_regeneration(tmp_path, payload):
     fixture_run(tmp_path, 3)
     async def scenario():
         service = await ObservationService(tmp_path, poll_seconds=.01).start()
@@ -1085,7 +1086,7 @@ def test_corrupt_foldlite_cache_reports_job_error_and_allows_regeneration(tmp_pa
             expected = await get_bootstrap(service)
             cache = next(service.view_cache_dir(MapSpec().revision).glob('*.fold'))
             service.jobs.clear()
-            cache.write_bytes(b'corrupt derived cache')
+            cache.write_bytes(payload)
             failed = service.bootstrap(MapSpec().revision, series=['loss/g_total'], bucket_steps=2)
             await failed.task
             assert failed.result is None

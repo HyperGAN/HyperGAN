@@ -89,6 +89,7 @@ const state = {
   swarmEvents: [],
   swarmMarkerMode: "churn",
   federatedRequest: 0,
+  pendingHashScroll: null,
 };
 let requestID = 0;
 /* host.js falls back to a portable SHA-256, so a missing Web Crypto API no longer
@@ -1738,10 +1739,41 @@ async function metadata(expectedEpoch = state.epoch, prefetched = null) {
   // Populate Model & configuration and Samples/artifacts in parallel so chart
   // bootstrap is never blocked waiting on artifact or model payloads.
   model.invalidate();
-  model.load().catch((error) => notice(error.message));
+  model
+    .load()
+    .catch((error) => notice(error.message))
+    .finally(() => alignPendingHashScroll("model"));
   refreshArtifacts().catch((error) => notice(error.message));
-  artifactFiles.refresh().catch(() => {});
+  artifactFiles
+    .refresh()
+    .catch(() => {})
+    .finally(() => alignPendingHashScroll("artifactFiles"));
   refreshFederated().catch(() => {});
+}
+function resolveHashScrollTarget(hash) {
+  if (hash === "#model" || hash === "#model-section") return "model-section";
+  if (hash === "#artifact-files") return "artifact-files";
+  if (hash === "#artifacts") return "artifacts";
+  if (hash === "#evaluations") return "evaluations";
+  if (hash === "#swarm") return "swarm";
+  return null;
+}
+function cancelPendingHashScroll() {
+  state.pendingHashScroll = null;
+}
+function alignPendingHashScroll(doneKey = null) {
+  const pending = state.pendingHashScroll;
+  if (!pending) return;
+  if (doneKey) pending.waiting.delete(doneKey);
+  if ($("workspace")?.hidden) return;
+  const targetId = pending.targetId;
+  const shouldClear = pending.waiting.size === 0;
+  requestAnimationFrame(() => {
+    if (state.pendingHashScroll !== pending) return;
+    const target = $(targetId);
+    if (target && !target.hidden) target.scrollIntoView({ block: "start" });
+    if (shouldClear) state.pendingHashScroll = null;
+  });
 }
 function resolveRunId(fallbackRunId) {
   const match = location.pathname.match(/\/runs\/([^/]+)/);
@@ -1753,6 +1785,10 @@ function resolveRunId(fallbackRunId) {
 async function connect() {
   connection("Connecting…");
   const initialSearch = location.search;
+  const hashTarget = resolveHashScrollTarget(location.hash);
+  state.pendingHashScroll = hashTarget
+    ? { targetId: hashTarget, waiting: new Set(["bootstrap", "model", "artifactFiles"]) }
+    : null;
   let runId = resolveRunId(null);
   let prefetched = null;
   if (runId) {
@@ -1797,15 +1833,7 @@ async function connect() {
   renderCatalog();
   $("login").hidden = true;
   $("workspace").hidden = false;
-  if (location.hash === "#model" || location.hash === "#model-section") {
-    requestAnimationFrame(() =>
-      $("model-section")?.scrollIntoView({ block: "start" }),
-    );
-  } else if (location.hash === "#artifact-files") {
-    requestAnimationFrame(() =>
-      $("artifact-files")?.scrollIntoView({ block: "start" }),
-    );
-  }
+  alignPendingHashScroll();
   state.bucket = initialBucket(state.run.steps);
   await reconfigure();
 }
@@ -1869,6 +1897,7 @@ async function reconfigure({ coarser = false } = {}) {
   connection("Loading history…");
   if (!viewSelection().length) {
     $("coverage").textContent = "No metrics selected";
+    alignPendingHashScroll("bootstrap");
     openStream(epoch);
     return;
   }
@@ -1915,6 +1944,7 @@ async function loadBootstrap(epoch) {
     notice(state.loadedNotice || "");
     state.loadedNotice = null;
     render();
+    alignPendingHashScroll("bootstrap");
     stopStream();
     openStream(epoch);
   } catch (error) {
@@ -2490,6 +2520,7 @@ if ($("section-nav")) {
     const hash = link.getAttribute("href");
     const target = $(hash.slice(1));
     if (!target || target.hidden) return;
+    cancelPendingHashScroll();
     event.preventDefault();
     try {
       history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
@@ -2687,6 +2718,14 @@ $("apply-range").onclick = () => {
   syncUrlState();
   reconfigure();
 };
+window.addEventListener("wheel", cancelPendingHashScroll, { passive: true });
+window.addEventListener("touchstart", cancelPendingHashScroll, { passive: true });
+window.addEventListener("pointerdown", cancelPendingHashScroll, { passive: true });
+window.addEventListener("keydown", (event) => {
+  if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+    cancelPendingHashScroll();
+  }
+});
 window.addEventListener("pagehide", () => {
   state.pageHidden = true;
   clearReceiptPolls();

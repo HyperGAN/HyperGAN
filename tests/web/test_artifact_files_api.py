@@ -114,16 +114,16 @@ def test_list_nested_artifacts_sorted_and_metadata(tmp_path):
     art = run_dir / "artifacts"
     (art / "eval" / "2026").mkdir(parents=True)
 
-    (art / "best_scorecard_live.json").write_text('{"score": 0.91}\n', encoding="utf-8")
-    (art / "best_rules_live.json").write_text('{"rules": [1, 2]}\n', encoding="utf-8")
-    (art / "cross_verify_report.md").write_text("# Report\n\nAll good.\n", encoding="utf-8")
-    (art / "eval" / "2026" / "SUMMARY.MD").write_text("## Nested\n", encoding="utf-8")
-    (art / "eval" / "SCORES.JSON").write_text('{"ok": true}\n', encoding="utf-8")
+    (art / "best_scorecard_live.json").write_text('{"score": 0.91}\n', encoding="utf-8", newline="\n")
+    (art / "best_rules_live.json").write_text('{"rules": [1, 2]}\n', encoding="utf-8", newline="\n")
+    (art / "cross_verify_report.md").write_text("# Report\n\nAll good.\n", encoding="utf-8", newline="\n")
+    (art / "eval" / "2026" / "SUMMARY.MD").write_text("## Nested\n", encoding="utf-8", newline="\n")
+    (art / "eval" / "SCORES.JSON").write_text('{"ok": true}\n', encoding="utf-8", newline="\n")
     (art / "weights.pt").write_bytes(b"\x80\x02PTDATA")
     (art / "plot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (art / "tokenizer.json").write_text('{"vocab_size": 100}\n', encoding="utf-8")
-    (art / "metrics_key_summary.json").write_text('{"fid": 12.3}\n', encoding="utf-8")
-    (art / "README").write_text("plain text without ext", encoding="utf-8")
+    (art / "tokenizer.json").write_text('{"vocab_size": 100}\n', encoding="utf-8", newline="\n")
+    (art / "metrics_key_summary.json").write_text('{"fid": 12.3}\n', encoding="utf-8", newline="\n")
+    (art / "README").write_text("plain text without ext", encoding="utf-8", newline="\n")
 
     session, app = _make_client(tmp_path)
     with TestClient(app, base_url=session.origin) as client:
@@ -205,7 +205,7 @@ def test_list_truncation_limit(tmp_path):
     art = tmp_path / "artifacts"
     art.mkdir()
     for i in range(5):
-        (art / f"item_{i}.json").write_text("{}", encoding="utf-8")
+        (art / f"item_{i}.json").write_text("{}", encoding="utf-8", newline="\n")
     result = list_artifact_files(tmp_path, run_id="run", max_files=2)
     assert result["truncated_list"] is True
     assert [f["path"] for f in result["files"]] == ["item_0.json", "item_1.json"]
@@ -251,16 +251,16 @@ def test_preview_json_markdown_and_edge_cases(tmp_path):
 
     json_text = json.dumps({"best_fid": 4.2, "rules": ["a", "b"]}, indent=2)
     md_text = "# Cross Verify\n\n- Metric: **0.95**\n- Arrow: →\n"
-    (art / "best_rules_live.json").write_text(json_text, encoding="utf-8")
-    (art / "nested" / "cross_verify_report.MD").write_text(md_text, encoding="utf-8")
-    (art / "empty.json").write_text("", encoding="utf-8")
-    (art / "partial.json").write_text('{"incomplete": [1, 2', encoding="utf-8")
+    (art / "best_rules_live.json").write_text(json_text, encoding="utf-8", newline="\n")
+    (art / "nested" / "cross_verify_report.MD").write_text(md_text, encoding="utf-8", newline="\n")
+    (art / "empty.json").write_text("", encoding="utf-8", newline="\n")
+    (art / "partial.json").write_text('{"incomplete": [1, 2', encoding="utf-8", newline="\n")
     (art / "bad_utf8.md").write_bytes(b"# Title\n\xff\xfevalid\n")
     (art / "weights.pt").write_bytes(b"\x00\x01\x02\x03")
-    (art / "notes.txt").write_text("plain text", encoding="utf-8")
+    (art / "notes.txt").write_text("plain text", encoding="utf-8", newline="\n")
     (art / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (art / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8")
-    (art / "noext").write_text("hello", encoding="utf-8")
+    (art / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8", newline="\n")
+    (art / "noext").write_text("hello", encoding="utf-8", newline="\n")
 
     session, app = _make_client(tmp_path)
     with TestClient(app, base_url=session.origin) as client:
@@ -446,7 +446,7 @@ def test_path_traversal_and_malformed_paths_rejected(tmp_path):
     _fixture_run(tmp_path)
     art = tmp_path / "artifacts"
     (art / "sub").mkdir(parents=True)
-    (art / "ok.json").write_text("{}", encoding="utf-8")
+    (art / "ok.json").write_text("{}", encoding="utf-8", newline="\n")
 
     traversal_payloads = [
         "",
@@ -525,8 +525,8 @@ def test_dotfiles_and_secrets_hidden_and_forbidden(tmp_path):
     (art / "secrets").mkdir(parents=True)
 
     # Visible legitimate files
-    (art / "best_rules_live.json").write_text('{"ok": 1}', encoding="utf-8")
-    (art / "sub" / "report.md").write_text("# OK\n", encoding="utf-8")
+    (art / "best_rules_live.json").write_text('{"ok": 1}', encoding="utf-8", newline="\n")
+    (art / "sub" / "report.md").write_text("# OK\n", encoding="utf-8", newline="\n")
 
     # Dotfiles & secret files that MUST NEVER be listed or served
     secret_files = [
@@ -562,7 +562,7 @@ def test_dotfiles_and_secrets_hidden_and_forbidden(tmp_path):
     for rel in secret_files:
         p = art / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+        p.write_text("TOP_SECRET_VALUE", encoding="utf-8", newline="\n")
 
     session, app = _make_client(tmp_path)
     with TestClient(app, base_url=session.origin) as client:
@@ -597,13 +597,13 @@ def test_symlink_escape_and_symlink_dir_protection(tmp_path):
     outside_dir = tmp_path / "outside"
     outside_dir.mkdir()
     outside_file = outside_dir / "outside_data.json"
-    outside_file.write_text('{"leaked": true}', encoding="utf-8")
+    outside_file.write_text('{"leaked": true}', encoding="utf-8", newline="\n")
 
     _fixture_run(run_dir)
     art = run_dir / "artifacts"
     art.mkdir()
     real_ok = art / "real.json"
-    real_ok.write_text('{"safe": true}', encoding="utf-8")
+    real_ok.write_text('{"safe": true}', encoding="utf-8", newline="\n")
 
     # 1. File symlink escaping outside artifacts/
     (art / "escape_outside.json").symlink_to(outside_file)
@@ -691,11 +691,11 @@ def test_token_auth_and_openapi_contract(tmp_path):
     _fixture_run(tmp_path)
     art = tmp_path / "artifacts"
     art.mkdir()
-    (art / "best_rules_live.json").write_text('{"a": 1}', encoding="utf-8")
+    (art / "best_rules_live.json").write_text('{"a": 1}', encoding="utf-8", newline="\n")
 
     session, app = _make_client(tmp_path, auth="token")
     session.write_credentials(tmp_path / "session.json")
-    token = json.loads((tmp_path / "session.json").read_text())["token"]
+    token = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))["token"]
 
     with TestClient(app, base_url=session.origin) as client:
         # Unauthenticated -> 401 across both /api/v1/runs and /api/runs
@@ -756,19 +756,19 @@ def test_sse_artifacts_event_fires_on_visible_artifact_changes_only(tmp_path):
                         return json.loads(chunk.split(b"data: ", 1)[1])
 
             # Adding a dotfile secret MUST NOT emit an artifacts SSE event
-            (art / ".mirror_token").write_text("secret-token", encoding="utf-8")
+            (art / ".mirror_token").write_text("secret-token", encoding="utf-8", newline="\n")
             await service.refresh_artifacts()
             with pytest.raises(asyncio.TimeoutError):
                 await next_artifacts_event(timeout=0.15)
 
             # Adding a visible JSON artifact MUST emit an artifacts SSE event with files_revision
-            (art / "best_rules_live.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (art / "best_rules_live.json").write_text('{"v": 1}\n', encoding="utf-8", newline="\n")
             await service.refresh_artifacts()
             payload1 = await next_artifacts_event(timeout=3.0)
             assert "files_revision" in payload1
 
             # Updating the visible artifact emits a new artifacts event with updated files_revision
-            (art / "best_rules_live.json").write_text('{"v": 2, "extra": true}\n', encoding="utf-8")
+            (art / "best_rules_live.json").write_text('{"v": 2, "extra": true}\n', encoding="utf-8", newline="\n")
             await service.refresh_artifacts()
             payload2 = await next_artifacts_event(timeout=3.0)
             assert payload2["files_revision"] != payload1["files_revision"]

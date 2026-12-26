@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install boto3==1.43.68
+      - run: python -m pip install boto3==1.45.3
       - run: python -m unittest discover -s tests -p test_publish_s3_release.py
       - name: Verify the artifact manifests
         id: plan
@@ -65,8 +65,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install boto3==1.43.68
-      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+      - run: python -m pip install boto3==1.45.3
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_S3_RELEASE_ROLE_ARN }}
           allowed-account-ids: '563240432511'

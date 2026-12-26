@@ -349,6 +349,14 @@ Explore the full documentation on [hypergan.github.io/HyperGAN](https://hypergan
 
 ---
 
+## Support
+
+For a bug, [open a community issue](https://github.com/HyperGAN/HyperGAN/issues) with your HyperGAN version, a minimal TOML model file and the error. Remove private paths and data first.
+
+For paid help adapting a HyperGAN training pipeline to your image data, [contact 255labs](https://255labs.xyz/consulting/ai/custom-ai-pipelines.html?project=hypergan#contact). Describe your input format, target hardware and the samples you want to generate.
+
+---
+
 ## Development and Migration
 
 HyperGAN uses **Foldlite DB** (`foldlitedb>=0.7.0,<0.8`) for append-only event journals, `.fold` views, and shared Rust/WASM reducers:

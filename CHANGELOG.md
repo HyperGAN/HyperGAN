@@ -4,6 +4,11 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Upgrade CI and test tooling to current releases (`.github/workflows/`, `frontend/README.md`, `tests/README.md`).**
+  - Moved every workflow to the Node 24 generation of the GitHub actions: `setup-node@v7`, `upload-artifact@v7`, `download-artifact@v8` (a digest mismatch now fails the job), `configure-pages@v6`, `upload-pages-artifact@v5` (dotfiles such as `.nojekyll` are left out of the Pages artifact; Actions deployments never run Jekyll), `deploy-pages@v5`, `configure-aws-credentials` 6.3.3 and `checkout@v7` in the repository integrity check.
+  - The offline chart bundle is checked with Node 26 LTS, browser tests use Playwright 1.66.0, and the S3 release job uses boto3 1.45.3.
+  - Viewer tests install `httpx>=0.29,<0.30` for live-server requests and `httpx2>=2.18,<3` for Starlette's `TestClient`, which prefers `httpx2` and supports `httpx` only below 0.29.
+
 ## 2.10.0 — 2026-12-25
 
 HyperGAN 2.10.0 adds **remote mirroring**. Train on a cloud GPU and keep a live copy of the run on your workstation. The training host connects outbound, so it needs no inbound port or shared filesystem.

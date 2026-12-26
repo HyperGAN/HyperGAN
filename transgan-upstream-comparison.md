@@ -3,7 +3,7 @@
 Reviewed [VITA-Group/TransGAN](https://github.com/VITA-Group/TransGAN/tree/6b85440ca56716fd7a60bac964466cc0296ce663)
 at commit `6b85440ca56716fd7a60bac964466cc0296ce663` on 2026-09-23.
 The comparison target is our
-[`transgan-projected-dinov3-128-stable.toml`](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/archive/transgan-projected-dinov3-128-stable.toml).
+[`transgan-projected-dinov3-128-stable.toml`](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/examples/archive/transgan-projected-dinov3-128-stable.toml).
 
 The official checkout has no dedicated 128px launcher. Its released high-resolution
 launchers use 256px variants, with additional mechanisms beyond paper section 3.4.

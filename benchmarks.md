@@ -24,7 +24,7 @@ Across **20 exported 50k-evaluated bundles** (9 new `unified_v17`/`v16` snapshot
 
 ## Protocol & Fairness Contract
 
-All scratch-critic benchmark configurations live under [`benchmarks/whitepaper/`](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/benchmarks/whitepaper/README.md) and adhere to strict declarative and statistical fairness rules:
+All scratch-critic benchmark configurations live under [`benchmarks/whitepaper/`](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/benchmarks/whitepaper/README.md) and adhere to strict declarative and statistical fairness rules:
 
 1. **Pure Declarative HNDL Architectures:** Every generator and discriminator is defined natively in `format = "hypergan-model/1"` + HNDL (`factory = "hndl"`), with **no custom PyTorch `nn.Module` shortcuts, no spectral normalization, no LR annealing (`lr_floor = 1.0`, `network_lr_floor = 1.0`), and no Adaptive Discriminator Augmentation (ADA)** (paired TransGAN configs include identical fixed in-graph `diff_augment(transforms="translation,cutout,color")` in the discriminator). Every `*-v17.toml`, `*-v12.toml`, and `*-adam.toml` trio uses **byte-identical Generator and Discriminator HNDL graphs**, identical initialization, identical CIFAR-10 data pipelines (`batch_size = 256` except `36.3M` at `batch_size = 128`, random horizontal flips during training), and `seed = 0` (zero seed sweeps).
 2. **Zero-Override ParticleGAN Presets vs Fair `Adam + R1`:**

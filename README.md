@@ -1,6 +1,6 @@
 # HyperGAN documentation
 
-Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
+Start with the [README](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/README.md) for installation and the CLI tour, and the [glossary](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/GLOSSARY.md) for terms. Pages below are grouped by who they are for.
 
 ## User guide
 
@@ -63,4 +63,4 @@ Contracts for contributors working on the engine, distributed execution and stor
 - [CI and PyPI releases](releasing.md)
 - [Versioned API docs and assets on S3](s3-releases.md)
 
-The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/reports), with older ones under `reports/archive/`.
+The test layout and how to run each tier are in [tests/README.md](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/tests/README.md). Dated design notes and experiment reports are in [reports/](https://github.com/HyperGAN/HyperGAN/tree/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/reports), with older ones under `reports/archive/`.

@@ -86,7 +86,7 @@ with torch.inference_mode():
     walk = generator.interpolate(seed_a=100, seed_b=200, steps=20, mode="slerp")
 ```
 
-For conditional models, pass the model's named batch inputs to `generator.sample(count=..., inputs={...})`. A model binding `batch.gray` expects a batch under the key `gray`. For offline sampling directly from a run, see the [sampling guide](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/README.md#sampling-evaluation--building-artifacts).
+For conditional models, pass the model's named batch inputs to `generator.sample(count=..., inputs={...})`. A model binding `batch.gray` expects a batch under the key `gray`. For offline sampling directly from a run, see the [sampling guide](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/README.md#sampling-evaluation--building-artifacts).
 
 ## PyTorch exported program (`-t pt2`)
 

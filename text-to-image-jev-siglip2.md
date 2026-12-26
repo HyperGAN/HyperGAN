@@ -9,8 +9,8 @@ An exploratory 128×128 text-to-image ParticleGAN (`unified_v20`) pipeline pairi
 
 Two runnable model files ship under `examples/`:
 
-- [`examples/text2img-flowers102-jev-siglip2-128.toml`](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/text2img-flowers102-jev-siglip2-128.toml) — **Run #1 baseline** (match-only Jev prompt, raw unit-norm SigLIP2 text concat).
-- [`examples/text2img-flowers102-jev3way-centered-128.toml`](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/text2img-flowers102-jev3way-centered-128.toml) — **Run #2** (3-way joint realism+match Jev prompt + train-mean-centered SigLIP2 text concat).
+- [`examples/text2img-flowers102-jev-siglip2-128.toml`](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/examples/text2img-flowers102-jev-siglip2-128.toml) — **Run #1 baseline** (match-only Jev prompt, raw unit-norm SigLIP2 text concat).
+- [`examples/text2img-flowers102-jev3way-centered-128.toml`](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/examples/text2img-flowers102-jev3way-centered-128.toml) — **Run #2** (3-way joint realism+match Jev prompt + train-mean-centered SigLIP2 text concat).
 
 ---
 

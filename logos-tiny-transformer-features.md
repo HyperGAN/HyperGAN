@@ -1,6 +1,6 @@
 # 128px logos with the CIFAR feature-only recipe
 
-The [single-file configuration](https://github.com/HyperGAN/HyperGAN/blob/8eba0e15a5c0865b8d8fdf603ef35edb8756f279/examples/archive/logos-tiny-transformer-resnet-features-128.toml)
+The [single-file configuration](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/examples/archive/logos-tiny-transformer-resnet-features-128.toml)
 embeds both complete G/D HNDL definitions inline in `source`. It adapts the
 working [CIFAR experiment](cifar-tiny-transformer.md) to logos while retaining
 its latent, prior, optimizer, adversarial objective, and regularization.

@@ -10,6 +10,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
   - PyTorch 2.16 removed `torch.jit.trace`. The `LoadedGenerator` portability test now covers `torch.export` with a saved and reloaded `.pt2` file. `hypergan build -t pt2` stays the supported export.
   - The `Dockerfile` builds on `python:3.14-slim-trixie`, and `scripts/rocm_preflight.sh` installs the PyTorch 2.16.0 ROCm 10.2 wheels.
 
+- **Avoid a viewer startup race.** The viewer monitor now honors the existing startup reservation before probing the supervisor lock. The mirror test starts its short expiry window after both event streams are ready.
+
 - **Upgrade CI and test tooling to current releases (`.github/workflows/`, `frontend/README.md`, `tests/README.md`).**
   - Moved every workflow to the Node 24 generation of the GitHub actions: `setup-node@v7`, `upload-artifact@v7`, `download-artifact@v8` (a digest mismatch now fails the job), `configure-pages@v6`, `upload-pages-artifact@v5` (dotfiles such as `.nojekyll` are left out of the Pages artifact; Actions deployments never run Jekyll), `deploy-pages@v5`, `configure-aws-credentials` 6.3.3 and `checkout@v7` in the repository integrity check.
   - The offline chart bundle is checked with Node 26 LTS, browser tests use Playwright 1.66.0, and the S3 release job uses boto3 1.45.3.

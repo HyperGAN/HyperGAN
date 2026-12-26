@@ -66,6 +66,24 @@ def make_run(root):
                                           steps=250, status='running', metrics_catalog=revision))
 
 
+def test_startup_reservation_leaves_the_broker_lock_alone(tmp_path, monkeypatch):
+    from hypergan import web_autostart
+    from hypergan.run_state import run_lock
+
+    private = web_autostart._registry(tmp_path / 'run')
+    state = dict(status='starting', started_at=time.time())
+    with monkeypatch.context() as patch:
+        # The monitor can run between Popen and the broker taking its lock.
+        # Even a momentary probe here would make the non-blocking broker fail.
+        patch.setattr(web_autostart, '_locked', lambda _: pytest.fail('probed during handoff'))
+        assert web_autostart._running(private, state)
+
+    state['started_at'] -= 20
+    assert not web_autostart._running(private, state)
+    with run_lock(private / 'service'):
+        assert web_autostart._running(private, state)
+
+
 def test_pending_start_survives_context_exit_then_reuses_and_stops(tmp_path):
     from hypergan.web_autostart import _probe, stop_viewer
     root = tmp_path / 'run'

@@ -724,7 +724,6 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         view_host="127.0.0.1",
         view_port=0,
         view_auth="none",
-        lease_seconds=1.5,
         project=True,
     )
 
@@ -806,22 +805,12 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         deadline = time.monotonic() + 5.0
         projected_ready = False
         while time.monotonic() < deadline:
-            # Keep lease alive while waiting
-            httpx.post(f"{server.url}{MIRROR_API_PREFIX}/runs/{run_id}/heartbeat", headers=s_hdr, json={}, timeout=5.0)
             v = httpx.get(f"{server.view_url}/api/v1/runs/{run_id}/views", timeout=5.0).json()
             if v.get("status") == "available":
                 projected_ready = True
                 break
             time.sleep(0.05)
         assert projected_ready, "Background Projector did not project mirrored events"
-
-        # Refresh lease right before step 3 so slower CI runners don't expire mid-check.
-        assert httpx.post(
-            f"{server.url}{MIRROR_API_PREFIX}/runs/{run_id}/heartbeat",
-            headers=s_hdr,
-            json={},
-            timeout=5.0,
-        ).status_code == 200
 
         # 3. Verify public_manifest(), read_run_summary(), /api/v1/runs, and SSR HTML badge
         pub = httpx.get(f"{server.view_url}/api/v1/runs/{run_id}", timeout=5.0).json()
@@ -833,7 +822,7 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         assert pub["mirror"]["connected"] is True
         assert pub["mirror"]["remote_host"] == "colab-l4"
         assert pub["mirror"]["events_offset"] == len(ev_bytes)
-        assert pub["mirror"]["lease_seconds"] == pytest.approx(1.5)
+        assert pub["mirror"]["lease_seconds"] == pytest.approx(cfg.lease_seconds)
         assert len(pub["active_evaluations"]) == 1
         assert pub["active_evaluations"][0]["metric_id"] == "fid50k_train"
 
@@ -854,6 +843,7 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
         async def observe_lease_expiry_and_reconnect():
             run_events: list[tuple[str, dict]] = []
             root_events: list[tuple[str, dict]] = []
+            subscribed = asyncio.Barrier(2)
 
             async with httpx.AsyncClient(base_url=server.view_url, timeout=10.0) as client:
                 async def read_run_sse():
@@ -870,6 +860,19 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
                             elif line.startswith("data: ") and ev_name:
                                 payload = json.loads(line[6:])
                                 run_events.append((ev_name, payload))
+                                if ev_name == "ready":
+                                    assert payload["run"]["mirror"]["state"] == "live"
+                                    # Give setup the normal lease. Start the short expiry
+                                    # window only once both streams can see the transition.
+                                    await subscribed.wait()
+                                    hb = await client.post(
+                                        f"{server.url}{MIRROR_API_PREFIX}/runs/{run_id}/heartbeat",
+                                        headers=s_hdr,
+                                        json={"lease_seconds": 1.5},
+                                        timeout=5.0,
+                                    )
+                                    assert hb.status_code == 200
+                                    assert hb.json()["lease_seconds"] == pytest.approx(1.5)
                                 ev_name = None
                                 if any(
                                     e == "metadata"
@@ -888,6 +891,8 @@ def test_empty_mirror_root_dashboard_and_live_sse_with_lease_expiry(tmp_path):
                             elif line.startswith("data: ") and ev_name:
                                 payload = json.loads(line[6:])
                                 root_events.append((ev_name, payload))
+                                if ev_name == "ready":
+                                    await subscribed.wait()
                                 ev_name = None
                                 if any(
                                     e == "runs"

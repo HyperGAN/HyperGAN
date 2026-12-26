@@ -1,6 +1,6 @@
 # Container Profile (`Dockerfile`)
 
-HyperGAN provides a pinned, multi-stage OCI container profile in [`Dockerfile`](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/Dockerfile) built from the installed wheel rather than a raw repository checkout.
+HyperGAN provides a pinned, multi-stage OCI container profile in [`Dockerfile`](https://github.com/HyperGAN/HyperGAN/blob/c667a8eb5d4be43484be6c519d378f53c1d8f1ac/Dockerfile) built from the installed wheel rather than a raw repository checkout.
 
 ## Container Contract
 

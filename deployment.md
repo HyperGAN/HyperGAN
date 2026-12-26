@@ -70,7 +70,7 @@ For an HNDL generator, install CPU Torch, HyperGAN, NumPy and HNDL. HyperGAN reb
 
 ```sh
 python -m pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "hypergan==2.10.0" "hndl>=0.19.1,<1" "numpy>=1.26,<3"
+python -m pip install "hypergan==2.10.1" "hndl>=0.19.1,<1" "numpy>=1.26,<3"
 ```
 
 ```python
@@ -86,7 +86,7 @@ with torch.inference_mode():
     walk = generator.interpolate(seed_a=100, seed_b=200, steps=20, mode="slerp")
 ```
 
-For conditional models, pass the model's named batch inputs to `generator.sample(count=..., inputs={...})`. A model binding `batch.gray` expects a batch under the key `gray`. For offline sampling directly from a run, see the [sampling guide](https://github.com/HyperGAN/HyperGAN/blob/a0cbb3b677d13bda2d3c0d64f3958f50876ba00f/README.md#sampling-evaluation--building-artifacts).
+For conditional models, pass the model's named batch inputs to `generator.sample(count=..., inputs={...})`. A model binding `batch.gray` expects a batch under the key `gray`. For offline sampling directly from a run, see the [sampling guide](https://github.com/HyperGAN/HyperGAN/blob/c667a8eb5d4be43484be6c519d378f53c1d8f1ac/README.md#sampling-evaluation--building-artifacts).
 
 ## PyTorch exported program (`-t pt2`)
 

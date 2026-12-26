@@ -285,11 +285,52 @@ def schemas():
         'warnings': {'type': 'array', 'items': {'type': 'string'}}},
         ('schema_version', 'formulation', 'losses', 'optimizers', 'networks'),
         description='Local absolute paths are shown as …/basename.')
+    artifact_file = object_schema({
+        'path': {'type': 'string'},
+        'name': {'type': 'string'},
+        'size_bytes': SAFE_INTEGER,
+        'mtime': {'type': 'number'},
+        'mtime_iso': {'type': 'string'},
+        'extension': {'type': 'string'},
+        'kind': {'enum': ['json', 'markdown', 'other']},
+        'media_type': {'type': 'string'},
+        'previewable': {'type': 'boolean'},
+        'preview_url': {'type': ['string', 'null']},
+        'download_url': {'type': 'string'},
+    }, ('path', 'name', 'size_bytes', 'mtime', 'mtime_iso', 'extension', 'kind',
+        'media_type', 'previewable', 'preview_url', 'download_url'))
+    artifact_files = object_schema({
+        'schema_version': {'const': 1},
+        'run_id': {'type': 'string'},
+        'max_preview_bytes': SAFE_INTEGER,
+        'truncated_list': {'type': 'boolean'},
+        'files': {'type': 'array', 'items': ref('ArtifactFile')},
+    }, ('schema_version', 'run_id', 'max_preview_bytes', 'truncated_list', 'files'))
+    artifact_preview = object_schema({
+        'schema_version': {'const': 1},
+        'run_id': {'type': 'string'},
+        'path': {'type': 'string'},
+        'name': {'type': 'string'},
+        'extension': {'enum': ['.json', '.md']},
+        'kind': {'enum': ['json', 'markdown']},
+        'media_type': {'type': 'string'},
+        'content': {'type': 'string'},
+        'size_bytes': SAFE_INTEGER,
+        'preview_bytes': SAFE_INTEGER,
+        'max_preview_bytes': SAFE_INTEGER,
+        'truncated': {'type': 'boolean'},
+        'mtime': {'type': 'number'},
+        'mtime_iso': {'type': 'string'},
+        'download_url': {'type': 'string'},
+    }, ('schema_version', 'run_id', 'path', 'name', 'extension', 'kind', 'media_type',
+        'content', 'size_bytes', 'preview_bytes', 'max_preview_bytes', 'truncated',
+        'mtime', 'mtime_iso', 'download_url'))
     return {'Histogram': histogram, 'SourceIdentity': source, 'Emission': emission, 'ProjectionFrame': frame, 'Event': event,
             'Point': point, 'EnvelopeState': envelope, 'Group': group, 'Bootstrap': bootstrap,
             'Page': page, 'MetricIdeal': ideal, 'Catalog': catalog, 'StreamFrame': stream_frame, 'StreamFrameBatch': stream_frame_batch, 'StreamControl': control,
             'Run': run, 'Model': model, 'Network': network, 'NetworkGraph': graph, 'LossTerm': loss_term,
             'FederatedSummary': federated_summary, 'FederatedWorker': federated_worker, 'FederatedSnapshot': federated_snapshot,
+            'ArtifactFile': artifact_file, 'ArtifactFiles': artifact_files, 'ArtifactPreview': artifact_preview,
             'Error': object_schema({'error': {'type': 'string'}}, ('error',)),
             'Pending': object_schema({'status': {'enum': ['indexing', 'reducing']},
                                      'reason': {'type': 'string'}, 'job_id': HASH}, ('status',))}
@@ -307,22 +348,45 @@ def enrich(document):
             else 'Page' if path.endswith('/events')
             else 'Model' if path.endswith('/model')
             else 'FederatedSnapshot' if path.endswith('/federated')
+            else 'ArtifactFiles' if path.endswith('/artifacts/files')
+            else 'ArtifactPreview' if path.endswith('/artifacts/preview')
             else 'Run' if path.endswith('/{run_id}')
             else None
         )
         if selected:
             operation['responses']['200']['content'] = {'application/json': {'schema': ref(selected)}}
+        elif path.endswith('/artifacts/download'):
+            operation['responses']['200']['content'] = {'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}}}
         operation['responses']['202']['content'] = {'application/json': {'schema': ref('Pending')}}
         for status in ('400', '401', '404'):
             operation['responses'][status]['content'] = {'application/json': {'schema': ref('Error')}}
+        if path.endswith('/artifacts/preview') or path.endswith('/artifacts/download'):
+            operation['responses']['403'] = {'description': 'Hidden, secret, or symlink artifact forbidden',
+                                             'content': {'application/json': {'schema': ref('Error')}}}
+        if path.endswith('/artifacts/preview'):
+            operation['responses']['415'] = {'description': 'Artifact extension does not support text preview',
+                                             'content': {'application/json': {'schema': ref('Error')}}}
         query = {}
+        required_query = set()
         if path.endswith('/bootstrap'):
             query = {'series': {'type': 'string', 'description': 'Comma-separated 1..32 metric IDs'},
                      'bucket_steps': {'type': 'integer', 'minimum': 1}, 'step_from': SAFE_INTEGER, 'step_to': SAFE_INTEGER}
+            required_query.add('series')
         elif path.endswith('/events'):
             query = {'cursor': CURSOR, 'stream_id': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}}
         elif path.endswith('/catalog'):
             query = {'revision': HASH}
+        elif path.endswith('/artifacts/preview'):
+            query = {
+                'path': {'type': 'string', 'maxLength': 512, 'description': 'Relative POSIX path inside runs/<slug>/artifacts/'},
+                'max_bytes': {'type': 'integer', 'minimum': 1, 'maximum': 524288, 'description': 'Optional UTF-8 preview byte cap (default 262144)'},
+            }
+            required_query.add('path')
+        elif path.endswith('/artifacts/download'):
+            query = {
+                'path': {'type': 'string', 'maxLength': 512, 'description': 'Relative POSIX path inside runs/<slug>/artifacts/'},
+            }
+            required_query.add('path')
         elif path.endswith('/stream'):
             query = {
                 'stream_id': {'type': 'string', 'description': 'training, projection:<map revision>, evaluation:<id>, or *'},
@@ -336,6 +400,6 @@ def enrich(document):
             operation['x-sse-events'] = {'frame': ref('StreamFrame'), 'frame_batch': ref('StreamFrameBatch'), **{name: ref('StreamControl') for name in
                 ('ready', 'heartbeat', 'stream_added', 'metadata', 'artifacts', 'federated', 'bootstrap_ready', 'gap', 'reset_required', 'discovery_error')}}
         operation['parameters'].extend({'name': name, 'in': 'query', 'schema': schema,
-                                         'required': name == 'series' and path.endswith('/bootstrap')}
+                                         'required': name in required_query}
                                         for name, schema in query.items())
     return document

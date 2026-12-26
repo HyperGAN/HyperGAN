@@ -38,7 +38,7 @@ from .stream_cadence import (
     validate_target_fps,
 )
 from .summary import is_fid_metric
-from .web_files import read_json, read_bytes, _open
+from .web_files import artifact_files_signature, read_json, read_bytes, _open
 
 MAX_QUEUE_BYTES = 1048576
 MAX_SUBSCRIBERS = 32
@@ -726,6 +726,7 @@ class ObservationService:
         self.attempts = {}
         self.artifacts = {}
         self._artifact_signature = None
+        self._artifact_files_signature = None
         self._final_sample_cache = None
         self.artifact_error = None
         self._model_cache = None
@@ -1502,14 +1503,19 @@ class ObservationService:
                         signature.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
                     except FileNotFoundError:
                         signature.append(None)
-                if signature == self._artifact_signature:
+                files_sig = artifact_files_signature(self.root)
+                indexed_changed = signature != self._artifact_signature
+                files_changed = files_sig != self._artifact_files_signature
+                if not indexed_changed and not files_changed:
                     return None
+                if not indexed_changed:
+                    return signature, files_sig, self.artifacts, self.artifact_error
                 try:
-                    return signature, collect(signature), None
+                    return signature, files_sig, collect(signature), None
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     # An optional bad index must not fail the run: keep what was
                     # served, report it once, and retry only when the files change.
-                    return signature, self.artifacts, f'Artifact index unavailable: {exc}'
+                    return signature, files_sig, self.artifacts, f'Artifact index unavailable: {exc}'
 
             def collect(signature):
                 records = {}
@@ -1611,11 +1617,14 @@ class ObservationService:
             result = await asyncio.to_thread(inventory)
             if result is not None:
                 previous = self.artifact_error
-                self._artifact_signature, self.artifacts, self.artifact_error = result
+                self._artifact_signature, self._artifact_files_signature, self.artifacts, self.artifact_error = result
                 if self.artifact_error != previous:
                     self.notify('discovery_error', {'reason': self.artifact_error or '',
                                                     'status': 'error' if self.artifact_error else 'available'})
-                self.notify('artifacts', {'revision': _digest(self.artifact_index())})
+                self.notify('artifacts', {
+                    'revision': _digest(self.artifact_index()),
+                    'files_revision': _digest(self._artifact_files_signature),
+                })
 
     def retire(self, reason):
         """Stop serving this run: every subscriber is told to reconnect.

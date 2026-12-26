@@ -3138,4 +3138,3 @@ def test_http_503_stderr_surfaced_in_events_jsonl_and_logs(tmp_path, monkeypatch
     assert real_rc == 1
     assert cb._extract_http_status(real_out) == 503
     assert "Backend returned HTTP 503 (retries=0)" in cb._summarize_cli_error(real_out)
-

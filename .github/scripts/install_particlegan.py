@@ -1,15 +1,15 @@
-"""Install ParticleGAN from an explicit source/wheel or PyPI (particlegan>=0.20.0,<0.21).
+"""Install ParticleGAN from an explicit source/wheel or PyPI (particlegan>=0.20.1,<0.21).
 
 Uses PARTICLEGAN_SOURCE when configured (reinstalling with --force-reinstall so
 an explicit override always wins over pyproject.toml). When PARTICLEGAN_SOURCE is
-unset and particlegan is not yet installed, installs particlegan>=0.20.0,<0.21.
+unset and particlegan is not yet installed, installs particlegan>=0.20.1,<0.21.
 """
 import importlib.util
 import os
 import subprocess
 import sys
 
-DEFAULT_REQUIREMENT = 'particlegan>=0.20.0,<0.21'
+DEFAULT_REQUIREMENT = 'particlegan>=0.20.1,<0.21'
 
 
 def main():

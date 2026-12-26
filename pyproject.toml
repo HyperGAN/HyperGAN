@@ -28,7 +28,7 @@ dependencies = ["foldlitedb>=0.6.0,<0.7"]
 
 [project.optional-dependencies]
 # CI tests only torch==2.14.0 (.github/workflows/ci.yml); the rest of the range is untested.
-train = ["hndl>=0.19.1,<1", "particlegan>=0.20.0,<0.21", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
+train = ["hndl>=0.19.1,<1", "particlegan>=0.20.1,<0.21", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
 # Component hosts supply their own network and may have an independent HNDL pin.
 components = ["particlegan>=0.17.0,<0.21", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
 # Separate install for hosts reproducing the Joint2 / unified_v17 control.
@@ -59,7 +59,7 @@ all = [
     "onnx>=1.16,<2.0",
     "onnxruntime>=1.20,<2.0",
     "onnxscript>=0.6,<1.0",
-    "particlegan>=0.20.0,<0.21",
+    "particlegan>=0.20.1,<0.21",
     "Pillow>=13.0.0,<14",
     "safetensors>=0.8,<1",
     "scipy>=1.10,<2.0",

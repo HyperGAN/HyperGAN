@@ -2425,3 +2425,717 @@ def test_colab_worker_explicit_exec_transport_skips_ssh(tmp_path, monkeypatch):
     assert rc == 0
     assert out.strip() == "DETACHED_RUNNING"
     assert calls == ["exec"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Upgrade #1 & #2 regression tests: >60m detached SSH hardening & fast 503 fallback UX
+# ---------------------------------------------------------------------------
+
+
+def test_detached_poll_script_dd_log_slice_over_250kb_zero_sigpipe_under_pipefail(tmp_path):
+    """Real-bash >250KB log slicing under `set -euo pipefail` uses non-piped `dd` with zero SIGPIPE (exit 141)."""
+    import subprocess
+
+    paths = cb._detached_job_paths("my-run.chunk0", "a1b2c3d4", logs_dir=str(tmp_path))
+    job_sh = cb._build_detached_job_script(
+        job_name="my-run",
+        chunk_index=0,
+        job_id="a1b2c3d4",
+        quoted_hg="echo training_ok",
+        remote_train_log=str(tmp_path / "my-run.train.log"),
+        remote_pid=paths["pid"],
+        remote_rc=paths["rc"],
+        remote_rc_tmp=paths["rc_tmp"],
+        remote_started=paths["started"],
+        remote_repo_dir=str(tmp_path),
+        remote_runs_root=str(tmp_path / "runs"),
+        heartbeat_file=str(tmp_path / "hb"),
+        done_file=str(tmp_path / "done"),
+        job_log=str(tmp_path / "bench_job.log"),
+    )
+    poll_sh = cb._build_detached_poll_script(
+        remote_script=paths["script"],
+        remote_pid=paths["pid"],
+        remote_rc=paths["rc"],
+        remote_train_log=str(tmp_path / "my-run.train.log"),
+        log_offset=0,
+        heartbeat_file=str(tmp_path / "hb"),
+    )
+
+    # Verify syntax via `bash -n` and absence of piped log slicing (`tail -c` / `head -c` / `tail -n`)
+    for label, txt in (("detached_job", job_sh), ("detached_poll", poll_sh)):
+        chk = subprocess.run(["bash", "-n"], input=txt, text=True, capture_output=True, check=False)
+        assert chk.returncode == 0, f"{label} failed bash -n: {chk.stderr!r}"
+    assert "set -euo pipefail" in poll_sh
+    assert 'dd if="$LOG" bs=65536 iflag=skip_bytes,count_bytes skip="$OFF" count=$((SZ - OFF)) status=none' in poll_sh
+    assert "tail -c" not in poll_sh
+    assert "head -c" not in poll_sh
+    assert "tail -n" not in poll_sh
+
+    # 1. Exact SIGPIPE regression (matching tests/test_colab_runner.py): slicing 1024B chunks from a >250KB log
+    # under `set -euo pipefail` must return rc=0 (never SIGPIPE exit 141) with byte-exact output.
+    big_log = tmp_path / "big.log"
+    big_payload = b"A" * 1024 + b"B" * 1024 + b"C" * (260 * 1024)
+    big_log.write_bytes(big_payload)
+    bash_slice_test = (
+        "set -euo pipefail\n"
+        f'LOG="{big_log}"\n'
+        "OFF=0\n"
+        "SZ=1024\n"
+        'dd if="$LOG" bs=65536 iflag=skip_bytes,count_bytes skip="$OFF" count=$((SZ - OFF)) status=none\n'
+        "OFF=1024\n"
+        "SZ=2048\n"
+        'dd if="$LOG" bs=65536 iflag=skip_bytes,count_bytes skip="$OFF" count=$((SZ - OFF)) status=none\n'
+    )
+    proc = subprocess.run(["bash", "-c", bash_slice_test], capture_output=True, check=False)
+    assert proc.returncode == 0, f"Unexpected rc={proc.returncode}, stderr={proc.stderr!r}"
+    assert proc.stdout == b"A" * 1024 + b"B" * 1024
+
+    # 2. Run `_build_detached_poll_script` itself via real `bash -lc` against a >250KB log with `\r` progress lines.
+    train_log = tmp_path / "my-run.train.log"
+    hb_file = tmp_path / "hb"
+    chunk1_lines = "".join(f"step {i:05d} loss=0.4200 {'x' * 40}\n" for i in range(4500))  # ~288 KB
+    chunk1_bytes = (chunk1_lines + "epoch 1 50%\repoch 1 100% step=4500\n").encode("utf-8")
+    assert len(chunk1_bytes) > 250 * 1024
+    train_log.write_bytes(chunk1_bytes)
+
+    p1 = subprocess.run(["bash", "-lc", poll_sh], capture_output=True, text=True, check=False)
+    assert p1.returncode == 0, f"poll_sh failed on >250KB log: rc={p1.returncode}, stderr={p1.stderr!r}"
+    assert f"DETACHED_OFFSET:{len(chunk1_bytes)}" in p1.stdout
+    assert "DETACHED_TAIL:epoch 1 100% step=4500" in p1.stdout
+    assert "DETACHED_LOG_BEGIN" in p1.stdout and "DETACHED_LOG_END" in p1.stdout
+    assert hb_file.is_file()
+
+    # Incremental second slice from exact offset `len(chunk1_bytes)` emits ONLY newly appended bytes.
+    chunk2_bytes = b"step 4501 loss=0.3900\nstep 4502 loss=0.3850\n"
+    with train_log.open("ab") as fh:
+        fh.write(chunk2_bytes)
+    poll_sh_2 = cb._build_detached_poll_script(
+        remote_script=paths["script"],
+        remote_pid=paths["pid"],
+        remote_rc=paths["rc"],
+        remote_train_log=str(train_log),
+        log_offset=len(chunk1_bytes),
+        heartbeat_file=str(hb_file),
+    )
+    p2 = subprocess.run(["bash", "-lc", poll_sh_2], capture_output=True, text=True, check=False)
+    assert p2.returncode == 0, f"poll_sh_2 failed: rc={p2.returncode}, stderr={p2.stderr!r}"
+    assert f"DETACHED_OFFSET:{len(chunk1_bytes) + len(chunk2_bytes)}" in p2.stdout
+    assert "DETACHED_TAIL:step 4502 loss=0.3850" in p2.stdout
+    chunk_body = p2.stdout.split("DETACHED_LOG_BEGIN\n", 1)[1].split("\nDETACHED_LOG_END", 1)[0]
+    assert "step 4501 loss=0.3900" in chunk_body
+    assert "step 00000" not in chunk_body
+
+    with pytest.raises(ValueError, match="log_offset"):
+        cb._build_detached_poll_script(
+            remote_script=paths["script"],
+            remote_pid=paths["pid"],
+            remote_rc=paths["rc"],
+            remote_train_log=str(train_log),
+            log_offset=-1,
+        )
+    with pytest.raises(ValueError, match="log_offset"):
+        cb._build_detached_poll_script(
+            remote_script=paths["script"],
+            remote_pid=paths["pid"],
+            remote_rc=paths["rc"],
+            remote_train_log=str(train_log),
+            log_offset=True,  # type: ignore[arg-type]
+        )
+
+
+def test_detached_poll_refreshes_heartbeat_only_on_log_growth(tmp_path, monkeypatch):
+    """Watchdog heartbeat MUST only refresh when log size advances (`SZ > OFF`), never unconditionally."""
+    import subprocess
+    import time
+
+    paths = cb._detached_job_paths("stall-check.chunk0", "11223344", logs_dir=str(tmp_path))
+    train_log = tmp_path / "stall-check.train.log"
+    hb_file = tmp_path / "bench_heartbeat"
+
+    poll_0 = cb._build_detached_poll_script(
+        remote_script=paths["script"],
+        remote_pid=paths["pid"],
+        remote_rc=paths["rc"],
+        remote_train_log=str(train_log),
+        log_offset=0,
+        heartbeat_file=str(hb_file),
+    )
+
+    # Static check: heartbeat touch MUST appear only inside `if [ "$SZ" -gt "$OFF" ]; then`
+    before_growth_check, after_growth_check = poll_0.split('if [ "$SZ" -gt "$OFF" ]; then', 1)
+    assert "touch " not in before_growth_check
+    assert f"touch {hb_file}" in after_growth_check
+
+    # 1. Before train_log exists: polling must NOT create/touch heartbeat.
+    r0 = subprocess.run(["bash", "-lc", poll_0], capture_output=True, text=True, check=False)
+    assert r0.returncode == 0
+    assert not hb_file.exists()
+
+    # 2. Log grows from 0 -> N bytes: polling MUST touch heartbeat and emit DETACHED_OFFSET:N.
+    line1 = b"step 1 loss=0.9\n"
+    train_log.write_bytes(line1)
+    r1 = subprocess.run(["bash", "-lc", poll_0], capture_output=True, text=True, check=False)
+    assert r1.returncode == 0
+    assert hb_file.is_file()
+    assert f"DETACHED_OFFSET:{len(line1)}" in r1.stdout
+
+    # 3. Backdate heartbeat and poll again at `log_offset=len(line1)` with NO log growth -> heartbeat MUST NOT change!
+    old_ts = time.time() - 600.0
+    os.utime(hb_file, (old_ts, old_ts))
+    poll_same = cb._build_detached_poll_script(
+        remote_script=paths["script"],
+        remote_pid=paths["pid"],
+        remote_rc=paths["rc"],
+        remote_train_log=str(train_log),
+        log_offset=len(line1),
+        heartbeat_file=str(hb_file),
+    )
+    r_stalled = subprocess.run(["bash", "-lc", poll_same], capture_output=True, text=True, check=False)
+    assert r_stalled.returncode == 0
+    assert hb_file.stat().st_mtime == pytest.approx(old_ts, abs=1.0)
+    assert "DETACHED_OFFSET:" not in r_stalled.stdout
+
+    # 4. Append new log bytes and re-run same poll script -> heartbeat MUST refresh!
+    with train_log.open("ab") as fh:
+        fh.write(b"step 2 loss=0.8\n")
+    r_grew = subprocess.run(["bash", "-lc", poll_same], capture_output=True, text=True, check=False)
+    assert r_grew.returncode == 0
+    assert hb_file.stat().st_mtime > old_ts + 100.0
+    assert f"DETACHED_OFFSET:{train_log.stat().st_size}" in r_grew.stdout
+    assert "DETACHED_TAIL:step 2 loss=0.8" in r_grew.stdout
+
+    # 5. `_run_chunk_detached` tracks advancing `OFF=` across polls and skips heartbeat touch on periodic sync.
+    batch_dir = tmp_path / "batch"
+    batch_dir.mkdir()
+    worker = cb.ColabBenchWorker(
+        worker_name="hg-hb-track",
+        gpu="L4",
+        batch_dir=batch_dir,
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        repo_url=cb.DEFAULT_REPO_URL,
+        source_sync={"mode": "git", "ref": "develop", "sha": "abc"},
+    )
+    job = cb.BenchmarkJob(
+        run_name="hb-track",
+        config="cifar10-tiny-transformer",
+        gpu="L4",
+        detached=True,
+        poll_seconds=5.0,
+        sync_interval_minutes=1.0,
+    )
+    seen_poll_offsets: list[str] = []
+    pack_cmds: list[str] = []
+    fake_now = {"t": 1000.0}
+
+    def fake_hb_colab(cmd, *, timeout_seconds, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        if subcmd == "ssh":
+            body = cmd[-1]
+            if "DETACHED_LAUNCHED" in body:
+                return 0, "DETACHED_LAUNCHED pid=555 job_id=deadbeef offset=100\n"
+            if "DETACHED_DONE:" in body:
+                for ln in body.splitlines():
+                    stripped = ln.strip()
+                    if stripped.startswith("OFF=") and stripped[4:].isdigit():
+                        seen_poll_offsets.append(stripped)
+                if len(seen_poll_offsets) == 1:
+                    fake_now["t"] += 120.0  # trigger periodic sync
+                    return 0, "DETACHED_RUNNING\nDETACHED_OFFSET:350\nDETACHED_TAIL:step 10\n"
+                if len(seen_poll_offsets) == 2:
+                    # Stalled poll (no offset bump)
+                    return 0, "DETACHED_RUNNING\n"
+                return 0, "DETACHED_DONE:0\nDETACHED_OFFSET:500\nDETACHED_TAIL:step 20\n"
+            if "[pack] wrote" in body:
+                pack_cmds.append(body)
+                return 0, "packed\n"
+        if subcmd == "download":
+            dest = Path(cmd[-1])
+            _make_run_tarball(dest, run_name="hb-track", step=10, status="running", total_steps=20)
+            return 0, "downloaded\n"
+        return 0, "ok\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_hb_colab)
+    monkeypatch.setattr(cb.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(cb.time, "sleep", lambda s: fake_now.__setitem__("t", fake_now["t"] + max(1.0, float(s))))
+
+    rc, _out, disc, _unpack = worker._run_chunk_detached(
+        job=job,
+        chunk_index=0,
+        quoted_hg="hypergan train cfg",
+        remote_run_dir="/content/runs/hb-track",
+        remote_train_log="/content/logs/hb-track.train.log",
+        drive_sync_sh="",
+        local_run_dir=tmp_path / "runs" / "hb-track",
+        ssh_timeout=3600,
+        register_run_local=False,
+    )
+    assert rc == 0 and disc is False
+    assert seen_poll_offsets == ["OFF=100", "OFF=350", "OFF=350"]
+    assert len(pack_cmds) == 1
+    assert "touch /content/bench_heartbeat" not in pack_cmds[0]
+
+
+def test_detached_per_invocation_job_id_scoping_prevents_marker_collision(tmp_path, monkeypatch):
+    """Sequential detached invocations on the same VM get distinct `job_id`s and never collide on stale `.started`/`.rc`."""
+    import subprocess
+
+    # 1. Path helper validation
+    p1 = cb._detached_job_paths("run-a.chunk0", "aa11bb22")
+    p2 = cb._detached_job_paths("run-a.chunk0", "cc33dd44")
+    assert p1["script"] != p2["script"]
+    assert p1["rc"] != p2["rc"]
+    assert p1["started"] != p2["started"]
+    assert p1["pid"] != p2["pid"]
+    assert p1["rc_tmp"] != p2["rc_tmp"]
+    for bad_id in ("", "../evil", "a b", "id/slash"):
+        with pytest.raises(ValueError, match="Illegal detached job_id"):
+            cb._detached_job_paths("run-a.chunk0", bad_id)
+
+    # 2. Real-bash sequential job scripts in the same dir never collide on stale `.started`/`.rc`.
+    local_p1 = cb._detached_job_paths("seq.chunk0", "1111aaaa", logs_dir=str(tmp_path))
+    local_p2 = cb._detached_job_paths("seq.chunk0", "2222bbbb", logs_dir=str(tmp_path))
+    shared_log = tmp_path / "seq.train.log"
+    sh1 = cb._build_detached_job_script(
+        job_name="seq",
+        chunk_index=0,
+        job_id="1111aaaa",
+        quoted_hg="echo first_job",
+        remote_train_log=str(shared_log),
+        remote_pid=local_p1["pid"],
+        remote_rc=local_p1["rc"],
+        remote_rc_tmp=local_p1["rc_tmp"],
+        remote_started=local_p1["started"],
+        remote_repo_dir=str(tmp_path),
+        remote_runs_root=str(tmp_path / "runs"),
+        heartbeat_file=str(tmp_path / "hb"),
+        done_file=str(tmp_path / "done"),
+        job_log=str(tmp_path / "bench_job.log"),
+    )
+    sh2 = cb._build_detached_job_script(
+        job_name="seq",
+        chunk_index=0,
+        job_id="2222bbbb",
+        quoted_hg="(echo second_job; exit 7)",
+        remote_train_log=str(shared_log),
+        remote_pid=local_p2["pid"],
+        remote_rc=local_p2["rc"],
+        remote_rc_tmp=local_p2["rc_tmp"],
+        remote_started=local_p2["started"],
+        remote_repo_dir=str(tmp_path),
+        remote_runs_root=str(tmp_path / "runs"),
+        heartbeat_file=str(tmp_path / "hb"),
+        done_file=str(tmp_path / "done"),
+        job_log=str(tmp_path / "bench_job.log"),
+    )
+    Path(local_p1["script"]).write_text(sh1, encoding="utf-8")
+    Path(local_p2["script"]).write_text(sh2, encoding="utf-8")
+    r1 = subprocess.run(["bash", local_p1["script"]], capture_output=True, text=True, check=False)
+    assert r1.returncode == 0
+    assert Path(local_p1["rc"]).read_text(encoding="utf-8").strip() == "0"
+    assert Path(local_p1["started"]).is_file()
+
+    # Run job 2 while job 1's stale `.rc` (0) and `.started` still exist!
+    r2 = subprocess.run(["bash", local_p2["script"]], capture_output=True, text=True, check=False)
+    assert r2.returncode == 7
+    assert Path(local_p2["rc"]).read_text(encoding="utf-8").strip() == "7"
+    assert Path(local_p1["rc"]).read_text(encoding="utf-8").strip() == "0"
+    assert Path(local_p2["started"]).is_file()
+
+    # 3. Sequential `_run_chunk_detached` invocations on the SAME worker generate distinct `job_id`s & markers.
+    batch_dir = tmp_path / "batch"
+    batch_dir.mkdir()
+    worker = cb.ColabBenchWorker(
+        worker_name="hg-seq-vm",
+        gpu="A100",
+        batch_dir=batch_dir,
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        repo_url=cb.DEFAULT_REPO_URL,
+        source_sync={"mode": "git", "ref": "develop", "sha": "abc"},
+    )
+    job = cb.BenchmarkJob(run_name="same-run", config="cifar10-tiny-transformer", gpu="A100", detached=True, poll_seconds=5.0)
+
+    uploaded_remote_scripts: list[str] = []
+    launch_scripts: list[str] = []
+    poll_scripts: list[str] = []
+    call_idx = {"n": 0}
+
+    def fake_seq_colab(cmd, *, timeout_seconds, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        if subcmd == "upload":
+            uploaded_remote_scripts.append(cmd[-1])
+            return 0, "uploaded\n"
+        if subcmd == "ssh":
+            body = cmd[-1]
+            if "DETACHED_LAUNCHED" in body:
+                ast.parse(body)  # Verify generated launch_py is always valid Python AST
+                launch_scripts.append(body)
+                return 0, "DETACHED_LAUNCHED pid=1001 offset=0\n"
+            if "DETACHED_DONE:" in body:
+                poll_scripts.append(body)
+                call_idx["n"] += 1
+                rc_val = 0 if call_idx["n"] == 1 else 7
+                return 0, f"DETACHED_DONE:{rc_val}\nDETACHED_OFFSET:42\n"
+        return 0, "ok\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_seq_colab)
+    monkeypatch.setattr(cb.time, "sleep", lambda _s: None)
+
+    rc_first, _, _, _ = worker._run_chunk_detached(
+        job=job,
+        chunk_index=0,
+        quoted_hg="hypergan train cfg",
+        remote_run_dir="/content/runs/same-run",
+        remote_train_log="/content/logs/same-run.train.log",
+        drive_sync_sh="",
+        local_run_dir=tmp_path / "runs" / "same-run",
+        ssh_timeout=600,
+        register_run_local=False,
+    )
+    rc_second, _, _, _ = worker._run_chunk_detached(
+        job=job,
+        chunk_index=0,
+        quoted_hg="hypergan train cfg",
+        remote_run_dir="/content/runs/same-run",
+        remote_train_log="/content/logs/same-run.train.log",
+        drive_sync_sh="",
+        local_run_dir=tmp_path / "runs" / "same-run",
+        ssh_timeout=600,
+        register_run_local=False,
+    )
+    assert rc_first == 0
+    assert rc_second == 7
+    assert len(uploaded_remote_scripts) == 2
+    assert uploaded_remote_scripts[0] != uploaded_remote_scripts[1]
+    id1 = Path(uploaded_remote_scripts[0]).stem.rsplit(".", 1)[1]
+    id2 = Path(uploaded_remote_scripts[1]).stem.rsplit(".", 1)[1]
+    assert len(id1) == 8 and len(id2) == 8 and id1 != id2
+    # Call 2 launch & poll scripts reference ONLY id2 markers, never stale id1 markers.
+    assert f".{id2}.started" in launch_scripts[1]
+    assert f".{id1}.started" not in launch_scripts[1]
+    assert f".{id2}.rc" in poll_scripts[1]
+    assert f".{id1}.rc" not in poll_scripts[1]
+
+    # Events JSONL records both distinct job_ids
+    events = [json.loads(ln) for ln in worker.events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    launched_ids = [ev["job_id"] for ev in events if ev["event"] == "detached_job_launched"]
+    completed = [(ev["job_id"], ev["rc"]) for ev in events if ev["event"] == "detached_job_completed"]
+    assert launched_ids == [id1, id2]
+    assert completed == [(id1, 0), (id2, 7)]
+
+
+def test_assign_retries_fallback_default_env_propagation_and_cli_override(tmp_path, monkeypatch, capsys):
+    """Fallback GPUs default `COLAB_CLI_ASSIGN_RETRIES=0`, while `--assign-retries` explicitly overrides."""
+    # 1. Pure resolution logic
+    assert cb.resolve_assign_retries(None, fallback_gpus=["A100", "L4"]) == 0
+    assert cb.resolve_assign_retries(None, fallback_gpus="A100,T4") == 0
+    assert cb.resolve_assign_retries(None, fallback_gpus=[]) is None
+    assert cb.resolve_assign_retries(None, fallback_gpus=None) is None
+    assert cb.resolve_assign_retries(2, fallback_gpus=["A100"]) == 2
+    assert cb.resolve_assign_retries(0, fallback_gpus=[]) == 0
+    with pytest.raises(ValueError, match="assign-retries"):
+        cb.resolve_assign_retries(-1)
+    with pytest.raises(ValueError, match="assign-retries"):
+        cb.resolve_assign_retries(True)  # type: ignore[arg-type]
+
+    # 2. CLI parser supports `--assign-retries` on both `run` and `eval-bundles`
+    parser = cb.build_parser()
+    assert parser.parse_args(["run", "--config", "m.toml"]).assign_retries is None
+    assert parser.parse_args(["run", "--config", "m.toml", "--assign-retries", "0"]).assign_retries == 0
+    assert parser.parse_args(["run", "--config", "m.toml", "--assign-retries", "2"]).assign_retries == 2
+    assert parser.parse_args(["eval-bundles", "--bundle", "m.pt"]).assign_retries is None
+    assert parser.parse_args(["eval-bundles", "--bundle", "m.pt", "--assign-retries", "1"]).assign_retries == 1
+
+    # Dry-run exposes fallback-aware effective_assign_retries
+    cfg = tmp_path / "m.toml"
+    cfg.write_text('format = "hypergan-model/1"\n', encoding="utf-8")
+    assert (
+        cb.main(
+            [
+                "--root",
+                str(tmp_path),
+                "run",
+                "--config",
+                str(cfg),
+                "--gpu",
+                "H100",
+                "--fallback-gpus",
+                "A100,L4",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    dry_fb = json.loads(capsys.readouterr().out)
+    assert dry_fb["worker_plan"][0]["effective_assign_retries"] == 0
+
+    assert (
+        cb.main(
+            [
+                "--root",
+                str(tmp_path),
+                "run",
+                "--config",
+                str(cfg),
+                "--gpu",
+                "H100",
+                "--fallback-gpus",
+                "A100,L4",
+                "--assign-retries",
+                "2",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    dry_override = json.loads(capsys.readouterr().out)
+    assert dry_override["worker_plan"][0]["effective_assign_retries"] == 2
+
+    # 3. Actual `env` propagation to `colab new` across fallback / no-fallback / CLI override cases.
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "3")
+    monkeypatch.setattr(cb.time, "sleep", lambda _s: None)
+
+    def _run_boot_and_capture_env(*, gpu: str, fallback_gpus: str | None, assign_retries: int | None):
+        captured_new_envs: list[dict[str, str] | None] = []
+
+        def fake_new(cmd, *, timeout_seconds, env=None, **kwargs):
+            subcmd = cmd[cmd.index("--config") + 2]
+            if subcmd == "new":
+                captured_new_envs.append(dict(env) if env is not None else None)
+                return 0, "Session READY.\n"
+            if subcmd == "ssh":
+                return 0, "COLAB_GPU_INFO: NVIDIA L4, 23034 MiB, 580.82.07\n"
+            return 0, "ok\n"
+
+        monkeypatch.setattr(cb, "run_with_hard_timeout", fake_new)
+        bdir = tmp_path / f"b-{gpu}-{fallback_gpus}-{assign_retries}"
+        bdir.mkdir(parents=True, exist_ok=True)
+        w = cb.ColabBenchWorker(
+            worker_name="hg-env-test",
+            gpu=gpu,
+            batch_dir=bdir,
+            state_dir=tmp_path / "state",
+            repo_root=tmp_path,
+            repo_url=cb.DEFAULT_REPO_URL,
+            source_sync={"mode": "git", "ref": "develop", "sha": "abc"},
+            fallback_gpus=fallback_gpus,
+            assign_retries=assign_retries,
+        )
+        try:
+            w.start()
+        finally:
+            w.stop()
+        return w, captured_new_envs
+
+    # Case A: fallback GPUs set + default assign_retries=None -> forces COLAB_CLI_ASSIGN_RETRIES="0"
+    w_a, envs_a = _run_boot_and_capture_env(gpu="H100", fallback_gpus="A100,L4", assign_retries=None)
+    assert w_a.effective_assign_retries == 0
+    assert len(envs_a) == 1 and envs_a[0] is not None
+    assert envs_a[0]["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+    # Case B: fallback GPUs set + explicit assign_retries=2 -> sets COLAB_CLI_ASSIGN_RETRIES="2"
+    w_b, envs_b = _run_boot_and_capture_env(gpu="H100", fallback_gpus="A100,L4", assign_retries=2)
+    assert w_b.effective_assign_retries == 2
+    assert len(envs_b) == 1 and envs_b[0] is not None
+    assert envs_b[0]["COLAB_CLI_ASSIGN_RETRIES"] == "2"
+
+    # Case C: NO fallback GPUs + default assign_retries=None -> leaves env=None (inherits CLI/ambient default)
+    w_c, envs_c = _run_boot_and_capture_env(gpu="L4", fallback_gpus=None, assign_retries=None)
+    assert w_c.effective_assign_retries is None
+    assert envs_c == [None]
+
+    # Case D: NO fallback GPUs + explicit assign_retries=0 -> sets COLAB_CLI_ASSIGN_RETRIES="0"
+    w_d, envs_d = _run_boot_and_capture_env(gpu="L4", fallback_gpus=None, assign_retries=0)
+    assert w_d.effective_assign_retries == 0
+    assert len(envs_d) == 1 and envs_d[0] is not None
+    assert envs_d[0]["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+    # Case E: fallback_gpus only duplicates requested GPU -> no effective fallback -> env=None
+    w_e, envs_e = _run_boot_and_capture_env(gpu="L4", fallback_gpus="L4", assign_retries=None)
+    assert w_e.fallback_gpus == []
+    assert w_e.effective_assign_retries is None
+    assert envs_e == [None]
+
+    # 4. `execute_eval_bundles` also propagates fallback-aware `COLAB_CLI_ASSIGN_RETRIES=0` and explicit override.
+    bundle_dir = tmp_path / "runs" / "eval-assign"
+    bundle_dir.mkdir(parents=True)
+    bundle_path = bundle_dir / "model.pt"
+    bundle_path.write_bytes(b"ema")
+    eval_new_envs: list[dict[str, str] | None] = []
+
+    def fake_eval_env(cmd, *, timeout_seconds, env=None, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        if subcmd == "new":
+            eval_new_envs.append(dict(env) if env is not None else None)
+            return 0, "Session READY.\n"
+        if subcmd == "download":
+            dest = Path(cmd[-1])
+            with tarfile.open(dest, "w:gz") as tf:
+                payload = b"[]\n"
+                ti = tarfile.TarInfo(name="all-receipts.json")
+                ti.size = len(payload)
+                tf.addfile(ti, fileobj=__import__("io").BytesIO(payload))
+            return 0, "downloaded\n"
+        return 0, "COLAB_GPU_INFO: NVIDIA L4, 23034 MiB, 580.82.07\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_eval_env)
+    monkeypatch.setattr(cb, "prepare_source_bundle", lambda *a, **kw: {"mode": "git", "ref": "develop", "sha": "abc"})
+    cb.execute_eval_bundles(
+        repo_root=tmp_path,
+        state_dir=tmp_path / "eval_state",
+        bundles=[{"name": "eval-assign", "bundle_path": str(bundle_path), "run_dir": str(bundle_dir)}],
+        metrics=["InceptionSuite"],
+        dataset_config={"builtin": "cifar10", "args": {"root": "~/.hypergan/cache/cifar10", "split": "train"}},
+        gpu="H100",
+        fallback_gpus="A100,L4",
+        output_dir=tmp_path / "eval_out_assign",
+    )
+    assert len(eval_new_envs) == 1 and eval_new_envs[0] is not None
+    assert eval_new_envs[0]["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+
+def test_http_503_stderr_surfaced_in_events_jsonl_and_logs(tmp_path, monkeypatch):
+    """Exact HTTP 503 stderr from `google-colab-cli` is surfaced cleanly in `events.jsonl`, worker logs, and errors."""
+    real_run_with_hard_timeout = cb.run_with_hard_timeout
+    h100_503 = (
+        "[colab] Creating session 'hg-h100-w1'...\n"
+        "[colab] Backend returned HTTP 503 while allocating H100. Otherwise, capacity for this runtime "
+        "may be temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`.\n"
+    )
+    a100_503 = (
+        "[colab] Creating session 'hg-h100-w1'...\n"
+        "[colab] Backend returned HTTP 503 while allocating A100. Capacity exhausted on A100 pool.\n"
+    )
+    assert cb._extract_http_status(h100_503) == 503
+    assert cb._extract_http_status("ColabRequestError: 503 Service Unavailable") == 503
+    assert cb._extract_http_status("HTTP 502 Bad Gateway") == 502
+    assert cb._extract_http_status("Session READY.") is None
+    summary_err = cb._summarize_cli_error(h100_503)
+    assert "Creating session" not in summary_err
+    assert "Backend returned HTTP 503 while allocating H100." in summary_err
+
+    new_calls: list[tuple[str, str | None]] = []
+
+    def fake_503_fallback(cmd, *, timeout_seconds, env=None, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        if subcmd == "new":
+            gpu_arg = cmd[cmd.index("--gpu") + 1]
+            new_calls.append((gpu_arg, (env or {}).get("COLAB_CLI_ASSIGN_RETRIES")))
+            if gpu_arg == "H100":
+                return 1, h100_503
+            if gpu_arg == "A100":
+                return 1, a100_503
+            return 0, "Session READY.\n"
+        if subcmd == "ssh":
+            return 0, "COLAB_GPU_INFO: NVIDIA L4, 23034 MiB, 580.82.07\n"
+        if subcmd == "download":
+            dest = Path(cmd[-1])
+            _make_run_tarball(dest, run_name="fb503-job", step=10, status="stopped", total_steps=10)
+            return 0, "downloaded\n"
+        return 0, "ok\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_503_fallback)
+    monkeypatch.setattr(cb, "prepare_source_bundle", lambda *a, **kw: {"mode": "git", "ref": "develop", "sha": "abc"})
+    monkeypatch.setattr(cb.time, "sleep", lambda _s: None)
+
+    job = cb.BenchmarkJob(run_name="fb503-job", config="cifar10-tiny-transformer", gpu="H100", stop_after_steps=10)
+    summary = cb.execute_benchmark_jobs(
+        repo_root=tmp_path,
+        runs_dir=tmp_path / "runs",
+        state_dir=tmp_path / "state",
+        jobs=[job],
+        workers=1,
+        boot_retries=1,
+        fallback_gpus="A100,L4",
+        stagger_seconds=0.0,
+        register_runs=False,
+    )
+    assert summary["status"] == "complete"
+    assert new_calls == [("H100", "0"), ("A100", "0"), ("L4", "0")]
+
+    # Inspect `events.jsonl` for exact HTTP 503 stderr & fallback transitions
+    events_path = Path(summary["events_path"])
+    assert events_path.is_file()
+    events = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    failed_events = [e for e in events if e["event"] == "vm_boot_failed"]
+    fallback_events = [e for e in events if e["event"] == "vm_gpu_fallback"]
+    ready_events = [e for e in events if e["event"] == "vm_boot_ready"]
+
+    assert len(failed_events) == 2
+    assert failed_events[0]["gpu"] == "H100"
+    assert failed_events[0]["http_status"] == 503
+    assert failed_events[0]["assign_retries"] == 0
+    assert "Backend returned HTTP 503 while allocating H100." in failed_events[0]["stderr"]
+    assert failed_events[1]["gpu"] == "A100"
+    assert failed_events[1]["http_status"] == 503
+    assert "Capacity exhausted on A100 pool." in failed_events[1]["stderr"]
+
+    assert [(e["from_gpu"], e["to_gpu"], e["http_status"]) for e in fallback_events] == [
+        ("H100", "A100", 503),
+        ("A100", "L4", 503),
+    ]
+    assert "Backend returned HTTP 503 while allocating H100." in fallback_events[0]["stderr"]
+    assert len(ready_events) == 1 and ready_events[0]["gpu"] == "L4" and ready_events[0]["fallback_used"] is True
+
+    # Inspect worker log file for surfaced HTTP 503 stderr and COLAB_CLI_ASSIGN_RETRIES=0
+    worker_logs = list(Path(summary["batch_dir"]).glob("*.log"))
+    assert len(worker_logs) == 1
+    log_text = worker_logs[0].read_text(encoding="utf-8")
+    assert "COLAB_CLI_ASSIGN_RETRIES=0" in log_text
+    assert "HTTP 503" in log_text
+    assert "Backend returned HTTP 503 while allocating H100." in log_text
+    assert "Capacity exhausted on A100 pool." in log_text
+
+    # Exhaustion path: all tiers return HTTP 503 -> `vm_boot_exhausted` event + RuntimeError carries exact 503 stderr
+    ex_batch = tmp_path / "exhausted_batch"
+    ex_batch.mkdir()
+    ex_events = ex_batch / "events.jsonl"
+    ex_worker = cb.ColabBenchWorker(
+        worker_name="hg-ex-503",
+        gpu="H100",
+        batch_dir=ex_batch,
+        state_dir=tmp_path / "state_ex",
+        repo_root=tmp_path,
+        repo_url=cb.DEFAULT_REPO_URL,
+        source_sync={"mode": "git", "ref": "develop", "sha": "abc"},
+        boot_retries=1,
+        fallback_gpus="A100",
+        events_path=ex_events,
+    )
+
+    def fake_all_503(cmd, *, timeout_seconds, env=None, **kwargs):
+        subcmd = cmd[cmd.index("--config") + 2]
+        if subcmd == "new":
+            gpu_arg = cmd[cmd.index("--gpu") + 1]
+            assert env is not None and env.get("COLAB_CLI_ASSIGN_RETRIES") == "0"
+            return 1, f"[colab] Backend returned HTTP 503 while allocating {gpu_arg}. Pool full.\n"
+        return 0, "ok\n"
+
+    monkeypatch.setattr(cb, "run_with_hard_timeout", fake_all_503)
+    with pytest.raises(RuntimeError, match="Backend returned HTTP 503 while allocating A100. Pool full."):
+        ex_worker.start()
+
+    ex_ev_rows = [json.loads(ln) for ln in ex_events.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    exhausted = [e for e in ex_ev_rows if e["event"] == "vm_boot_exhausted"]
+    assert len(exhausted) == 1
+    assert exhausted[0]["http_status"] == 503
+    assert exhausted[0]["tried_gpus"] == ["H100", "A100"]
+    assert "Backend returned HTTP 503 while allocating A100. Pool full." in exhausted[0]["stderr"]
+
+    # Real subprocess check: stderr-only HTTP 503 output from a real child process is captured & surfaced verbatim!
+    real_rc, real_out = real_run_with_hard_timeout(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; sys.stderr.write(f'[colab] Backend returned HTTP 503 (retries={os.getenv(\"COLAB_CLI_ASSIGN_RETRIES\")})\\n'); sys.exit(1)",
+        ],
+        timeout_seconds=5.0,
+        env={**os.environ, "COLAB_CLI_ASSIGN_RETRIES": "0"},
+        capture=True,
+    )
+    assert real_rc == 1
+    assert cb._extract_http_status(real_out) == 503
+    assert "Backend returned HTTP 503 (retries=0)" in cb._summarize_cli_error(real_out)
+

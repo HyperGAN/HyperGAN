@@ -12,6 +12,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
   - Added path-, symlink- (`dir_fd` + `O_NOFOLLOW`), dotfile-, and secret-hardened `/api/v1/runs/{run_id}/artifacts/files`, `/artifacts/preview` (UTF-8-boundary-safe size-capped `.json`/`.md` preview), and `/artifacts/download` (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, safe MIME fallback, streaming `>4 MiB`) endpoints alongside live SSE `artifacts` refresh events.
   - Added the Observatory Artifacts UI panel with live auto-refresh, pretty/raw JSON preview with truncation banners, XSS-safe Markdown rendering (zero `innerHTML`, strict `http:`/`https:`/`mailto:` URL allowlist), and non-previewable binary download cards.
 
+- Upgrade Foldlite DB to `>=0.7.0,<0.8`. Existing `v2-` viewer caches open directly and refresh automatically for Foldlite DB 0.7's rebuilt `reducer.wasm`; run files and checkpoints stay unchanged.
+
 ## 2.10.1 — 2026-12-26
 
 HyperGAN 2.10.1 upgrades the training backend to **ParticleGAN `0.20.1`** (`particlegan>=0.20.1,<0.21` for `train` and `all`, preserving `DEFAULT_RECIPE = "unified_v22"` with GPU-native `laguerre_hard_commitment`, exact O(B_r^2) MST persistence, conditional/bank fixes, and opt-in primitives), eliminates a viewer startup lock race alongside mirror expiry test timing flakiness, and updates CI and test tooling to the Node 24 action generation.

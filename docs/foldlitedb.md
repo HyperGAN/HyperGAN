@@ -39,9 +39,11 @@ documents need ingesting. This is
 bounded cursor validation under the immutable-source contract, not a full history
 checksum on every query. Complete corruption encountered by readers fails visibly.
 
-Foldlite DB 0.6 requires a dedicated projection log. On the first historical query
-after upgrading, the viewer rebuilds the requested view from `contributions.jsonl`
-in a new `v2-` file. Older caches remain subject to normal pruning. No manual
+Foldlite DB 0.6+ requires a dedicated projection log. On the first historical query
+after upgrading from pre-0.6 releases, the viewer rebuilds the requested view from
+`contributions.jsonl` in a new `v2-` file; upgrading from 0.6 to 0.7 opens existing
+`v2-` caches directly and refreshes reduced state automatically for the updated
+`reducer.wasm`. Older caches remain subject to normal pruning. No manual
 migration is required.
 
 To regenerate these views, stop observers using
@@ -65,7 +67,7 @@ connected viewers reduce their live suffix through the same Foldlite WASM module
 Install `foldlitedb` before or alongside HyperGAN:
 
 ```sh
-python -m pip install "foldlitedb>=0.6.0,<0.7"
+python -m pip install "foldlitedb>=0.7.0,<0.8"
 python -m pip install -e '.[web,test]'
 python -m pytest tests/foundation/test_run_state.py tests/foundation/test_event_views.py tests/web
 ```

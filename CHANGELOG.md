@@ -4,6 +4,12 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- **Test and document PyTorch 2.16.0 with TorchVision 0.29.2, and move the container to Python 3.14 (`.github/workflows/`, `README.md`, `docs/`, `site/`, `Dockerfile`, `src/hypergan/qualify_worker.py`, `scripts/`, `tests/`).**
+  - CI, the install commands and the Modal images now use `torch==2.16.0`; NVIDIA installs use the CUDA 13.2 wheels, because PyTorch no longer publishes CUDA 13.0 wheels. The supported range stays `torch>=2.13,<3`.
+  - PyTorch 2.15 replaced its NCCL backend: a process group is bound to `device_id`, not to `torch.cuda.set_device`. `hypergan qualify`, the scaling benchmark, the multi-node smoke worker and the two-GPU tests now pass `device_id`, as `hypergan train` already did.
+  - PyTorch 2.16 removed `torch.jit.trace`. The `LoadedGenerator` portability test now covers `torch.export` with a saved and reloaded `.pt2` file. `hypergan build -t pt2` stays the supported export.
+  - The `Dockerfile` builds on `python:3.14-slim-trixie`, and `scripts/rocm_preflight.sh` installs the PyTorch 2.16.0 ROCm 10.2 wheels.
+
 - **Avoid a viewer startup race.** The viewer monitor now honors the existing startup reservation before probing the supervisor lock. The mirror test starts its short expiry window after both event streams are ready.
 
 - **Upgrade CI and test tooling to current releases (`.github/workflows/`, `frontend/README.md`, `tests/README.md`).**

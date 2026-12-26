@@ -6,7 +6,7 @@ Subject Commits: f14e4ecd and 9703546c on branch develop.
 Scope:
 - Feature 47: Export Privacy Stripping & Conditioning Specs
 - Feature 48: Standalone Generator Baking (Zero ParticleGAN / HNDL Dependencies)
-- Feature 50: LoadedGenerator Dual Inheritance (nn.Module + dict) & TorchScript/Export Compatibility
+- Feature 50: LoadedGenerator Dual Inheritance (nn.Module + dict) & torch.export Compatibility
 - Feature 51: Latent Interpolation Stress Testing (Steps Validation, Boundary Checks, Slerp vs Lerp, Collinear Degeneracies)
 - Feature 52: Batch PNG Sampling CLI with --output-dir
 - Feature 53: Non-Image Conditioning Inputs (JSON strings, JSON files, tensor strings & error handling)
@@ -357,16 +357,31 @@ class TestLoadedGeneratorDualInheritanceAndCompatibility:
         assert isinstance(w, torch.Tensor)
         assert w.shape == (5, 8)
 
-    def test_torch_jit_trace_compatibility(self, standalone_generator):
-        """LoadedGenerator must be traceable via torch.jit.trace."""
+    def test_torch_export_compatibility(self, standalone_generator, tmp_path):
+        """LoadedGenerator must survive torch.export, a saved .pt2 file and a reload.
+
+        The generator is exported inside a parent module. Its own submodule is
+        called ``graph``, a name every torch.fx.GraphModule reserves, so
+        ``ExportedProgram.module()`` rejects it at the top level.
+        """
         g = standalone_generator
         dummy_z = torch.randn(1, 4)
 
-        traced = torch.jit.trace(g, (dummy_z,))
-        assert callable(traced)
+        class Application(nn.Module):
+            def __init__(self, generator):
+                super().__init__()
+                self.generator = generator
+
+            def forward(self, z):
+                return self.generator(z)
+
+        archive = tmp_path / "generator.pt2"
+        torch.export.save(torch.export.export(Application(g), (dummy_z,), strict=False), archive)
+        exported = torch.export.load(archive).module()
+        assert callable(exported)
         out_orig = g(dummy_z)
-        out_traced = traced(dummy_z)
-        assert torch.allclose(out_orig, out_traced, atol=1e-5)
+        out_exported = exported(dummy_z)
+        assert torch.allclose(out_orig, out_exported, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------

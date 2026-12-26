@@ -42,6 +42,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     node_rank = rank // ranks_per_node
     run_dir_str = extra.get("run_dir")
 
+    options: Dict[str, Any] = {}
     if backend == "nccl":
         avail_gpus = torch.cuda.device_count()
         local_dev = rank % avail_gpus if avail_gpus > 0 else 0
@@ -50,6 +51,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         torch.use_deterministic_algorithms(True)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
+        # Torch 2.15+ binds an NCCL group to device_id, not to the current device.
+        options["device_id"] = torch.device("cuda", local_dev)
     else:
         torch.set_num_threads(1)
 
@@ -59,6 +62,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=25),
+        **options,
     )
 
     try:

@@ -26,10 +26,10 @@ VENV_DIR="${REPO_ROOT}/.venv-rocm"
 SKIP_INSTALL=false
 QUICK_MODE=false
 
-# Default wheel and package versions (overridable via environment; torch>=2.6,<3 per pyproject.toml)
-TORCH_ROCM_WHEEL_URL="${TORCH_ROCM_WHEEL_URL:-https://download.pytorch.org/whl/rocm6.2.4}"
-TORCH_VERSION="${TORCH_VERSION:-2.6.0+rocm6.2.4}"
-TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.21.0+rocm6.2.4}"
+# Default wheel and package versions (overridable via environment; torch>=2.13,<3 per pyproject.toml)
+TORCH_ROCM_WHEEL_URL="${TORCH_ROCM_WHEEL_URL:-https://download.pytorch.org/whl/rocm10.2}"
+TORCH_VERSION="${TORCH_VERSION:-2.16.0+rocm10.2}"
+TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.29.2}"
 export TORCH_ROCM_WHEEL_URL
 
 # Parse CLI arguments
@@ -218,7 +218,7 @@ else
         "torchvision==${TORCHVISION_VERSION}" \
         --index-url "${TORCH_ROCM_WHEEL_URL}" > "${LOGS_DIR}/torch_install.log" 2>&1 || {
             echo "  WARNING: Direct wheel pin install exited non-zero. Attempting range-bounded ROCm wheel install..."
-            "${PIP_BIN}" install "torch>=2.6,<3" "torchvision>=0.21,<1" --index-url "${TORCH_ROCM_WHEEL_URL}" >> "${LOGS_DIR}/torch_install.log" 2>&1
+            "${PIP_BIN}" install "torch>=2.13,<3" "torchvision>=0.28,<1" --index-url "${TORCH_ROCM_WHEEL_URL}" >> "${LOGS_DIR}/torch_install.log" 2>&1
         }
 
     echo "  Installing HyperGAN non-PyTorch dependencies (preserving ROCm torch/torchvision)..."

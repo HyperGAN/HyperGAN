@@ -38,7 +38,7 @@ HyperGAN 2.10.0 trains generative models from declarative `hypergan-model/1` TOM
 
 ## Install
 
-Use Python 3.12+ for the tested training runtime. Lightweight package checks cover Python 3.11–3.14 on Linux, macOS and Windows; the CPU reference profile is tested on Linux. The `train` extra accepts `torch>=2.13,<3`, but CI tests only `torch==2.14.0`, the version the commands below install; other versions are untested.
+Use Python 3.12+ for the tested training runtime. Lightweight package checks cover Python 3.11–3.14 on Linux, macOS and Windows; the CPU reference profile is tested on Linux. The `train` extra accepts `torch>=2.13,<3`, but CI tests only `torch==2.16.0`, the version the commands below install; other versions are untested.
 
 ### From PyPI (Recommended)
 
@@ -47,16 +47,16 @@ Use Python 3.12+ for the tested training runtime. Lightweight package checks cov
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu
 python -m pip install "hypergan[all]==2.10.0"
 hypergan --help
 python -m hypergan --version
 ```
 
-**NVIDIA GPU (CUDA 13.0):**
+**NVIDIA GPU (CUDA 13.2):**
 
 ```sh
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cu132
 python -m pip install "hypergan[all]==2.10.0"
 ```
 
@@ -75,11 +75,11 @@ python -m hypergan --version
 For local NVIDIA GPU training from source:
 
 ```sh
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cu130
+python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cu132
 python -m pip install -e ".[all]"
 ```
 
-For a local CPU correctness fixture from source, install the CPU PyTorch wheel instead (`python -m pip install "torch==2.14.0" "torchvision==0.29.0" --index-url https://download.pytorch.org/whl/cpu`) before `python -m pip install -e ".[all]"` and pass `--device cpu` (or `-d cpu`). Lightweight CLI commands (`new`, `validate`, `ps`, `status`, `logs`, `inspect`, `tag`, `runs`, `queue`, `gc`, `rm`) do not import PyTorch or ParticleGAN.
+For a local CPU correctness fixture from source, install the CPU PyTorch wheel instead (`python -m pip install "torch==2.16.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu`) before `python -m pip install -e ".[all]"` and pass `--device cpu` (or `-d cpu`). Lightweight CLI commands (`new`, `validate`, `ps`, `status`, `logs`, `inspect`, `tag`, `runs`, `queue`, `gc`, `rm`) do not import PyTorch or ParticleGAN.
 
 ---
 

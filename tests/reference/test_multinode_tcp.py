@@ -110,6 +110,7 @@ dist.init_process_group(
     rank=node_rank,
     world_size=2,
     timeout=timedelta(seconds=20),
+    **({"device_id": torch.device("cuda", 0)} if backend == "nccl" else {}),
 )
 
 try:

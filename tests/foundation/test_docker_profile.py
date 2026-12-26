@@ -52,8 +52,8 @@ def test_dockerfile_pinned_multistage_and_security_contract():
     from_stages = [arg for op, arg in instructions if op == "FROM"]
     assert len(from_stages) >= 2, "Dockerfile must use a multi-stage build"
     for stage in from_stages:
-        assert stage.startswith("python:3.12-slim-bookworm"), (
-            f"Base image must be pinned to python:3.12-slim-bookworm, got: {stage}"
+        assert stage.startswith("python:3.14-slim-trixie"), (
+            f"Base image must be pinned to python:3.14-slim-trixie, got: {stage}"
         )
         assert not stage.endswith(":latest"), "Base image must not use unpinned :latest tag"
 

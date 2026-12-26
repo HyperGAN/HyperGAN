@@ -27,7 +27,7 @@ classifiers = [
 dependencies = ["foldlitedb>=0.6.0,<0.7"]
 
 [project.optional-dependencies]
-# CI tests only torch==2.14.0 (.github/workflows/ci.yml); the rest of the range is untested.
+# CI tests only torch==2.16.0 (.github/workflows/ci.yml); the rest of the range is untested.
 train = ["hndl>=0.19.1,<1", "particlegan>=0.20.0,<0.21", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]
 # Component hosts supply their own network and may have an independent HNDL pin.
 components = ["particlegan>=0.17.0,<0.21", "torch>=2.13,<3", "numpy>=1.26,<3", "safetensors>=0.8,<1"]

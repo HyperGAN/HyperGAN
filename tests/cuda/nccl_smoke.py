@@ -166,7 +166,10 @@ def _job(directory, devices, timeout, collective_timeout, fault):
         phases = [directory / f'rank-{rank}.phase.json' for rank in range(2)]
         logs = ''.join((directory / f'rank-{rank}.log').read_text(errors='replace') for rank in range(2))
         result['all_ranks_entered_fault'] = all(path.exists() for path in phases)
-        result['nccl_timeout_reported'] = 'Watchdog caught collective operation timeout' in logs
+        # Torch up to 2.14 logs the first text; the rewritten backend logs one of the others.
+        result['nccl_timeout_reported'] = any(text in logs for text in (
+            'Watchdog caught collective operation timeout', 'timeout watchdog detected operation timeout',
+            'collective operation timed out'))
         result['passed'] = bool(failure == 'rank-failed' and result['all_ranks_entered_fault']
                                 and result['nccl_timeout_reported'])
     else:

@@ -143,6 +143,7 @@
         <a href="#swarm" id="jump-swarm" hidden>Swarm</a>
         <a href="#evaluations" id="jump-evaluations" hidden>Snapshot evaluations</a>
         <a href="#artifacts">Samples &amp; artifacts</a>
+        <a href="#artifact-files" id="jump-artifact-files">Artifacts</a>
         <a href="#model-section">Model &amp; configuration</a>
       </nav>
       <div id="learning-curves" class="workspace-grid">
@@ -277,6 +278,22 @@
           <p id="sample-empty-description">Waiting for the first sample cadence, or click 'Sample' in the header to request an immediate preview.</p>
         </div>
         <ul id="artifact-items"></ul>
+      </section>
+      <section id="artifact-files" class="artifact-files-panel full-section" aria-label="Artifacts">
+        <div class="section-toolbar">
+          <div>
+            <div class="artifact-files-heading-row">
+              <h2>Artifacts</h2>
+              <span id="artifact-files-count" class="count" hidden>0 files</span>
+            </div>
+            <p>Read-only preview and downloads for live JSON checkpoints, Markdown reports, and files under <code>artifacts/</code>.</p>
+          </div>
+          <div class="artifact-files-toolbar-actions">
+            <button id="artifact-files-refresh" class="secondary small-button" type="button">Refresh</button>
+          </div>
+        </div>
+        <p id="artifact-files-status" class="artifact-files-status" role="status" hidden></p>
+        <div id="artifact-files-root"></div>
       </section>
       <section id="model-section" class="model-panel full-section" aria-label="Model and configuration">
         <span id="model" class="anchor-alias" aria-hidden="true"></span>

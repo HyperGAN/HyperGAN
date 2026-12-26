@@ -25,12 +25,17 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
 import os
 import queue as stdlib_queue
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -48,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -173,30 +178,144 @@ def _pgrep_non_self_pattern(literal: str) -> str:
     return "".join(_esc(c) for c in literal)
 
 
+def _detached_job_paths(
+    chunk_tag: str,
+    job_id: str,
+    *,
+    logs_dir: str = "/content/logs",
+) -> dict[str, str]:
+    """Return per-invocation detached remote paths scoped by `job_id` so sequential calls never collide."""
+    clean_id = str(job_id).strip()
+    if not clean_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_id):
+        raise ValueError(f"Illegal detached job_id: {job_id!r}")
+    clean_tag = sanitize_name(chunk_tag, max_len=64)
+    base_dir = logs_dir.rstrip("/") or "/content/logs"
+    prefix = f"{base_dir}/{clean_tag}.{clean_id}"
+    return {
+        "script": f"{prefix}.sh",
+        "pid": f"{prefix}.pid",
+        "rc": f"{prefix}.rc",
+        "rc_tmp": f"{prefix}.rc.tmp",
+        "started": f"{prefix}.started",
+    }
+
+
+def _build_detached_job_script(
+    *,
+    job_name: str,
+    chunk_index: int,
+    job_id: str,
+    quoted_hg: str,
+    remote_train_log: str,
+    remote_pid: str,
+    remote_rc: str,
+    remote_rc_tmp: str,
+    remote_started: str,
+    drive_sync_sh: str = "",
+    remote_repo_dir: str = REMOTE_REPO_DIR,
+    remote_runs_root: str = REMOTE_RUNS_ROOT,
+    heartbeat_file: str = "/content/bench_heartbeat",
+    done_file: str = "/content/bench_job.done",
+    job_log: str = "/content/bench_job.log",
+) -> str:
+    """Build the per-invocation detached remote bash job script with atomic `.rc` and scoped markers."""
+    q_pid = shlex.quote(remote_pid)
+    q_rc = shlex.quote(remote_rc)
+    q_rc_tmp = shlex.quote(remote_rc_tmp)
+    q_started = shlex.quote(remote_started)
+    q_train_log = shlex.quote(remote_train_log)
+    q_hb = shlex.quote(heartbeat_file)
+    q_done = shlex.quote(done_file)
+    q_job_log = shlex.quote(job_log)
+    logs_dir = str(Path(remote_train_log).parent)
+    return (
+        textwrap.dedent(
+            f"""
+            #!/usr/bin/env bash
+            set -uo pipefail
+            export PYTHONUNBUFFERED=1
+            rm -f {q_done} {q_rc} {q_rc_tmp}
+            echo $$ > {q_pid}
+            touch {q_started} {q_hb}
+            cd {shlex.quote(remote_repo_dir)}
+            mkdir -p {shlex.quote(remote_runs_root)} {shlex.quote(logs_dir)}
+            echo "[vm] START job={job_name} chunk={chunk_index} job_id={job_id}" >> {q_job_log}
+            {quoted_hg} >> {q_train_log} 2>&1
+            RUN_RC=$?
+            {drive_sync_sh}
+            printf "%s\\n" "$RUN_RC" > {q_rc_tmp}
+            mv -f {q_rc_tmp} {q_rc}
+            touch {q_hb} {q_done}
+            echo "[vm] END job={job_name} chunk={chunk_index} job_id={job_id} rc=$RUN_RC" >> {q_job_log}
+            exit $RUN_RC
+            """
+        ).strip()
+        + "\n"
+    )
+
+
 def _build_detached_poll_script(
     *,
     remote_script: str,
     remote_pid: str,
     remote_rc: str,
     remote_train_log: str,
+    log_offset: int = 0,
+    heartbeat_file: str = "/content/bench_heartbeat",
 ) -> str:
-    """Build the remote `bash -lc` poll script for detached training without self-matching `pgrep -f`."""
+    """Build the remote `bash -lc` poll script for detached training without self-matching `pgrep -f`.
+
+    Hardened for >60m Colab runs:
+    - Runs under `set -euo pipefail` with non-piped `dd` (`iflag=skip_bytes,count_bytes`) to avoid
+      SIGPIPE (`exit 141`) when slicing logs >64KB.
+    - Refreshes `heartbeat_file` ONLY when log size advances (`if [ "$SZ" -gt "$OFF" ]`) so the
+      poll loop cannot mask a stalled job from the VM watchdog.
+    """
+    if isinstance(log_offset, bool) or not isinstance(log_offset, int) or log_offset < 0:
+        raise ValueError(f"log_offset must be a non-negative integer, got {log_offset!r}")
     pgrep_pat = _pgrep_non_self_pattern(remote_script)
+    q_rc = shlex.quote(remote_rc)
+    q_pid = shlex.quote(remote_pid)
+    q_pgrep = shlex.quote(pgrep_pat)
+    q_log = shlex.quote(remote_train_log)
+    q_hb = shlex.quote(heartbeat_file)
     return textwrap.dedent(
         f"""
-        touch /content/bench_heartbeat
-        if [ -f {shlex.quote(remote_rc)} ]; then
-          echo "DETACHED_DONE:$(cat {shlex.quote(remote_rc)} | tr -d '[:space:]')"
-        elif [ -f {shlex.quote(remote_pid)} ] && kill -0 "$(cat {shlex.quote(remote_pid)} 2>/dev/null)" 2>/dev/null; then
-          echo "DETACHED_RUNNING"
-        elif pgrep -f {shlex.quote(pgrep_pat)} >/dev/null 2>&1; then
-          echo "DETACHED_RUNNING"
+        set -euo pipefail
+        if [ -f {q_rc} ]; then
+          RC=$(tr -d '[:space:]' < {q_rc})
+          printf 'DETACHED_DONE:%s\\n' "$RC"
+        elif [ -f {q_pid} ] && JPID=$({{ tr -d '[:space:]' < {q_pid}; }} 2>/dev/null || true) && [ -n "$JPID" ] && kill -0 "$JPID" 2>/dev/null; then
+          printf 'DETACHED_RUNNING\\n'
+        elif pgrep -f {q_pgrep} >/dev/null 2>&1; then
+          printf 'DETACHED_RUNNING\\n'
         else
-          echo "DETACHED_EXITED_NO_RC"
+          printf 'DETACHED_EXITED_NO_RC\\n'
         fi
-        if [ -f {shlex.quote(remote_train_log)} ]; then
-          echo -n "DETACHED_TAIL:"
-          tail -n 1 {shlex.quote(remote_train_log)} | tr '\\r' '\\n' | tail -n 1
+        LOG={q_log}
+        OFF={log_offset}
+        if [ -f "$LOG" ]; then
+          SZ=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+          if [ "$SZ" -gt "$OFF" ]; then
+            touch {q_hb}
+            printf 'DETACHED_OFFSET:%s\\n' "$SZ"
+            printf 'DETACHED_LOG_BEGIN\\n'
+            dd if="$LOG" bs=65536 iflag=skip_bytes,count_bytes skip="$OFF" count=$((SZ - OFF)) status=none
+            printf '\\nDETACHED_LOG_END\\n'
+            TAIL_OFF=$((SZ > 4096 ? SZ - 4096 : 0))
+            TAIL_RAW=$(dd if="$LOG" bs=65536 iflag=skip_bytes,count_bytes skip="$TAIL_OFF" count=$((SZ - TAIL_OFF)) status=none)
+            TAIL_RAW=${{TAIL_RAW//$'\\r'/$'\\n'}}
+            TAIL_LINE=""
+            while IFS= read -r _ln || [ -n "$_ln" ]; do
+              if [ -n "$_ln" ]; then
+                TAIL_LINE="$_ln"
+              fi
+            done <<< "$TAIL_RAW"
+            if [ -n "$TAIL_LINE" ]; then
+              printf 'DETACHED_TAIL:%s\\n' "$TAIL_LINE"
+            fi
+            OFF=$SZ
+          fi
         fi
         """
     ).strip()
@@ -346,6 +465,95 @@ def parse_gpu_list(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
         if norm not in result:
             result.append(norm)
     return result
+
+
+def resolve_assign_retries(
+    assign_retries: int | None,
+    *,
+    fallback_gpus: Sequence[str] | str | None = None,
+) -> int | None:
+    """Resolve `COLAB_CLI_ASSIGN_RETRIES` for `colab new` calls.
+
+    - Explicit integer `assign_retries` (e.g. `--assign-retries N`) always takes precedence.
+    - When omitted (`None`) and fallback GPUs are configured, defaults to `0` so HTTP 503
+      pool exhaustion fails fast into the next GPU tier instead of burning ~194s inside
+      `google-colab-cli`'s silent backoff loop.
+    - When omitted (`None`) and no fallback GPUs are configured, returns `None` so ambient
+      environment / `google-colab-cli`'s built-in retry default applies.
+    """
+    if assign_retries is not None:
+        if isinstance(assign_retries, bool) or not isinstance(assign_retries, int) or assign_retries < 0:
+            raise ValueError(f"--assign-retries must be a non-negative integer, got {assign_retries!r}")
+        return assign_retries
+    parsed_fallbacks = parse_gpu_list(fallback_gpus) if isinstance(fallback_gpus, str) else list(fallback_gpus or [])
+    return 0 if parsed_fallbacks else None
+
+
+_HTTP_STATUS_RE = re.compile(
+    r"(?:"
+    r"\b(?:HTTP\s+|status(?:_code)?\s*[=:]\s*)([45]\d\d)\b"
+    r"|\bColabRequestError\b[^\n]*?\b([45]\d\d)\b"
+    r"|\b(502|503|504)\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _extract_http_status(output: str) -> int | None:
+    """Extract an HTTP 4xx/5xx status code from `google-colab-cli` stderr/stdout output."""
+    if not output:
+        return None
+    match = _HTTP_STATUS_RE.search(output)
+    if not match:
+        return None
+    for group in match.groups():
+        if group:
+            try:
+                return int(group)
+            except ValueError:
+                pass
+    return None
+
+
+def _summarize_cli_error(output: str, *, max_chars: int = 1000) -> str:
+    """Extract a clean, verbatim stderr/output summary for logs and `events.jsonl`."""
+    if not output:
+        return ""
+    raw_lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not raw_lines:
+        return ""
+    filtered = [
+        line
+        for line in raw_lines
+        if not (line.startswith("[colab] Creating session ") and line.endswith("..."))
+    ]
+    kept = filtered if filtered else raw_lines
+    joined = "\n".join(kept)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+_EVENT_WRITE_LOCK = threading.Lock()
+
+
+def append_event(events_path: Path, event: str, **fields: Any) -> dict[str, Any]:
+    """Atomically append one JSONL event record (thread-safe + cross-process flock)."""
+    record = {"ts": utc_stamp(), "event": event, **fields}
+    path = Path(events_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with _EVENT_WRITE_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(line)
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    return record
 
 
 def validate_worker_count(
@@ -1712,6 +1920,7 @@ class ColabBenchWorker:
         boot_timeout: int = 260,
         boot_retries: int = 2,
         fallback_gpus: list[str] | str | None = None,
+        assign_retries: int | None = None,
         max_minutes: int = 240,
         idle_grace_minutes: int = 10,
         stall_minutes: int = 30,
@@ -1723,6 +1932,7 @@ class ColabBenchWorker:
         drive_dir: str | None = None,
         transport: str = "auto",
         registry: ActiveSessionRegistry | None = None,
+        events_path: Path | None = None,
     ) -> None:
         self.worker_name = sanitize_name(worker_name, max_len=48)
         self.requested_gpu = normalize_gpu(gpu)
@@ -1736,6 +1946,11 @@ class ColabBenchWorker:
         self.boot_timeout = boot_timeout
         self.boot_retries = max(1, int(boot_retries))
         self.fallback_gpus = [g for g in parse_gpu_list(fallback_gpus) if g != self.requested_gpu]
+        self.assign_retries = assign_retries
+        self.effective_assign_retries = resolve_assign_retries(
+            assign_retries,
+            fallback_gpus=self.fallback_gpus,
+        )
         self.max_seconds = max_minutes * 60
         self.idle_grace_seconds = idle_grace_minutes * 60
         self.stall_seconds = stall_minutes * 60
@@ -1753,6 +1968,9 @@ class ColabBenchWorker:
         self.registry = registry or _GLOBAL_REGISTRY
         self.cfg = self.batch_dir / f"{self.worker_name}.colab.json"
         self.log = self.batch_dir / f"{self.worker_name}.log"
+        self.events_path = (
+            Path(events_path).resolve() if events_path is not None else (self.batch_dir / "events.jsonl")
+        )
         self.alive = False
         self.started_mono: float | None = None
         self.stopped_mono: float | None = None
@@ -1775,6 +1993,7 @@ class ColabBenchWorker:
         timeout: float,
         capture: bool = False,
         allow_shutdown_cancel: bool = True,
+        env: dict[str, str] | None = None,
     ) -> tuple[int, str]:
         cancel_ev = _SHUTDOWN_EVENT if allow_shutdown_cancel else None
         wrapper_py = _build_exec_wrapper_python(remote_argv)
@@ -1782,6 +2001,7 @@ class ColabBenchWorker:
             [self.colab_bin, "--config", str(self.cfg), "exec", "-s", self.worker_name, "--timeout", "0"],
             timeout_seconds=timeout,
             stdin_text=wrapper_py,
+            env=env,
             log_file=self.log,
             capture=True,
             cancel_event=cancel_ev,
@@ -1797,6 +2017,7 @@ class ColabBenchWorker:
         stdin_text: str | None = None,
         capture: bool = False,
         allow_shutdown_cancel: bool = True,
+        env: dict[str, str] | None = None,
     ) -> tuple[int, str]:
         if args and args[0] == "ssh" and "--" in args and stdin_text is None:
             sep_idx = args.index("--")
@@ -1808,6 +2029,7 @@ class ColabBenchWorker:
                         timeout=timeout,
                         capture=capture,
                         allow_shutdown_cancel=allow_shutdown_cancel,
+                        env=env,
                     )
                 if self.transport == "auto":
                     cancel_ev = _SHUTDOWN_EVENT if allow_shutdown_cancel else None
@@ -1815,6 +2037,7 @@ class ColabBenchWorker:
                         [self.colab_bin, "--config", str(self.cfg), *args],
                         timeout_seconds=timeout,
                         stdin_text=None,
+                        env=env,
                         log_file=self.log,
                         capture=True,
                         cancel_event=cancel_ev,
@@ -1830,6 +2053,7 @@ class ColabBenchWorker:
                             timeout=timeout,
                             capture=capture,
                             allow_shutdown_cancel=allow_shutdown_cancel,
+                            env=env,
                         )
                     return rc, (out if capture else "")
         cancel_ev = _SHUTDOWN_EVENT if (allow_shutdown_cancel and (not args or args[0] != "stop")) else None
@@ -1837,6 +2061,7 @@ class ColabBenchWorker:
             [self.colab_bin, "--config", str(self.cfg), *args],
             timeout_seconds=timeout,
             stdin_text=stdin_text,
+            env=env,
             log_file=self.log,
             capture=capture,
             cancel_event=cancel_ev,
@@ -1942,9 +2167,15 @@ class ColabBenchWorker:
         if _shutdown_requested():
             raise RuntimeError(f"Shutdown requested before provisioning {self.worker_name}; aborting.")
         gpu_candidates = [self.requested_gpu, *self.fallback_gpus]
+        assign_env: dict[str, str] | None = None
+        if self.effective_assign_retries is not None:
+            assign_env = os.environ.copy()
+            assign_env["COLAB_CLI_ASSIGN_RETRIES"] = str(self.effective_assign_retries)
 
         last_rc = 1
         last_out = ""
+        last_http_status: int | None = None
+        last_stderr = ""
         for idx_g, candidate_gpu in enumerate(gpu_candidates):
             if _shutdown_requested():
                 raise RuntimeError(f"Shutdown requested during provisioning of {self.worker_name}; aborting.")
@@ -1955,33 +2186,102 @@ class ColabBenchWorker:
             for boot_attempt in range(1, self.boot_retries + 1):
                 if _shutdown_requested():
                     raise RuntimeError(f"Shutdown requested during provisioning of {self.worker_name}; aborting.")
+                retry_note = (
+                    f", COLAB_CLI_ASSIGN_RETRIES={self.effective_assign_retries}"
+                    if self.effective_assign_retries is not None
+                    else ""
+                )
                 self._log(
                     f"Provisioning Colab {candidate_gpu} VM (attempt {boot_attempt}/{self.boot_retries}, "
-                    f"boot timeout {self.boot_timeout}s)..."
+                    f"boot timeout {self.boot_timeout}s{retry_note})..."
                 )
-                last_rc, last_out = self._colab(cmd, timeout=self.boot_timeout, capture=True)
+                append_event(
+                    self.events_path,
+                    "vm_boot_attempt",
+                    worker=self.worker_name,
+                    gpu=candidate_gpu,
+                    requested_gpu=self.requested_gpu,
+                    attempt=boot_attempt,
+                    max_attempts=self.boot_retries,
+                    assign_retries=self.effective_assign_retries,
+                    fallback_gpus=list(self.fallback_gpus),
+                )
+                last_rc, last_out = self._colab(cmd, timeout=self.boot_timeout, capture=True, env=assign_env)
                 if last_rc == 0:
                     self.gpu = candidate_gpu
                     self.started_mono = time.monotonic()
+                    append_event(
+                        self.events_path,
+                        "vm_boot_ready",
+                        worker=self.worker_name,
+                        gpu=candidate_gpu,
+                        requested_gpu=self.requested_gpu,
+                        attempt=boot_attempt,
+                        fallback_used=(candidate_gpu != self.requested_gpu),
+                    )
                     break
+                last_http_status = _extract_http_status(last_out)
+                last_stderr = _summarize_cli_error(last_out)
+                append_event(
+                    self.events_path,
+                    "vm_boot_failed",
+                    worker=self.worker_name,
+                    gpu=candidate_gpu,
+                    requested_gpu=self.requested_gpu,
+                    attempt=boot_attempt,
+                    max_attempts=self.boot_retries,
+                    rc=last_rc,
+                    http_status=last_http_status,
+                    assign_retries=self.effective_assign_retries,
+                    stderr=last_stderr,
+                )
                 # Best-effort stop in case Colab allocated the backend right as `colab new` timed out.
                 self._colab(["stop", "-s", self.worker_name], timeout=30, allow_shutdown_cancel=False)
                 if _shutdown_requested():
                     raise RuntimeError(f"Shutdown requested during provisioning of {self.worker_name}; aborting.")
                 if boot_attempt < self.boot_retries:
+                    http_detail = f", HTTP {last_http_status}" if last_http_status is not None else ""
+                    err_detail = f" | stderr: {last_stderr.replace(chr(10), ' | ')}" if last_stderr else ""
                     self._log(
-                        f"colab new ({candidate_gpu}) attempt {boot_attempt}/{self.boot_retries} failed (rc={last_rc}); "
-                        "waiting 20s before retry..."
+                        f"colab new ({candidate_gpu}) attempt {boot_attempt}/{self.boot_retries} failed "
+                        f"(rc={last_rc}{http_detail}){err_detail}; waiting 20s before retry..."
                     )
                     if _interruptible_sleep(20):
                         raise RuntimeError(f"Shutdown requested during boot backoff for {self.worker_name}; aborting.")
             if last_rc == 0:
                 break
             if idx_g + 1 < len(gpu_candidates):
-                self._log(f"Colab {candidate_gpu} allocation failed; falling back to {gpu_candidates[idx_g + 1]}...")
+                next_gpu = gpu_candidates[idx_g + 1]
+                append_event(
+                    self.events_path,
+                    "vm_gpu_fallback",
+                    worker=self.worker_name,
+                    from_gpu=candidate_gpu,
+                    to_gpu=next_gpu,
+                    rc=last_rc,
+                    http_status=last_http_status,
+                    stderr=last_stderr,
+                )
+                http_detail = f", HTTP {last_http_status}" if last_http_status is not None else ""
+                err_detail = f" | stderr: {last_stderr.replace(chr(10), ' | ')}" if last_stderr else ""
+                self._log(
+                    f"Colab {candidate_gpu} allocation failed (rc={last_rc}{http_detail}){err_detail}; "
+                    f"falling back to {next_gpu}..."
+                )
         if last_rc != 0:
+            append_event(
+                self.events_path,
+                "vm_boot_exhausted",
+                worker=self.worker_name,
+                requested_gpu=self.requested_gpu,
+                tried_gpus=gpu_candidates,
+                rc=last_rc,
+                http_status=last_http_status,
+                stderr=last_stderr,
+            )
             raise RuntimeError(
-                f"colab new failed for {self.worker_name} (tried={gpu_candidates}, rc={last_rc}): {last_out[-400:]}"
+                f"colab new failed for {self.worker_name} (tried={gpu_candidates}, rc={last_rc}): "
+                f"{(last_stderr or last_out)[-600:]}"
             )
 
         self.alive = True
@@ -2091,7 +2391,7 @@ class ColabBenchWorker:
             mkdir -p {REMOTE_RUNS_ROOT} {REMOTE_CONFIGS_ROOT} {REMOTE_EVAL_ROOT} ~/.hypergan/cache
             exec > >(tee -a /content/bench_job.log) 2>&1
             if command -v nvidia-smi >/dev/null 2>&1; then
-              GPU_LINE=$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | head -n 1)
+              GPU_LINE=$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | sed -n '1p')
               echo "COLAB_GPU_INFO: $GPU_LINE"
             fi
             rm -rf {REMOTE_REPO_DIR}
@@ -2279,6 +2579,7 @@ class ColabBenchWorker:
         pull_checkpoints: str,
         export_bundle: bool,
         tag: str = "final",
+        touch_heartbeat: bool = True,
     ) -> tuple[int, dict[str, Any] | None]:
         """Pack remote run artifacts on the VM, download tarball, and unpack safely locally."""
         tar_remote = f"/content/out-{run_name}-{tag}.tar.gz"
@@ -2368,7 +2669,9 @@ class ColabBenchWorker:
             print(f"[pack] wrote {{tar_out}} ({{tar_out.stat().st_size}} bytes)")
             """
         ).strip()
-        pack_cmd = f"python3 - <<'PY'\n{pack_py}\nPY\ntouch /content/bench_heartbeat"
+        pack_cmd = f"python3 - <<'PY'\n{pack_py}\nPY"
+        if touch_heartbeat:
+            pack_cmd += "\ntouch /content/bench_heartbeat"
         with self._ssh_lock:
             pack_rc, _ = self._colab(["ssh", "-s", self.worker_name, "--", "bash", "-lc", pack_cmd], timeout=240)
             if pack_rc != 0:
@@ -2399,36 +2702,29 @@ class ColabBenchWorker:
         concurrent-SSH collisions by serializing status polls and periodic checkpoint pulls.
         Returns `(rc, last_output, disconnected, last_periodic_unpack)`.
         """
+        job_id = secrets.token_hex(4)
         chunk_tag = f"{job.run_name}.chunk{chunk_index}"
-        remote_script = f"/content/logs/{chunk_tag}.sh"
-        remote_pid = f"/content/logs/{chunk_tag}.pid"
-        remote_rc = f"/content/logs/{chunk_tag}.rc"
+        paths = _detached_job_paths(chunk_tag, job_id)
+        remote_script = paths["script"]
+        remote_pid = paths["pid"]
+        remote_rc = paths["rc"]
+        remote_rc_tmp = paths["rc_tmp"]
+        remote_started = paths["started"]
 
-        script_body = (
-            textwrap.dedent(
-                f"""
-                #!/usr/bin/env bash
-                set -uo pipefail
-                export PYTHONUNBUFFERED=1
-                rm -f /content/bench_job.done {shlex.quote(remote_rc)}
-                echo $$ > {shlex.quote(remote_pid)}
-                touch /content/bench_heartbeat
-                cd {REMOTE_REPO_DIR}
-                mkdir -p {shlex.quote(REMOTE_RUNS_ROOT)} /content/logs
-                echo "[vm] START job={job.run_name} chunk={chunk_index}" >> /content/bench_job.log
-                {quoted_hg} >> {shlex.quote(remote_train_log)} 2>&1
-                RUN_RC=$?
-                {drive_sync_sh}
-                echo "$RUN_RC" > {shlex.quote(remote_rc)}
-                touch /content/bench_heartbeat /content/bench_job.done
-                echo "[vm] END job={job.run_name} chunk={chunk_index} rc=$RUN_RC" >> /content/bench_job.log
-                exit $RUN_RC
-                """
-            ).strip()
-            + "\n"
+        script_body = _build_detached_job_script(
+            job_name=job.run_name,
+            chunk_index=chunk_index,
+            job_id=job_id,
+            quoted_hg=quoted_hg,
+            remote_train_log=remote_train_log,
+            remote_pid=remote_pid,
+            remote_rc=remote_rc,
+            remote_rc_tmp=remote_rc_tmp,
+            remote_started=remote_started,
+            drive_sync_sh=drive_sync_sh,
         )
 
-        local_script = self.batch_dir / f"{chunk_tag}.sh"
+        local_script = self.batch_dir / f"{chunk_tag}.{job_id}.sh"
         local_script.write_text(script_body, encoding="utf-8")
 
         with self._ssh_lock:
@@ -2446,15 +2742,34 @@ class ColabBenchWorker:
             )
             if up_rc != 0:
                 return up_rc, up_out, _is_colab_disconnect(up_rc, up_out), None
-            launch_py = (
-                "import os, subprocess; "
-                f"os.chmod({remote_script!r}, 0o755); "
-                f"p = subprocess.Popen(['bash', {remote_script!r}], "
-                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
-                "start_new_session=True); "
-                f"open({remote_pid!r}, 'w', encoding='utf-8').write(f'{{p.pid}}\\n'); "
-                "print(f'DETACHED_LAUNCHED pid={p.pid}')"
-            )
+            launch_py = textwrap.dedent(
+                f"""
+                import os, subprocess
+                log_p = {remote_train_log!r}
+                off0 = os.path.getsize(log_p) if os.path.exists(log_p) else 0
+                started_p = {remote_started!r}
+                if not os.path.exists(started_p):
+                    for p in ({remote_rc!r}, {remote_rc_tmp!r}, {remote_pid!r}, "/content/bench_job.done"):
+                        if os.path.exists(p):
+                            os.remove(p)
+                    with open(started_p, "w", encoding="utf-8") as fh:
+                        fh.write({job_id!r} + "\\n")
+                    os.chmod({remote_script!r}, 0o755)
+                    proc = subprocess.Popen(
+                        ["bash", {remote_script!r}],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    with open({remote_pid!r}, "w", encoding="utf-8") as fh:
+                        fh.write(f"{{proc.pid}}\\n")
+                    print(f"DETACHED_LAUNCHED pid={{proc.pid}} job_id={job_id} offset={{off0}}")
+                else:
+                    pid_txt = open({remote_pid!r}, encoding="utf-8").read().strip() if os.path.exists({remote_pid!r}) else "0"
+                    print(f"DETACHED_LAUNCHED pid={{pid_txt}} job_id={job_id} offset={{off0}}")
+                """
+            ).strip()
             launch_rc, launch_out = self._colab(
                 ["ssh", "-s", self.worker_name, "--", "python3", "-c", launch_py],
                 timeout=60,
@@ -2463,16 +2778,27 @@ class ColabBenchWorker:
             if launch_rc != 0:
                 return launch_rc, launch_out, _is_colab_disconnect(launch_rc, launch_out), None
 
+        log_offset = 0
+        off_match = re.search(r"\boffset=(\d+)\b", launch_out)
+        if off_match:
+            try:
+                log_offset = max(0, int(off_match.group(1)))
+            except ValueError:
+                log_offset = 0
+
+        append_event(
+            self.events_path,
+            "detached_job_launched",
+            worker=self.worker_name,
+            run_name=job.run_name,
+            chunk_index=chunk_index,
+            job_id=job_id,
+            remote_script=remote_script,
+            initial_log_offset=log_offset,
+        )
         self._log(
             f"Launched detached chunk {chunk_index} for {job.run_name} "
-            f"(poll={job.poll_seconds:.0f}s, sync_interval={job.sync_interval_minutes:.1f}m)."
-        )
-
-        poll_sh = _build_detached_poll_script(
-            remote_script=remote_script,
-            remote_pid=remote_pid,
-            remote_rc=remote_rc,
-            remote_train_log=remote_train_log,
+            f"(job_id={job_id}, poll={job.poll_seconds:.0f}s, sync_interval={job.sync_interval_minutes:.1f}m)."
         )
 
         poll_interval = max(5.0, float(job.poll_seconds))
@@ -2492,6 +2818,13 @@ class ColabBenchWorker:
                 self._log(f"Detached chunk {chunk_index} for {job.run_name} exceeded timeout ({ssh_timeout}s).")
                 return 124, f"Detached chunk exceeded timeout ({ssh_timeout}s)", True, last_periodic_unpack
 
+            poll_sh = _build_detached_poll_script(
+                remote_script=remote_script,
+                remote_pid=remote_pid,
+                remote_rc=remote_rc,
+                remote_train_log=remote_train_log,
+                log_offset=log_offset,
+            )
             with self._ssh_lock:
                 poll_rc, poll_out = self._colab(
                     ["ssh", "-s", self.worker_name, "--", "bash", "-lc", poll_sh],
@@ -2506,7 +2839,7 @@ class ColabBenchWorker:
                 consecutive_failures += 1
                 self._log(
                     f"Detached poll failure {consecutive_failures}/{max_consecutive_failures} "
-                    f"for {job.run_name} (rc={poll_rc}); retrying..."
+                    f"for {job.run_name} (job_id={job_id}, rc={poll_rc}); retrying..."
                 )
                 if consecutive_failures >= max_consecutive_failures:
                     return (poll_rc or 255), poll_out, True, last_periodic_unpack
@@ -2517,27 +2850,47 @@ class ColabBenchWorker:
             tail_line = ""
             done_rc: int | None = None
             status_token = ""
+            in_log_chunk = False
+            new_offset: int | None = None
             for raw_line in poll_out.splitlines():
                 sline = raw_line.strip()
-                if sline.startswith("DETACHED_DONE:"):
+                if sline == "DETACHED_LOG_BEGIN":
+                    in_log_chunk = True
+                    continue
+                if sline == "DETACHED_LOG_END":
+                    in_log_chunk = False
+                    continue
+                if in_log_chunk:
+                    continue
+                if not status_token and sline.startswith("DETACHED_DONE:"):
                     status_token = "DONE"
                     raw_code = sline.split(":", 1)[1].strip()
                     try:
                         done_rc = int(raw_code)
                     except ValueError:
                         done_rc = 1
-                elif sline == "DETACHED_RUNNING":
+                elif not status_token and sline == "DETACHED_RUNNING":
                     status_token = "RUNNING"
-                elif sline == "DETACHED_EXITED_NO_RC":
+                elif not status_token and sline == "DETACHED_EXITED_NO_RC":
                     status_token = "EXITED_NO_RC"
+                elif new_offset is None and sline.startswith("DETACHED_OFFSET:"):
+                    try:
+                        val = int(sline.split(":", 1)[1].strip())
+                        if val > log_offset:
+                            new_offset = val
+                    except ValueError:
+                        pass
                 elif sline.startswith("DETACHED_TAIL:"):
                     tail_line = sline.split(":", 1)[1].strip()
+
+            if new_offset is not None:
+                log_offset = new_offset
 
             if not status_token:
                 consecutive_failures += 1
                 self._log(
                     f"Detached poll returned unrecognized status ({consecutive_failures}/{max_consecutive_failures}) "
-                    f"for {job.run_name}; retrying..."
+                    f"for {job.run_name} (job_id={job_id}); retrying..."
                 )
                 if consecutive_failures >= max_consecutive_failures:
                     return 255, poll_out, True, last_periodic_unpack
@@ -2548,16 +2901,38 @@ class ColabBenchWorker:
             consecutive_failures = 0
 
             if status_token == "DONE":
+                final_rc = done_rc if done_rc is not None else 1
+                append_event(
+                    self.events_path,
+                    "detached_job_completed",
+                    worker=self.worker_name,
+                    run_name=job.run_name,
+                    chunk_index=chunk_index,
+                    job_id=job_id,
+                    rc=final_rc,
+                    log_offset=log_offset,
+                    elapsed_seconds=round(elapsed, 2),
+                )
                 self._log(
                     f"Detached chunk {chunk_index} for {job.run_name} completed "
-                    f"(rc={done_rc}, elapsed={elapsed:.0f}s)."
+                    f"(job_id={job_id}, rc={final_rc}, elapsed={elapsed:.0f}s)."
                 )
-                return (done_rc if done_rc is not None else 1), poll_out, False, last_periodic_unpack
+                return final_rc, poll_out, False, last_periodic_unpack
 
             if status_token == "EXITED_NO_RC":
+                append_event(
+                    self.events_path,
+                    "detached_job_exited_no_rc",
+                    worker=self.worker_name,
+                    run_name=job.run_name,
+                    chunk_index=chunk_index,
+                    job_id=job_id,
+                    log_offset=log_offset,
+                    elapsed_seconds=round(elapsed, 2),
+                )
                 self._log(
                     f"Detached chunk {chunk_index} for {job.run_name} exited without rc file "
-                    f"(possible OOM/SIGKILL, elapsed={elapsed:.0f}s)."
+                    f"(job_id={job_id}, possible OOM/SIGKILL, elapsed={elapsed:.0f}s)."
                 )
                 return 137, poll_out, False, last_periodic_unpack
 
@@ -2576,6 +2951,7 @@ class ColabBenchWorker:
                         pull_checkpoints="latest",
                         export_bundle=False,
                         tag=f"chunk{chunk_index}-sync{sync_idx}",
+                        touch_heartbeat=False,
                     )
                     if s_rc == 0 and s_unpack is not None:
                         last_periodic_unpack = s_unpack
@@ -3313,6 +3689,7 @@ def execute_benchmark_jobs(
     boot_timeout: int = 260,
     boot_retries: int = 2,
     fallback_gpus: list[str] | str | None = None,
+    assign_retries: int | None = None,
     max_minutes: int = 240,
     idle_grace_minutes: int = 10,
     stall_minutes: int = 30,
@@ -3332,9 +3709,12 @@ def execute_benchmark_jobs(
     safetensors_spec: str = DEFAULT_SAFETENSORS_SPEC,
     drive_dir: str | None = None,
     transport: str = "auto",
+    events_path: Path | None = None,
 ) -> dict[str, Any]:
     """Schedule and execute benchmark jobs across up to `max_workers` warm Colab GPU VMs."""
     validate_worker_count(workers, max_workers=max_workers, allow_over_cap=allow_over_cap)
+    if assign_retries is not None:
+        resolve_assign_retries(assign_retries)
     repo_root = Path(repo_root).resolve()
     runs_dir = Path(runs_dir).resolve()
     state_dir = Path(state_dir).resolve()
@@ -3400,17 +3780,31 @@ def execute_benchmark_jobs(
             break
 
     if dry_run:
+        parsed_fallbacks = parse_gpu_list(fallback_gpus)
         return {
             "schema_version": 1,
             "status": "dry_run",
             "batch_dir": str(batch_dir),
             "runs_dir": str(runs_dir),
-            "worker_plan": [{"worker": w, "gpu": g} for w, g in worker_plan],
+            "fallback_gpus": parsed_fallbacks,
+            "assign_retries": assign_retries,
+            "worker_plan": [
+                {
+                    "worker": w,
+                    "gpu": g,
+                    "effective_assign_retries": resolve_assign_retries(
+                        assign_retries,
+                        fallback_gpus=[fg for fg in parsed_fallbacks if fg != g],
+                    ),
+                }
+                for w, g in worker_plan
+            ],
             "pending_jobs": [j.to_dict() for j in pending],
             "skipped": skipped,
         }
 
     batch_dir.mkdir(parents=True, exist_ok=True)
+    resolved_events_path = Path(events_path).resolve() if events_path is not None else (batch_dir / "events.jsonl")
     source_sync = prepare_source_bundle(repo_root, batch_dir, ref=ref, source_mode=source_mode)
     _atomic_write_json(
         batch_dir / "plan.json",
@@ -3459,6 +3853,7 @@ def execute_benchmark_jobs(
                 boot_timeout=boot_timeout,
                 boot_retries=boot_retries,
                 fallback_gpus=fallback_gpus,
+                assign_retries=assign_retries,
                 max_minutes=max_minutes,
                 idle_grace_minutes=idle_grace_minutes,
                 stall_minutes=stall_minutes,
@@ -3469,6 +3864,7 @@ def execute_benchmark_jobs(
                 safetensors_spec=safetensors_spec,
                 drive_dir=drive_dir,
                 transport=transport,
+                events_path=resolved_events_path,
             )
             need_reprovision = False
             try:
@@ -3590,6 +3986,7 @@ def execute_benchmark_jobs(
         "completed_at": utc_stamp(),
         "status": batch_status,
         "batch_dir": str(batch_dir),
+        "events_path": str(resolved_events_path),
         "runs_dir": str(runs_dir),
         "source_sync": source_sync,
         "skipped": skipped,
@@ -3686,6 +4083,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         boot_timeout=args.boot_timeout,
         boot_retries=args.boot_retries,
         fallback_gpus=args.fallback_gpus,
+        assign_retries=args.assign_retries,
         max_minutes=args.max_minutes,
         idle_grace_minutes=args.idle_grace_minutes,
         stall_minutes=args.stall_minutes,
@@ -3749,6 +4147,7 @@ def execute_eval_bundles(
     boot_timeout: int = 260,
     boot_retries: int = 2,
     fallback_gpus: list[str] | str | None = None,
+    assign_retries: int | None = None,
     max_minutes: int = 120,
     idle_grace_minutes: int = 10,
     stall_minutes: int = 25,
@@ -3762,8 +4161,11 @@ def execute_eval_bundles(
     foldlitedb_spec: str = DEFAULT_FOLDLITEDB_SPEC,
     safetensors_spec: str = DEFAULT_SAFETENSORS_SPEC,
     transport: str = "auto",
+    events_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run one or more snapshot metric suites over local EMA bundles on a single Colab GPU VM."""
+    if assign_retries is not None:
+        resolve_assign_retries(assign_retries)
     repo_root = Path(repo_root).resolve()
     state_dir = Path(state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -3773,6 +4175,7 @@ def execute_eval_bundles(
     stamp = run_id_stamp()
     batch_dir = state_dir / f"eval-{stamp}"
     batch_dir.mkdir(parents=True, exist_ok=True)
+    resolved_events_path = Path(events_path).resolve() if events_path is not None else (batch_dir / "events.jsonl")
     source_sync = prepare_source_bundle(repo_root, batch_dir, ref=ref, source_mode=source_mode)
 
     worker = ColabBenchWorker(
@@ -3787,6 +4190,7 @@ def execute_eval_bundles(
         boot_timeout=boot_timeout,
         boot_retries=boot_retries,
         fallback_gpus=fallback_gpus,
+        assign_retries=assign_retries,
         max_minutes=max_minutes,
         idle_grace_minutes=idle_grace_minutes,
         stall_minutes=stall_minutes,
@@ -3796,6 +4200,7 @@ def execute_eval_bundles(
         foldlitedb_spec=foldlitedb_spec,
         safetensors_spec=safetensors_spec,
         transport=transport,
+        events_path=resolved_events_path,
     )
     try:
         if _shutdown_requested():
@@ -3826,6 +4231,7 @@ def execute_eval_bundles(
         "schema_version": 1,
         "completed_at": utc_stamp(),
         "batch_dir": str(batch_dir),
+        "events_path": str(resolved_events_path),
         "worker_cost": cost,
         **eval_res,
     }
@@ -3903,6 +4309,7 @@ def cmd_eval_bundles(args: argparse.Namespace) -> int:
         boot_timeout=args.boot_timeout,
         boot_retries=args.boot_retries,
         fallback_gpus=args.fallback_gpus,
+        assign_retries=args.assign_retries,
         max_minutes=args.max_minutes,
         idle_grace_minutes=args.idle_grace_minutes,
         stall_minutes=args.stall_minutes,
@@ -4103,6 +4510,15 @@ def build_parser() -> argparse.ArgumentParser:
             dest="fallback_gpus",
             default=None,
             help="Optional comma-separated fallback accelerator list on repeated 503 allocation failures (e.g. A100,L4,T4 or L4,T4)",
+        )
+        sp.add_argument(
+            "--assign-retries",
+            type=int,
+            default=None,
+            help=(
+                "Override COLAB_CLI_ASSIGN_RETRIES for `colab new` HTTP 502/503/504 retries "
+                "(default: 0 when --fallback-gpus is set for fast tier fallback; unset otherwise)"
+            ),
         )
         sp.add_argument("--max-minutes", type=int, default=240, help="Hard VM-side watchdog wall-clock cap (minutes)")
         sp.add_argument(

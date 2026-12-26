@@ -17,7 +17,22 @@ from . import inspection as _insp_mod
 from . import registry as _reg_mod
 from .mirror.protocol import MIRROR_ROOT_MARKER, MIRROR_STATE_FILE
 from .web_dev import RELOAD_ASSET, RELOAD_SCRIPT, VERSION_ROUTE, dev_assets
-from .web_files import read_artifact, read_bytes, read_json, _open
+from .web_files import (
+    ARTIFACT_DOWNLOAD_CHUNK_SIZE,
+    DEFAULT_ARTIFACT_PREVIEW_BYTES,
+    MAX_ARTIFACT_PREVIEW_BYTES,
+    ArtifactForbiddenError,
+    ArtifactPathError,
+    ArtifactUnsupportedMediaError,
+    content_disposition_attachment,
+    list_artifact_files,
+    prepare_artifact_download,
+    read_artifact,
+    read_artifact_preview,
+    read_bytes,
+    read_json,
+    _open,
+)
 from .web_service import (
     MAX_GROUPS,
     MAX_QUEUE_BYTES,
@@ -1221,6 +1236,9 @@ RUN_ROUTES = (
     ('/views/{map_revision}/bootstrap', 'bootstrap', None),
     ('/stream', 'stream', None),
     ('/artifacts', 'artifacts', None),
+    ('/artifacts/files', 'artifact_files', None),
+    ('/artifacts/preview', 'artifact_preview', None),
+    ('/artifacts/download', 'artifact_download', None),
     ('/artifacts/{artifact_id}', 'artifacts', None),
     ('/thumbnail', 'thumbnail', None),
 )
@@ -1735,6 +1753,95 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
         return Response(data, media_type='application/octet-stream',
                         headers={'Content-Disposition': 'attachment; filename="artifact.bin"'})
 
+    def _artifact_api_prefix(request) -> str:
+        return '/api/runs' if request.url.path.startswith('/api/runs/') else '/api/v1/runs'
+
+    def _required_artifact_path(request) -> str:
+        paths = request.query_params.getlist('path')
+        if not paths:
+            raise ArtifactPathError('Missing required query parameter: path')
+        if len(paths) > 1:
+            raise ArtifactPathError('Duplicate query parameter: path')
+        return paths[0]
+
+    async def _resolve_run_for_artifacts(run_id: str) -> tuple[Path, str]:
+        target_dir = await asyncio.to_thread(registry.resolve_run_dir, run_id)
+        if target_dir is None:
+            raise FileNotFoundError(f'Unknown run identity: {run_id}')
+        resolved_id = await asyncio.to_thread(registry._cached_disk_run_id, target_dir)
+        return target_dir, str(resolved_id or run_id)
+
+    async def artifact_files(request):
+        route_run_id = request.path_params['run_id']
+        target_dir, resolved_run_id = await _resolve_run_for_artifacts(route_run_id)
+        payload = await asyncio.to_thread(
+            list_artifact_files,
+            target_dir,
+            run_id=resolved_run_id,
+            url_run_id=route_run_id,
+            api_prefix=_artifact_api_prefix(request),
+        )
+        return JSONResponse(payload)
+
+    async def artifact_preview(request):
+        route_run_id = request.path_params['run_id']
+        target_dir, resolved_run_id = await _resolve_run_for_artifacts(route_run_id)
+        raw_path = _required_artifact_path(request)
+        raw_max_list = request.query_params.getlist('max_bytes')
+        if len(raw_max_list) > 1:
+            raise ArtifactPathError('Duplicate query parameter: max_bytes')
+        raw_max = raw_max_list[0] if raw_max_list else None
+        if raw_max is None or raw_max == '':
+            max_bytes = DEFAULT_ARTIFACT_PREVIEW_BYTES
+        else:
+            try:
+                max_bytes = int(raw_max)
+            except ValueError as exc:
+                raise ArtifactPathError('max_bytes must be an integer') from exc
+            if not 1 <= max_bytes <= MAX_ARTIFACT_PREVIEW_BYTES:
+                raise ArtifactPathError(f'max_bytes must be between 1 and {MAX_ARTIFACT_PREVIEW_BYTES}')
+        payload = await asyncio.to_thread(
+            read_artifact_preview,
+            target_dir,
+            raw_path,
+            run_id=resolved_run_id,
+            url_run_id=route_run_id,
+            api_prefix=_artifact_api_prefix(request),
+            max_bytes=max_bytes,
+        )
+        return JSONResponse(payload)
+
+    async def artifact_download(request):
+        route_run_id = request.path_params['run_id']
+        target_dir, _ = await _resolve_run_for_artifacts(route_run_id)
+        raw_path = _required_artifact_path(request)
+        data, fd, basename, content_type = await asyncio.to_thread(prepare_artifact_download, target_dir, raw_path)
+        headers = {
+            'Content-Disposition': content_disposition_attachment(basename),
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+        }
+        if data is not None:
+            return Response(data, media_type=content_type, headers=headers)
+
+        assert fd is not None
+
+        async def _stream_fd(file_descriptor: int):
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(os.read, file_descriptor, ARTIFACT_DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                os.close(file_descriptor)
+
+        try:
+            return StreamingResponse(_stream_fd(fd), media_type=content_type, headers=headers)
+        except BaseException:
+            os.close(fd)
+            raise
+
     async def thumbnail_endpoint(request):
         run_id = request.path_params['run_id']
         svc = await registry.get(run_id)
@@ -1822,13 +1929,22 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
         return JSONResponse(openapi_schema(cookie_name=session.cookie_name, auth_mode=session.auth_mode))
 
     async def error_handler(request, exc):
-        code = 404 if isinstance(exc, FileNotFoundError) else 400
+        if isinstance(exc, ArtifactForbiddenError):
+            code = 403
+        elif isinstance(exc, ArtifactUnsupportedMediaError):
+            code = 415
+        elif isinstance(exc, FileNotFoundError):
+            code = 404
+        else:
+            code = 400
         return JSONResponse({'error': str(exc)}, status_code=code, headers={'Cache-Control': 'no-store'})
 
     run_handlers = {'run': run, 'run_summary': run_summary_endpoint, 'request_status': request_status_endpoint,
                     'run_metrics': run_metrics_summary, 'catalog': catalog, 'contributions': run_contributions,
                     'model': model, 'federated': federated, 'events': events, 'views': views, 'bootstrap': bootstrap,
-                    'stream': stream, 'artifacts': artifacts, 'thumbnail': thumbnail_endpoint,
+                    'stream': stream, 'artifacts': artifacts, 'artifact_files': artifact_files,
+                    'artifact_preview': artifact_preview, 'artifact_download': artifact_download,
+                    'thumbnail': thumbnail_endpoint,
                     **{'control:' + action: control_endpoint(action) for action in CONTROL_ACTIONS}}
     # (path, endpoint, methods, public). Public routes are the HTML shell, its
     # static assets and the credential exchange; in token mode everything else
@@ -1860,7 +1976,12 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
         return False
 
     app = Starlette(routes=routes, lifespan=lifespan,
-                    exception_handlers={ValueError: error_handler, FileNotFoundError: error_handler})
+                    exception_handlers={
+                        ValueError: error_handler,
+                        FileNotFoundError: error_handler,
+                        ArtifactForbiddenError: error_handler,
+                        ArtifactUnsupportedMediaError: error_handler,
+                    })
     app.state.observations = single_service
     app.state.registry = registry
     app.state.shutdown_event = shutdown_event
@@ -1891,8 +2012,9 @@ def create_app(run_dir, session, *, poll_seconds=.25, history_timeout=180, dev=N
                 if message['type'] == 'http.response.start':
                     headers = list(message.get('headers', []))
                     present = {name.lower() for name, _ in headers}
-                    headers.extend([(b'x-content-type-options', b'nosniff'),
-                                    (b'referrer-policy', b'no-referrer'),
+                    if b'x-content-type-options' not in present:
+                        headers.append((b'x-content-type-options', b'nosniff'))
+                    headers.extend([(b'referrer-policy', b'no-referrer'),
                                     (b'content-security-policy', b"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'")])
                     if b'cache-control' not in present:
                         headers.append((b'cache-control', b'no-store'))
@@ -1925,6 +2047,9 @@ def openapi_schema(*, auth_mode='token', cookie_name=LocalSession.cookie_name):
         '/runs/{run_id}/stream': 'SSE frame/control stream; reconnect only from last applied cursor',
         '/stream': 'SSE run discovery and future stream registration',
         '/runs/{run_id}/artifacts': 'Explicit artifact index',
+        '/runs/{run_id}/artifacts/files': 'Visible read-only files under runs/<slug>/artifacts/',
+        '/runs/{run_id}/artifacts/preview': 'Size-capped UTF-8 text preview for .json and .md artifacts',
+        '/runs/{run_id}/artifacts/download': 'Safe read-only download of an allowed non-secret artifact',
         '/runs/{run_id}/artifacts/{artifact_id}': 'Bounded digest-verified indexed artifact download',
         '/runs/{run_id}/requests/{request_id}': 'Durable control request acknowledgement receipt',
     }

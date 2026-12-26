@@ -226,7 +226,13 @@ def test_slider_reaches_the_first_sample_of_a_whole_run_history(real_viewer):
     # up front: at most five pictures per name here.
     assert page.locator('img.image-grid').count() == 2
     page.wait_for_timeout(500)
-    fetched = [url for url in requests if '/artifacts/' in url]
+    def sample_artifact_requests():
+        return [
+            url for url in requests
+            if '/artifacts/' in url
+            and not url.split('?', 1)[0].endswith(('/artifacts/files', '/artifacts/preview', '/artifacts/download'))
+        ]
+    fetched = sample_artifact_requests()
     assert len(fetched) <= 10, fetched
     slider.focus()
     page.keyboard.press('Home')
@@ -235,7 +241,7 @@ def test_slider_reaches_the_first_sample_of_a_whole_run_history(real_viewer):
     page.keyboard.press('End')
     generated.locator('.sample-position').filter(has_text='Version 60 of 60').wait_for()
     # Only the first five of 'g' were new; the latest ones were still cached.
-    assert len([url for url in requests if '/artifacts/' in url]) <= 15
+    assert len(sample_artifact_requests()) <= 15
     assert not errors
 
 

@@ -81,6 +81,9 @@ def viewer():
                 receipt=control.get('requests',{}).get(req_id)
                 return self.send(404,{'error':'Not found'}) if receipt is None else self.send(200,receipt)
             if path.endswith('/metrics/catalog'):return self.send(200,{'schema_version':1,'metrics':{metric:(label if isinstance(label,dict) else {'label':label,'kind':'scalar','definition_hash':DEFINITION})for metric,label in control.get('catalog',METRICS).items()}})
+            if path.endswith('/artifacts/files'):
+                return self.send(200, {'schema_version': 1, 'run_id': RUN, 'max_preview_bytes': 262144,
+                                       'truncated_list': False, 'files': control.get('artifact_files', [])})
             if '/artifacts/' in path:
                 time.sleep(control.get('asset_delay',{}).get(path.rsplit('/',1)[-1],0))
                 asset=control['assets'].get(path.rsplit('/',1)[-1])

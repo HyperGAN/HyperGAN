@@ -1,3 +1,4 @@
+import { artifactsViewerPanel } from "./artifacts_viewer.js";
 import { evaluationShelf } from "./evaluations.js";
 import { modelPanel } from "./model.js";
 import { buildSwarmMarkLines, mergeSwarmEvents, swarmPanel } from "./swarm.js";
@@ -191,6 +192,7 @@ function showLogin() {
   stopStream();
   clearReceiptPolls();
   disarmStop();
+  artifactFiles.reset();
   state.epoch++;
   state.ready = false;
   state.worker?.close();
@@ -214,7 +216,9 @@ async function api(path, options = {}) {
       const data = await response.json();
       message = data.error || data.detail || message;
     } catch {}
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
   return { status: response.status, data: await response.json() };
 }
@@ -231,6 +235,8 @@ const model = modelPanel(api, base, {
 });
 // The Federated Swarm section tracks heterogeneous islands, guard outliers, and live heartbeats.
 const swarm = swarmPanel();
+// Read-only browser/previewer for files under runs/<slug>/artifacts/.
+const artifactFiles = artifactsViewerPanel(api, () => state.run?.run_id || null);
 window.addEventListener("viewer-theme-change", () => {
   syncChartTheme();
   if (!state.catalog) return;
@@ -1734,6 +1740,7 @@ async function metadata(expectedEpoch = state.epoch, prefetched = null) {
   model.invalidate();
   model.load().catch((error) => notice(error.message));
   refreshArtifacts().catch((error) => notice(error.message));
+  artifactFiles.refresh().catch(() => {});
   refreshFederated().catch(() => {});
 }
 function resolveRunId(fallbackRunId) {
@@ -1793,6 +1800,10 @@ async function connect() {
   if (location.hash === "#model" || location.hash === "#model-section") {
     requestAnimationFrame(() =>
       $("model-section")?.scrollIntoView({ block: "start" }),
+    );
+  } else if (location.hash === "#artifact-files") {
+    requestAnimationFrame(() =>
+      $("artifact-files")?.scrollIntoView({ block: "start" }),
     );
   }
   state.bucket = initialBucket(state.run.steps);
@@ -1983,6 +1994,7 @@ function openStream(epoch) {
               .then(() => syncEvaluationsJumpAndFid())
               .catch((error) => notice(error.message));
             refreshArtifacts().catch((error) => notice(error.message));
+            artifactFiles.refresh().catch(() => {});
             refreshFederated().catch(() => {});
           }
         }
@@ -2016,8 +2028,10 @@ function openStream(epoch) {
     }
   });
   stream.addEventListener("artifacts", () => {
-    if (epoch === state.epoch)
+    if (epoch === state.epoch) {
       refreshArtifacts().catch((error) => notice(error.message));
+      artifactFiles.refresh().catch(() => {});
+    }
   });
   stream.addEventListener("federated", (event) => {
     if (epoch !== state.epoch) return;
@@ -2679,6 +2693,7 @@ window.addEventListener("pagehide", () => {
   disarmStop();
   stopStream();
   swarm.reset();
+  artifactFiles.reset();
   state.worker?.close();
 });
 window.addEventListener("popstate", () => {

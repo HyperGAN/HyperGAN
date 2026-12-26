@@ -66,6 +66,15 @@ The token never enters a URL, storage, telemetry, or browser logs.
   versions; the index is accepted up to 4,096 previews. A consumer showing one
   version at a time identifies the selected one by `provenance.step`, not by its
   position, because positions shift as versions arrive or are pruned.
+- `GET /runs/r/artifacts/files` -> read-only listing of visible regular files under
+  `runs/<slug>/artifacts/` (dotfiles, hidden directories, secret patterns, and symlinks
+  are excluded), sorted by relative POSIX `path` ascending:
+  `{ "schema_version":1, "run_id":"r", "max_preview_bytes":262144, "truncated_list":false, "files":[{ "path":"sub/report.md", "name":"report.md", "size_bytes":4096, "mtime":..., "mtime_iso":"...", "extension":".md", "kind":"markdown", "media_type":"text/markdown", "previewable":true, "preview_url":"...", "download_url":"..." }] }`.
+  `GET /runs/r/artifacts/preview?path=<relpath>[&max_bytes=<1..524288>]` returns a
+  size-capped UTF-8 text preview strictly for `.json` and `.md` artifacts (`415` for
+  other extensions) with `content`, `size_bytes`, `preview_bytes`, `max_preview_bytes`,
+  and `truncated`. `GET /runs/r/artifacts/download?path=<relpath>` streams any allowed
+  non-secret artifact as an attachment with `X-Content-Type-Options: nosniff`.
 - `GET /runs/r/views` -> `{ "map_revision":"...", "streams":[{"stream_id":"evaluation:<id>", "cursor":"...", "caught_up":true, "error":null}], "discovery_error":null }`.
   Training, projection and independent evaluation sources share this inventory.
   At most 4,096 streams are registered. Inventory overflow is visible without

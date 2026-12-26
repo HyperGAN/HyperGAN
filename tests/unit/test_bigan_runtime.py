@@ -859,7 +859,7 @@ def test_distributed_bigan_helpers_and_two_rank_parity(tmp_path):
 
 
 def test_bigan_unified_v22_discrete_and_two_rank_parity(tmp_path):
-    """Verify native BiGAN under ParticleGAN 0.20.0 unified_v22 (schema-6, schema-4 bank, 2-rank parity, federated merge)."""
+    """Verify native BiGAN under ParticleGAN 0.20.1 unified_v22 (schema-6, schema-4 bank, 2-rank parity, federated merge)."""
     cfg = _make_concat_bigan_config(
         joint=True, prior_kind="particles", num_particles=16, recipe="unified_v22", batch_size=8, seed=91
     )

@@ -31,7 +31,7 @@ if modal.is_local():
     REMOTE_WHEEL = f'/opt/wheels/{WHEEL.name}'
     PARTICLEGAN_SOURCE = os.environ.get(
         'PARTICLEGAN_SOURCE',
-        'particlegan>=0.20.0,<0.21',
+        'particlegan>=0.20.1,<0.21',
     )
     image = (modal.Image.debian_slim(python_version='3.12')
              .apt_install('git')

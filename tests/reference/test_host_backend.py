@@ -33,9 +33,13 @@ def test_components_and_joint2_extras_do_not_replace_the_train_backend():
         and "0.18.0" in components["particlegan"]
         and "0.19.0" in components["particlegan"]
         and "0.20.0" in components["particlegan"]
+        and "0.20.1" in components["particlegan"]
     )
     for group in ("train", "all"):
-        assert "0.17.0" not in requirements(group)["particlegan"]
+        spec = requirements(group)["particlegan"]
+        assert "0.17.0" not in spec
+        assert "0.20.0" not in spec
+        assert "0.20.1" in spec
 
 
 def test_historical_kernel_is_only_used_if_provided(monkeypatch):

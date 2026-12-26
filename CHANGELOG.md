@@ -4,10 +4,21 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+## 2.10.1 — 2026-12-26
+
+HyperGAN 2.10.1 upgrades the training backend to **ParticleGAN `0.20.1`** (`particlegan>=0.20.1,<0.21` for `train` and `all`, preserving `DEFAULT_RECIPE = "unified_v22"` with GPU-native `laguerre_hard_commitment`, exact O(B_r^2) MST persistence, conditional/bank fixes, and opt-in primitives), eliminates a viewer startup lock race alongside mirror expiry test timing flakiness, and updates CI and test tooling to the Node 24 action generation.
+
+- **Upgrade ParticleGAN to `0.20.1` (`particlegan>=0.20.1,<0.21`) and bump HyperGAN to `2.10.1` (`pyproject.toml`, `src/hypergan/__init__.py`, `.github/scripts/install_particlegan.py`, `scripts/`, `README.md`, `llms.txt`, `docs/`, `site/`, `tests/`).**
+  - Updated ParticleGAN dependency bounds to `particlegan>=0.20.1,<0.21` for `train`, `all`, CI install helper, Colab/Modal scripts, and docs while keeping `components` at `particlegan>=0.17.0,<0.21` and `joint2` at `particlegan==0.17.0`.
+
+- **Avoid a viewer startup race.** The viewer monitor now honors the existing startup reservation before probing the supervisor lock. The mirror test starts its short expiry window after both event streams are ready.
+
 - **Upgrade CI and test tooling to current releases (`.github/workflows/`, `frontend/README.md`, `tests/README.md`).**
   - Moved every workflow to the Node 24 generation of the GitHub actions: `setup-node@v7`, `upload-artifact@v7`, `download-artifact@v8` (a digest mismatch now fails the job), `configure-pages@v6`, `upload-pages-artifact@v5` (dotfiles such as `.nojekyll` are left out of the Pages artifact; Actions deployments never run Jekyll), `deploy-pages@v5`, `configure-aws-credentials` 6.3.3 and `checkout@v7` in the repository integrity check.
   - The offline chart bundle is checked with Node 26 LTS, browser tests use Playwright 1.66.0, and the S3 release job uses boto3 1.45.3.
   - Viewer tests install `httpx>=0.29,<0.30` for live-server requests and `httpx2>=2.18,<3` for Starlette's `TestClient`, which prefers `httpx2` and supports `httpx` only below 0.29.
+
+Install `hypergan[web]==2.10.1` on a receiver without PyTorch. For training, install the matching Torch wheels and then run `python -m pip install "hypergan[all]==2.10.1"`. [Installation](https://github.com/HyperGAN/HyperGAN/blob/v2.10.1/README.md#install) · [ParticleGAN integration](https://github.com/HyperGAN/HyperGAN/blob/v2.10.1/docs/particlegan.md)
 
 ## 2.10.0 — 2026-12-25
 

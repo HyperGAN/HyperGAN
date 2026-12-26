@@ -861,10 +861,14 @@ def _launch_lock(private):
 
 
 def _running(private, state):
-    # The OS lifetime lock is authoritative, never an unverified PID. A short
-    # startup reservation bridges Popen until the new broker acquires its lock.
-    return bool(state and (_locked(private) or
-        (state['status'] == 'starting' and time.time() - state['started_at'] < 15)))
+    if not state:
+        return False
+    # During the Popen handoff even a probe takes the service lock briefly,
+    # which can abort the broker's non-blocking acquisition. Check the existing
+    # startup reservation first, then rely on the OS lock, never a PID.
+    if state['status'] == 'starting' and time.time() - state['started_at'] < 15:
+        return True
+    return _locked(private)
 
 
 def _receipt(root, session, mode, status, children):

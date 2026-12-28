@@ -96,6 +96,50 @@ For bounded event pages, periodic previews and acknowledged manual checkpoint re
 
 The manifest and event stream are versioned for future observers. A run has one writer; concurrent resume attempts are rejected by a process lock. On restart, a partial trailing event is handled without treating it as a complete update. Checkpoints load tensor/basic-value state with `weights_only=True`, but configured Python factories still execute trusted code. Use artifacts and implementations you trust.
 
+## Clean up older runs
+
+Start with a preview. Each argument names one directory of runs. The command
+inspects its immediate children only. Give each project a separate root.
+
+```sh
+hypergan runs prune experiments/runs research/runs --min-steps 10000 --json
+hypergan runs prune experiments/runs research/runs --min-steps 10000 --keep research/runs/reference
+hypergan runs prune experiments/runs research/runs --min-steps 10000 --keep research/runs/reference --apply
+```
+
+The default is a dry run. Each root keeps its most advanced completed or stopped
+run and its newest one with at least the requested number of **actual** steps
+(default 1). A short smoke test cannot replace a run that reached the threshold.
+The command uses finish or summary timestamps when available, then the checkpoint
+pointer or run log time. It leaves a root alone when nothing qualifies. For a
+directory containing several experiment families, repeat `--keep` with the exact
+paths to any additional runs you want untouched. An unknown path stops the
+command before it changes any run.
+
+With `--apply`, other idle runs keep the published checkpoint in `latest.json`.
+This removes **all other checkpoints** in those runs, including earlier best
+scores, milestones and separate resume branches. Their recorded metrics stay
+available. To resume from a particular earlier checkpoint, protect the whole
+run with `--keep` before applying. The command checks the remaining payload's
+SHA-256 digests under the run lock. It skips active runs, mirrors, active
+evaluations, unrecognized checkpoint contents, mixed checkpoint layouts and
+inconsistent recovery metadata. These checks do not load model code or test
+runtime compatibility. Review skipped paths and the per-run decisions with
+`--json`. Applying again recalculates the plan against the current files.
+
+Event logs, summaries, metrics, configs, model bundles and samples stay in
+place. The separate `hypergan gc` command compacts events and can remove
+individual training observations.
+
+For new exploratory runs that only need one recovery point, set
+`latest_only = true` in the existing `[checkpoints]` table. This also disables
+automatic checkpoint and evaluation bundle exports. To keep those exports,
+use the `max_gb` [checkpoint budget](configuration.md) instead. That budget
+applies to each run separately. Periodic previews and final sample files occupy
+additional space. Use `--preview-keep` to bound preview history and choose a
+smaller `sampling.count` for new runs with large numeric outputs. Final
+sample JSON includes the output tensors and any conditioning inputs.
+
 ## Internal distributed recovery
 
 The same public commands select native or fixed-topology replicated execution through [execution profiles](execution.md). Resume infers the saved profile; world size and accumulation must match, while operational deadlines can change. The [distributed checkpoint API](distributed-recovery.md) documents the complete rank-state format and parent-owned publication protocol.

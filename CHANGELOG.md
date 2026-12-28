@@ -4,6 +4,8 @@ This is the project's only changelog. Entries under **Unreleased** are on `devel
 
 ## Unreleased
 
+- Add `hypergan runs prune` to preview checkpoint cleanup across project directories. It protects recent and high-step runs, honors explicit `--keep` paths, and checks the latest recovery payload before removing older checkpoints with `--apply`. Event history, metrics, configs and final models stay intact.
+
 - **Harden detached Colab SSH polling (`>60m` runs) and fast HTTP 503 GPU fallback (`scripts/colab_bench.py`, `tests/unit/test_colab_bench.py`).**
   - Replaced piped log slicing in detached SSH polling with `set -euo pipefail` and non-piped `dd` byte-range reads (`iflag=skip_bytes,count_bytes`) to eliminate SIGPIPE (`exit 141`) failures on long runs, gated `/content/bench_heartbeat` refreshes strictly on remote log growth (`SZ > OFF`, keeping periodic checkpoint syncs from resetting the stall watchdog), and scoped `.sh`/`.pid`/`.rc`/`.rc.tmp`/`.started` markers per invocation with a fresh `job_id`.
   - Added `--assign-retries` (defaulting `COLAB_CLI_ASSIGN_RETRIES=0` when fallback GPUs are configured so HTTP 503 fails over immediately instead of burning ~194s silently) and structured `events.jsonl` lifecycle logging with verbatim HTTP 503 stderr surfacing.

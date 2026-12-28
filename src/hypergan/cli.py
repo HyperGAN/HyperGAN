@@ -822,7 +822,7 @@ def _parser():
     rm_cmd.add_argument("run_dir", type=Path, help=f"run to remove: {_RUN_TARGET}")
     rm_cmd.add_argument("-f", "--force", action="store_true", help="force removal (stops run first if active)")
     rm_cmd.add_argument("--json", action="store_true", help="output structured JSON")
-    runs = commands.add_parser("runs", help="Inspect and compare experiment runs")
+    runs = commands.add_parser("runs", help="Inspect, compare and maintain experiment runs")
     runs.add_argument("--sort", choices=("fid", "best", "step", "updated", "name"), default="updated", help="sort order")
     runs.add_argument("--status", choices=("running", "stopped", "completed", "failed"), default=None, help="filter by status")
     runs.add_argument("--json", action="store_true", default=False, help="output runs table as JSON array")
@@ -832,6 +832,21 @@ def _parser():
     runs_ls.add_argument("--sort", choices=("fid", "best", "step", "updated", "name"), default="updated", help="sort order")
     runs_ls.add_argument("--status", choices=("running", "stopped", "completed", "failed"), default=None, help="filter by status")
     runs_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output runs table as JSON array")
+    runs_prune = runs_subs.add_parser(
+        "prune", help="Preview cleanup of older runs while keeping event history and the latest checkpoint",
+        description="Keep the newest qualifying and most advanced runs in each root. "
+                    "Other idle runs keep their latest verified recovery point, models and logs.",
+        allow_abbrev=False,
+    )
+    runs_prune.add_argument("roots", type=Path, nargs="+", help="one or more directories of runs, one per project")
+    runs_prune.add_argument("--min-steps", type=_positive_int, default=1,
+                            help="minimum actual progress for the newest protected run per root (default 1)")
+    runs_prune.add_argument("--keep", action="append", default=[], type=Path, metavar="RUN_DIR",
+                            help="also leave this exact run directory untouched (repeatable)")
+    prune_mode = runs_prune.add_mutually_exclusive_group()
+    prune_mode.add_argument("--dry-run", action="store_true", help="preview without deleting files (default)")
+    prune_mode.add_argument("--apply", action="store_true", help="delete superseded checkpoints after verification")
+    runs_prune.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output per-run decisions as JSON")
     runs_compare = runs_subs.add_parser("compare", help="Compare multiple runs side-by-side")
     runs_compare.add_argument("runs", nargs="+", type=Path, help="two or more run directories, slugs, or IDs")
     runs_compare.add_argument("--metric", default="loss/g_total", help="metric name to compare (default: loss/g_total, or e.g. fid50k_train, loss_g)")
@@ -2487,6 +2502,16 @@ def _dispatch(args, *, output=None):
                 else:
                     from .inspection import format_runs_table
                     print(format_runs_table(runs_list))
+            elif args.runs_command == "prune":
+                from .run_pruning import format_prune_report, prune_runs
+                if args.status:
+                    raise ValueError("--status only filters listings and cannot be used with runs prune")
+                report = prune_runs(args.roots, min_steps=args.min_steps, keep=args.keep, apply=args.apply)
+                if args.json:
+                    _print_json(report)
+                else:
+                    print(format_prune_report(report))
+                return 1 if report["failed_count"] else 0
             elif args.runs_command == "compare":
                 from .registry import is_run_dir
                 for r in args.runs:

@@ -614,6 +614,17 @@ def _read_checkpoint(run_dir, checkpoint=None):
     target = target.resolve()
     if target.parent != root or not target.is_dir() or target.name.startswith('.'):
         raise ValueError('Checkpoint must be a completed checkpoint directory inside this run')
+    info = _read_training_metadata(run_dir, target)
+    state = _load_verified_torch_state(target / 'state.pt', expected_sha256=info['state_sha256'])
+    if not isinstance(state, dict) or 'step' not in state:
+        raise ValueError('Invalid training checkpoint state fields')
+    if state['step'] != info['step']:
+        raise ValueError('Checkpoint step metadata mismatch')
+    return target, info, state
+
+
+def _read_training_metadata(run_dir, target):
+    """Check the resume contract and event boundary without deserializing state."""
     info = _read_bounded_json(target / 'manifest.json')
     if 'identity' in info and isinstance(info['identity'], dict):
         for k in ('config', 'config_sha256', 'runtime', 'data_contract', 'implementation'):
@@ -629,12 +640,7 @@ def _read_checkpoint(run_dir, checkpoint=None):
     validate_event_boundary(run_dir, info)
     if not isinstance(info.get('state_sha256'), str) or not info['state_sha256']:
         raise ValueError('Invalid training checkpoint digest metadata')
-    state = _load_verified_torch_state(target / 'state.pt', expected_sha256=info['state_sha256'])
-    if not isinstance(state, dict) or 'step' not in state:
-        raise ValueError('Invalid training checkpoint state fields')
-    if state['step'] != info['step']:
-        raise ValueError('Checkpoint step metadata mismatch')
-    return target, info, state
+    return info
 
 
 def read_checkpoint(run_dir, checkpoint=None):
@@ -1738,7 +1744,8 @@ def _retention_candidates(run_dir, checkpoints, tip, m_data, policy, *, extra_pi
     return retained_reasons, deleted_candidates
 
 
-def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *, max_gb=_UNSET, extra_pinned=None):
+def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *, max_gb=_UNSET,
+                           extra_pinned=None, expected_deletions=None):
     """Retention for one run whose lock the caller holds, adhering to Invariants S1-S5.
 
     ``keep_last`` counts checkpoints on the live branch, the lineage that ends
@@ -1813,6 +1820,10 @@ def _prune_run_checkpoints(run_dir, policy=None, dry_run=False, manifest=None, *
         retained_reasons, deleted_candidates = _retention_candidates(
             run_dir, checkpoints, tip, m_data, policy, extra_pinned=pinned_names
         )
+        # A bulk cleanup may authorize only the generations it inspected under
+        # the run lock. Never widen that set during a second directory scan.
+        if expected_deletions is not None and {c['path'] for c in deleted_candidates} != expected_deletions:
+            raise ValueError('Checkpoint selection changed during cleanup')
 
         # Execute deletion if not dry_run. A checkpoint whose deletion raises is
         # reported as failed, not as deleted or reclaimed.

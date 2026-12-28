@@ -209,6 +209,19 @@ hypergan queue stop --all
 
 ### Garbage Collection & Run Removal
 
+`hypergan runs prune` previews a cleanup that keeps the full event and metric
+history, configs, previews and exported models. Pass one runs directory per
+project. Within each, it leaves the most advanced run and the newest run
+that reached `--min-steps` untouched. Other idle runs keep their latest verified
+checkpoint. [Retention and recovery](docs/recovery.md#clean-up-older-runs)
+explains the checks and how to limit disk use during training.
+
+```sh
+# Review first. Repeat --keep for any additional run directories to protect.
+hypergan runs prune runs --min-steps 10000 --keep runs/baseline
+hypergan runs prune runs --min-steps 10000 --keep runs/baseline --apply
+```
+
 ```sh
 # Reclaim disk space by pruning rebuildable views and smart-thinning routine train events
 hypergan gc baseline-dcgan32 --dry-run

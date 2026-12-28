@@ -128,7 +128,12 @@ runtime compatibility. Review skipped paths and the per-run decisions with
 `--json`. Applying again recalculates the plan against the current files.
 
 Event logs, summaries, metrics, configs, model bundles and samples stay in
-place. The separate `hypergan gc` command compacts events and can remove
+place. Add `--views` to include the built-in metrics cache. The command
+replays the source events and checks every cached row byte for byte before
+removal. This can take time for long runs. It skips the run if it cannot
+reproduce the cache or the projector is busy. Custom views stay in place.
+The viewer can regenerate the cache and will need extra time on its next
+open. The separate `hypergan gc` command compacts events and can remove
 individual training observations.
 
 For new exploratory runs that only need one recovery point, set

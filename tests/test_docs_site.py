@@ -114,7 +114,7 @@ class IntrospectTests(unittest.TestCase):
 
     def test_cli_introspects_commands_subcommands_and_global_flags(self):
         cli = self.data["cli"]
-        self.assertEqual(cli["total"], 54)
+        self.assertEqual(cli["total"], 55)
         self.assertEqual(len(cli["groups"]), 6)
 
         global_flag_strs = " ".join(f["flags"] for f in cli["global_flags"])
@@ -136,7 +136,11 @@ class IntrospectTests(unittest.TestCase):
         self.assertEqual(len(top_by_name), 44)
         self.assertIn("join", top_by_name)
         self.assertIn("mirror", top_by_name)
-        self.assertEqual(nested_count, 10)
+        self.assertEqual(nested_count, 11)
+        prune = next(cmd for cmd in top_by_name["runs"]["subcommands"] if cmd["name"] == "prune")
+        prune_flags = " ".join(opt["flags"] for opt in prune["options"])
+        for flag in ("--min-steps", "--keep", "--dry-run", "--views", "--apply"):
+            self.assertIn(flag, prune_flags)
 
         # Alias deduplication
         self.assertNotIn("eval", top_by_name)

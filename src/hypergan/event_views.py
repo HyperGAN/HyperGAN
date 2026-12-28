@@ -561,6 +561,11 @@ class Projector:
         if self._stack is None:
             raise RuntimeError('Projector must be used as a context manager')
         _integer(limit, 'limit', 1, 10000)
+        return self._process_page(limit, lambda row: append_jsonl_frame(
+            self._output, row, max_frame_bytes=MAX_FRAME_BYTES))
+
+    def _process_page(self, limit, consume):
+        """Advance only after the caller has committed or verified the frame."""
         page = read_event_page(self.root, self.cursor, limit=limit,
                                max_bytes=1048576, include_cursors=True)
         emitted = 0
@@ -582,7 +587,7 @@ class Projector:
                    'projection_sequence': self.sequence + 1, 'source_cursor': source_cursor,
                    'source': source,
                    'emissions': _emissions(event, output, self.revision, definitions)}
-            append_jsonl_frame(self._output, row, max_frame_bytes=MAX_FRAME_BYTES)
+            consume(row)
             self.cursor, self.sequence, self.source = source_cursor, row['projection_sequence'], source
             emitted += 1
         return {'documents': emitted, 'source_cursor': self.cursor, 'has_more': page['has_more'],
@@ -592,6 +597,30 @@ class Projector:
         stack, self._stack = self._stack, None
         self._service = None
         return stack.__exit__(*exc)
+
+
+def verify_builtin_projection(run_dir, run_id):
+    """Replay the built-in map read-only, checking every cached byte against its source.
+
+    Do not enter the projector context. It would open the log for append, repair
+    any incomplete tail and acquire the lock already held by the pruning caller.
+    """
+    replay = Projector(run_dir)
+    metadata = _metadata(replay.directory, replay.revision)
+    if (metadata['map'] != replay.descriptor
+            or set(metadata) != {'schema_version', 'generation', 'map', 'map_revision'}):
+        raise ValueError('Unexpected projection metadata')
+    with replay.path.open('rb') as cached:
+        def compare(row):
+            if not cached.peek(1):
+                return  # The cache can stop partway through the last event page.
+            if (row['source']['run_id'] != run_id
+                    or cached.readline(MAX_FRAME_BYTES) != _json(row) + b'\n'):
+                raise ValueError('Cached metrics differ from the source event stream')
+
+        while cached.peek(1):
+            if not replay._process_page(512, compare)['documents']:
+                raise ValueError('Cached metrics extend beyond the available event history')
 
 
 def _cursor(state):

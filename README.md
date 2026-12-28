@@ -213,7 +213,8 @@ hypergan queue stop --all
 history, configs, previews and exported models. Pass one runs directory per
 project. Within each, it leaves the most advanced run and the newest run
 that reached `--min-steps` untouched. Other idle runs keep their latest verified
-checkpoint. [Retention and recovery](docs/recovery.md#clean-up-older-runs)
+checkpoint. Add `--views` to include reproducible metric caches.
+[Retention and recovery](docs/recovery.md#clean-up-older-runs)
 explains the checks and how to limit disk use during training.
 
 ```sh

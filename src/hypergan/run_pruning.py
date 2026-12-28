@@ -1,8 +1,8 @@
-"""Prune superseded checkpoints in explicitly selected directories of runs."""
+"""Prune superseded checkpoints and optional metric caches without thinning history."""
 
 import os
 import re
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from .distributed_commit import KIND as DISTRIBUTED_KIND
 from .distributed_commit import MAX_RANK_BYTES, MAX_RANKS, _read_regular
 from .inspection import _maintenance_lock, check_run_active, format_bytes
 from .registry import _parse_utc, check_destructive_run_dir
-from .run_state import validate_event_boundary
+from .run_state import run_lock, validate_event_boundary
 
 
 @dataclass(frozen=True)
@@ -245,7 +245,34 @@ def _check_evaluations(run, manifest):
             raise ValueError('Active evaluation')
 
 
-def _clean(run, apply):
+def _view_files(run, apply, stack):
+    """Authorize only the two reproducible files of the default metric projector."""
+    from .event_views import MapSpec, verify_builtin_projection
+
+    view = run.path / 'views' / MapSpec().revision
+    if any(p.is_symlink() or os.path.ismount(p) for p in (view.parent, view)):
+        raise ValueError('Linked or mounted view directory')
+    if not view.is_dir():
+        return {}
+    log, metadata = view / 'contributions.jsonl', view / 'projection.json'
+    lock = view / '.run.lock'
+    for item in view.iterdir():
+        if (item not in (log, metadata, lock) or item.is_symlink()
+                or not item.is_file() or item.stat().st_nlink != 1):
+            raise ValueError(f'Unexpected or shared file in metric view: {item}')
+    if not log.exists() and not metadata.exists():
+        return {}
+    if not log.is_file() or not metadata.is_file() or not (run.path / 'events.jsonl').is_file():
+        raise ValueError('Incomplete metric view or missing event history')
+    if (run.path / 'metrics').is_symlink() or check_run_active(view)[0]:
+        raise ValueError('Linked metric catalog or active projector')
+    if apply:
+        stack.enter_context(run_lock(view))
+    verify_builtin_projection(run.path, run.run_id)
+    return {log: log.stat().st_size, metadata: metadata.stat().st_size}
+
+
+def _clean(run, apply, views):
     path = run.path
     if path.resolve() != path or check_destructive_run_dir(path) != path:
         raise ValueError('Run path changed')
@@ -253,16 +280,21 @@ def _clean(run, apply):
     if current != run:
         raise ValueError('Run changed during discovery')
     _check_idle(run)
-    row = {'run_dir': str(path), 'steps': run.steps, 'action': 'unchanged', 'checkpoint_bytes': 0, 'checkpoints': []}
-    with _maintenance_lock(path, 'prune run') if apply else nullcontext():
+    row = {'run_dir': str(path), 'steps': run.steps, 'action': 'unchanged',
+           'checkpoint_bytes': 0, 'checkpoints': [], 'view_bytes': 0}
+    with ExitStack() as stack:
+        if apply:
+            stack.enter_context(_maintenance_lock(path, 'prune run'))
         if apply and (path.resolve() != path or _read_run(path) != (run, manifest)):
             raise ValueError('Run changed while acquiring the lock')
         _check_evaluations(run, manifest)
         tip, sizes = _checkpoints(run, manifest)
-        if not sizes:
+        view = _view_files(run, apply, stack) if views else {}
+        if not sizes and not view:
             return row
-        row['retained_checkpoint'] = tip
-        if apply:
+        if tip:
+            row['retained_checkpoint'] = tip
+        if apply and sizes:
             result = _prune_run_checkpoints(
                 path, policy={'latest_only': True}, manifest=manifest, expected_deletions=set(sizes)
             )
@@ -271,25 +303,35 @@ def _clean(run, apply):
             if result['failed']:
                 row.update(action='failed', reason=' | '.join(item['error'] for item in result['failed']))
         if row['action'] != 'failed':
+            for file, size in view.items():
+                try:
+                    if apply:
+                        file.unlink()
+                    row['view_bytes'] += size
+                except OSError as exc:
+                    row.update(action='failed', reason=str(exc))
+                    break
+        if row['action'] != 'failed':
             row['action'] = 'pruned' if apply else 'would prune'
         row.update(checkpoint_bytes=sum(sizes.values()), checkpoints=sorted(p.name for p in sizes))
     return row
 
 
-def prune_runs(roots, *, min_steps=1, keep=(), apply=False):
+def prune_runs(roots, *, min_steps=1, keep=(), apply=False, views=False):
     """Plan by default. Only direct, identified children of the supplied roots are eligible."""
-    if type(apply) is not bool:
-        raise ValueError('apply must be a boolean')
+    if type(apply) is not bool or type(views) is not bool:
+        raise ValueError('apply and views must be booleans')
     rows, candidates = _discover(roots, keep, min_steps)
     for run in candidates:
         try:
-            rows.append(_clean(run, apply))
+            rows.append(_clean(run, apply, views))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError) as exc:
             rows.append({'run_dir': str(run.path), 'action': 'skipped', 'reason': str(exc)})
     return {
         'dry_run': not apply,
         'checkpoint_count': sum(len(row.get('checkpoints', ())) for row in rows),
         'checkpoint_bytes': sum(row.get('checkpoint_bytes', 0) for row in rows),
+        'view_bytes': sum(row.get('view_bytes', 0) for row in rows),
         'failed_count': sum(row['action'] == 'failed' for row in rows),
         'runs': sorted(rows, key=lambda r: r['run_dir']),
     }
@@ -300,10 +342,16 @@ def format_prune_report(report):
     for row in report['runs']:
         if row['action'] == 'unchanged':
             continue
-        detail = row.get('reason') or f"{len(row['checkpoints'])} checkpoints, {format_bytes(row['checkpoint_bytes'])}"
+        detail = row.get('reason')
+        if not detail:
+            detail = f"{len(row['checkpoints'])} checkpoints ({format_bytes(row['checkpoint_bytes'])})"
+            if row['view_bytes']:
+                detail += f", metrics cache ({format_bytes(row['view_bytes'])})"
         lines.append(f"{row['action'].capitalize()} {row['run_dir']} ({detail})")
     action = 'Would remove' if report['dry_run'] else 'Removed'
-    lines.append(f"{action} {report['checkpoint_count']} checkpoints ({format_bytes(report['checkpoint_bytes'])}).")
+    total = report['checkpoint_bytes'] + report['view_bytes']
+    lines.append(f"{action} {report['checkpoint_count']} checkpoints and "
+                 f"{format_bytes(report['view_bytes'])} of metric caches ({format_bytes(total)} total).")
     if report['dry_run']:
-        lines.append('Preview only. Pass --apply to delete the listed checkpoints.')
+        lines.append('Preview only. Pass --apply to delete the listed files.')
     return '\n'.join(lines)

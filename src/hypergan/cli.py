@@ -843,9 +843,11 @@ def _parser():
                             help="minimum actual progress for the newest protected run per root (default 1)")
     runs_prune.add_argument("--keep", action="append", default=[], type=Path, metavar="RUN_DIR",
                             help="also leave this exact run directory untouched (repeatable)")
+    runs_prune.add_argument("--views", action="store_true",
+                            help="also prune built-in metric caches after replaying the original events")
     prune_mode = runs_prune.add_mutually_exclusive_group()
     prune_mode.add_argument("--dry-run", action="store_true", help="preview without deleting files (default)")
-    prune_mode.add_argument("--apply", action="store_true", help="delete superseded checkpoints after verification")
+    prune_mode.add_argument("--apply", action="store_true", help="execute the cleanup after verification")
     runs_prune.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output per-run decisions as JSON")
     runs_compare = runs_subs.add_parser("compare", help="Compare multiple runs side-by-side")
     runs_compare.add_argument("runs", nargs="+", type=Path, help="two or more run directories, slugs, or IDs")
@@ -2506,7 +2508,8 @@ def _dispatch(args, *, output=None):
                 from .run_pruning import format_prune_report, prune_runs
                 if args.status:
                     raise ValueError("--status only filters listings and cannot be used with runs prune")
-                report = prune_runs(args.roots, min_steps=args.min_steps, keep=args.keep, apply=args.apply)
+                report = prune_runs(args.roots, min_steps=args.min_steps, keep=args.keep,
+                                    apply=args.apply, views=args.views)
                 if args.json:
                     _print_json(report)
                 else:

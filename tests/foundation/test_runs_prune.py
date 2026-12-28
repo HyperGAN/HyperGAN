@@ -8,6 +8,8 @@ import pytest
 
 from hypergan import checkpoints, cli, run_pruning
 from hypergan.checkpoint_compatibility import CURRENT_VERSION
+from hypergan.event_views import Projector
+from hypergan.metrics import digest
 from hypergan.run_pruning import prune_runs
 from hypergan.run_state import run_lock
 
@@ -225,3 +227,81 @@ def test_partial_delete_failure_reports_only_removed_bytes(tmp_path, monkeypatch
     assert report['failed_count'] == 1 and report['checkpoint_count'] == 1
     assert report['checkpoint_bytes'] == expected
     assert stuck.exists() and tip.exists() and not other.exists()
+
+
+def project(path, count=4):
+    definition = {'kind': 'scalar', 'source': 'loss'}
+    definition['definition_hash'] = digest(definition)
+    catalog = {'schema_version': 1, 'metrics': {'loss': definition}}
+    revision = digest(catalog)
+    write(path / 'metrics' / f'catalog-{revision}.json', catalog)
+    with (path / 'events.jsonl').open('w', encoding='utf-8') as log:
+        for step in range(1, count + 1):
+            event = {'schema_version': 2, 'event': 'train', 'run_id': path.name, 'attempt_id': '0001-abc',
+                     'stream_id': 'training', 'stream_generation': 'gen', 'sequence': step,
+                     'step': step, 'catalog': revision, 'metrics': {'loss': step / 2}}
+            print(json.dumps(event), file=log)
+    with Projector(path) as writer:
+        assert writer.project(limit=count)['documents'] == count
+    return writer.path
+
+
+def test_views_are_opt_in_and_rebuild_identically(tmp_path, capsys):
+    latest, old = tmp_path / 'latest', tmp_path / 'old'
+    run(latest, 1000, day=2)
+    run(old, 600)
+    project(latest)
+    cache = project(old, 600)
+    custom = old / 'views' / ('a' * 64) / 'projection.json'
+    write(custom, {'map': 'custom'})
+    before = files(tmp_path)
+    metadata = cache.with_name('projection.json')
+    expected = cache.stat().st_size + metadata.stat().st_size
+    cmd = ['runs', 'prune', str(tmp_path), '--views', '--json']
+    assert cli.main(cmd) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview['view_bytes'] == expected and preview['dry_run']
+    assert files(tmp_path) == before
+    assert prune_runs([tmp_path], apply=True)['view_bytes'] == 0
+    assert cache.exists()
+    assert cli.main([*cmd, '--apply']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['view_bytes'] == expected and result['checkpoint_count'] == 0
+    assert not cache.exists() and not metadata.exists()
+    assert prune_runs([tmp_path], apply=True, views=True)['view_bytes'] == 0
+    after = files(tmp_path)
+    for name, data in before.items():
+        if name.parts[0] == 'latest' or ('checkpoints' not in name.parts and tmp_path / name not in (cache, metadata)):
+            assert after[name] == data
+    with Projector(old) as writer:
+        assert writer.project(limit=600)['documents'] == 600
+    assert cache.read_bytes() == before[cache.relative_to(tmp_path)]
+
+
+@pytest.mark.parametrize('problem', ['busy', 'changed_source', 'extra_file', 'missing_catalog', 'partial', 'missing_log'])
+def test_unverified_view_skips_the_run(tmp_path, problem):
+    run(tmp_path / 'latest', 1000, day=2)
+    old = tmp_path / 'old'
+    tip = run(old)
+    cache = project(old)
+    log = old / 'events.jsonl'
+    if problem == 'changed_source':
+        log.write_bytes(log.read_bytes().replace(b'"loss": 0.5', b'"loss": 0.9'))
+    elif problem == 'extra_file':
+        (cache.parent / 'notes.txt').write_text('mine')
+    elif problem == 'missing_catalog':
+        next((old / 'metrics').glob('catalog-*.json')).unlink()
+    elif problem == 'partial':
+        cache.write_bytes(cache.read_bytes()[:-1])
+    elif problem == 'missing_log':
+        log.unlink()
+    original = cache.read_bytes()
+    if problem == 'busy':
+        with Projector(old):
+            report = prune_runs([tmp_path], apply=True, views=True)
+    else:
+        report = prune_runs([tmp_path], apply=True, views=True)
+    assert decisions(report)['old'] == 'skipped'
+    assert report['view_bytes'] == 0 and report['checkpoint_count'] == 0
+    assert cache.read_bytes() == original
+    assert len([p for p in tip.parent.iterdir() if p.is_dir()]) == 3
